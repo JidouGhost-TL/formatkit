@@ -612,9 +612,27 @@ impl SmfTrack {
 
 /// Writer settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SmfWriteOptions {
     /// Omit repeated channel status bytes (running status). Off by default.
     pub running_status: bool,
+}
+
+impl SmfWriteOptions {
+    /// Construct default [`SmfWriteOptions`] (`running_status: false`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            running_status: false,
+        }
+    }
+
+    /// Set [`SmfWriteOptions::running_status`].
+    #[must_use]
+    pub const fn with_running_status(mut self, running_status: bool) -> Self {
+        self.running_status = running_status;
+        self
+    }
 }
 
 /// Write a complete Standard MIDI File.

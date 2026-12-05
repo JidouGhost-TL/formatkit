@@ -89,6 +89,20 @@ impl GltfBuilder {
         Ok(self.add_node_trs(name, translation, rotation, scale, mesh))
     }
 
+    /// Checked form of [`GltfBuilder::add_node`] with a raw column-major 4×4
+    /// `matrix`, rejecting any non-finite matrix element.
+    pub fn try_add_node_matrix(
+        &mut self,
+        name: Option<String>,
+        matrix: [f32; 16],
+        mesh: Option<usize>,
+    ) -> Result<usize, GltfError> {
+        if matrix.iter().any(|v| !v.is_finite()) {
+            return Err(GltfError::NonFinite("node matrix"));
+        }
+        Ok(self.add_node(name, Some(matrix), mesh))
+    }
+
     /// Attach `child` under `parent`. Out-of-range indices are ignored.
     pub fn add_child(&mut self, parent: usize, child: usize) {
         if let Some(n) = self.nodes.get_mut(parent) {

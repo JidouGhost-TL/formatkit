@@ -8,10 +8,16 @@ impl GltfBuilder {
     /// no positions is skipped; a mesh with no usable primitive is still
     /// emitted (empty) so node wiring stays stable.
     pub fn add_mesh(&mut self, prims: Vec<Prim>) -> usize {
+        self.add_named_mesh(None, prims)
+    }
+
+    /// Emit a mesh with an optional custom name from its primitives, returning its index.
+    pub fn add_named_mesh(&mut self, name: Option<&str>, prims: Vec<Prim>) -> usize {
         self.emit_mesh(
+            name,
             prims
                 .into_iter()
-                .map(|prim| (prim, PrimExtras::default()))
+                .map(|prim| (prim, None, PrimExtras::default()))
                 .collect(),
         )
     }
@@ -25,12 +31,39 @@ impl GltfBuilder {
         &mut self,
         prims: Vec<(Prim, PrimExtras)>,
     ) -> Result<usize, GltfError> {
+        self.add_named_mesh_with_extras(None, prims)
+    }
+
+    /// Emit a mesh with an optional custom name and checked [`PrimExtras`].
+    pub fn add_named_mesh_with_extras(
+        &mut self,
+        name: Option<&str>,
+        prims: Vec<(Prim, PrimExtras)>,
+    ) -> Result<usize, GltfError> {
+        self.add_mesh_with_vec3_colors(
+            name,
+            prims
+                .into_iter()
+                .map(|(prim, extras)| (prim, None, extras))
+                .collect(),
+        )
+    }
+
+    /// Emit a mesh with an optional custom name, optional per-primitive `VEC3`
+    /// `COLOR_0` attributes (used when `Prim::colors` is `None`), and checked
+    /// [`PrimExtras`].
+    #[allow(clippy::type_complexity)]
+    pub fn add_mesh_with_vec3_colors(
+        &mut self,
+        name: Option<&str>,
+        prims: Vec<(Prim, Option<Vec<[f32; 3]>>, PrimExtras)>,
+    ) -> Result<usize, GltfError> {
         let mut mesh_target_count = None;
-        for (prim, extras) in &prims {
+        for (prim, colors_rgb, extras) in &prims {
             if prim.positions.is_empty() || prim.indices.is_empty() {
                 continue;
             }
-            validate_prim(prim, extras)?;
+            validate_prim(prim, colors_rgb.as_deref(), extras)?;
             if let Some(expected) = mesh_target_count {
                 if extras.morph_targets.len() != expected {
                     return Err(GltfError::MorphTargetCount {
@@ -42,12 +75,17 @@ impl GltfBuilder {
                 mesh_target_count = Some(extras.morph_targets.len());
             }
         }
-        Ok(self.emit_mesh(prims))
+        Ok(self.emit_mesh(name, prims))
     }
 
-    fn emit_mesh(&mut self, prims: Vec<(Prim, PrimExtras)>) -> usize {
+    #[allow(clippy::type_complexity)]
+    fn emit_mesh(
+        &mut self,
+        name: Option<&str>,
+        prims: Vec<(Prim, Option<Vec<[f32; 3]>>, PrimExtras)>,
+    ) -> usize {
         let mut json_prims = Vec::new();
-        for (p, extras) in prims {
+        for (p, colors_rgb, extras) in prims {
             if p.positions.is_empty() || p.indices.is_empty() {
                 continue;
             }
@@ -63,6 +101,9 @@ impl GltfBuilder {
             }
             if let Some(col) = &p.colors {
                 let a = self.add_vec4(col, Some(ARRAY_BUFFER));
+                attrs.push(("COLOR_0", Json::UInt(a as u64)));
+            } else if let Some(col_rgb) = &colors_rgb {
+                let a = self.add_vec3(col_rgb, Some(ARRAY_BUFFER));
                 attrs.push(("COLOR_0", Json::UInt(a as u64)));
             }
             if let Some(j) = &p.joints {
@@ -106,8 +147,12 @@ impl GltfBuilder {
             }
             json_prims.push(Json::Obj(fields));
         }
-        self.meshes
-            .push(Json::Obj(vec![("primitives", Json::Arr(json_prims))]));
+        let mut mesh_fields = Vec::new();
+        if let Some(mesh_name) = name {
+            mesh_fields.push(("name", Json::Str(mesh_name.to_string())));
+        }
+        mesh_fields.push(("primitives", Json::Arr(json_prims)));
+        self.meshes.push(Json::Obj(mesh_fields));
         self.meshes.len() - 1
     }
 }
@@ -129,7 +174,11 @@ fn validate_attribute_len<T>(
     Ok(())
 }
 
-fn validate_prim(prim: &Prim, extras: &PrimExtras) -> Result<(), GltfError> {
+fn validate_prim(
+    prim: &Prim,
+    colors_rgb: Option<&[[f32; 3]]>,
+    extras: &PrimExtras,
+) -> Result<(), GltfError> {
     let vertex_count = prim.positions.len();
     if prim
         .positions
@@ -146,6 +195,7 @@ fn validate_prim(prim: &Prim, extras: &PrimExtras) -> Result<(), GltfError> {
     )?;
     validate_attribute_len(prim.uvs.as_deref(), vertex_count, "TEXCOORD_0")?;
     validate_attribute_len(prim.colors.as_deref(), vertex_count, "COLOR_0")?;
+    validate_attribute_len(colors_rgb, vertex_count, "COLOR_0")?;
     validate_attribute_len(prim.joints.as_deref(), vertex_count, "JOINTS_0")?;
     validate_attribute_len(prim.weights.as_deref(), vertex_count, "WEIGHTS_0")?;
     validate_attribute_len(extras.joints_1.as_deref(), vertex_count, "JOINTS_1")?;
@@ -179,6 +229,7 @@ fn validate_prim(prim: &Prim, extras: &PrimExtras) -> Result<(), GltfError> {
         .flatten()
         .chain(prim.uvs.iter().flatten().flatten())
         .chain(prim.colors.iter().flatten().flatten())
+        .chain(colors_rgb.into_iter().flatten().flatten())
         .chain(prim.weights.iter().flatten().flatten())
         .chain(extras.weights_1.iter().flatten().flatten())
     {

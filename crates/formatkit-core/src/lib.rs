@@ -89,7 +89,12 @@ mod bits;
 pub use bits::{Bit, BitRange, BitValueTooWide};
 
 mod bit_cursor;
-pub use bit_cursor::{LsbBitCursor, LsbBitWriter, MsbBitCursor, MsbBitWriter};
+pub use bit_cursor::{
+    bit_table_byte_len, pack_lsb_bit_table, pack_lsb_bit_table_into, pack_msb_bit_table,
+    pack_msb_bit_table_into, unpack_lsb_bit_table, unpack_lsb_bit_table_into, unpack_msb_bit_table,
+    unpack_msb_bit_table_into, BitOrder, LsbBitCursor, LsbBitWriter, MsbBitCursor, MsbBitWriter,
+    WordBitReader, WordBitWidth, WordBitWriter,
+};
 
 mod interleaved_bits;
 pub use interleaved_bits::{
@@ -165,8 +170,11 @@ pub use transformed_member::{materialize_transformed_member, TransformMaterializ
 /// Fixed, prefixed, and NUL-terminated string helpers (plus optional Shift-JIS tables).
 pub mod text;
 pub use text::{
-    fixed_field, nul_terminated, nul_terminated_len, u16_be_prefixed, u16_le_prefixed, u8_prefixed,
-    write_nul_or_full, write_nul_padded, write_nul_terminated,
+    decode_utf16_be, decode_utf16_le, encode_utf16_be, encode_utf16_le, fixed_field,
+    nul_terminated, nul_terminated_len, nul_terminated_utf16_be, nul_terminated_utf16_le,
+    u16_be_prefixed, u16_le_prefixed, u8_prefixed, write_nul_or_full, write_nul_padded,
+    write_nul_terminated, write_nul_terminated_utf16_be, write_nul_terminated_utf16_le,
+    write_u16_be_prefixed, write_u16_le_prefixed, write_u8_prefixed,
 };
 
 mod bounded_cstr;
@@ -189,12 +197,14 @@ pub use bit_rows::MsbFirst1bppRows;
 pub mod bcd;
 pub use bcd::{bcd_to_u8, u8_to_bcd};
 
-/// Incremental CRC-16, CRC-32, Adler-32, and configurable fold checksums.
+/// Incremental CRC-8, CRC-16, CRC-32, Adler-32, Fletcher, one's-complement, and configurable fold checksums.
 pub mod checksum;
 pub use checksum::{
-    adler32, compute_with_zeroed_range, crc32_iso_hdlc, crc32_mpeg2, sum_bytes_u16, xor_bytes,
-    Adler32, Crc16, Crc16Params, Crc32, Crc32IsoHdlc, Crc32Mpeg2, Crc32Params, FoldChecksum,
-    FoldOp, FoldUnit,
+    adler32, compute_with_segments_and_exclusions, compute_with_zeroed_range, crc32_iso_hdlc,
+    crc32_mpeg2, feed_masked_segments, fletcher16, fletcher32, ones_complement_16,
+    rfc1071_checksum, sum_bytes_u16, xor_bytes, Adler32, Crc16, Crc16Params, Crc32, Crc32IsoHdlc,
+    Crc32Mpeg2, Crc32Params, Crc8, Crc8Params, Fletcher16, Fletcher32, FoldChecksum, FoldOp,
+    FoldTailPolicy, FoldUnit, MaskMode, OnesComplement16,
 };
 
 /// Scanner for contiguous aligned 32-bit pointer tables.

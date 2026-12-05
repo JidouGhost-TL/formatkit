@@ -305,6 +305,101 @@ pub fn decode_masked(
     Ok(out)
 }
 
+fn quantize_channel(value: u8, bits: u32) -> u32 {
+    if bits == 0 {
+        return 0;
+    }
+    if bits < 8 {
+        return u32::from(value >> (8 - bits));
+    }
+    if bits == 8 {
+        return u32::from(value);
+    }
+    let extra = bits - 8;
+    let v = u32::from(value);
+    if extra < 8 {
+        (v << extra) | (v >> (8 - extra))
+    } else {
+        v << extra
+    }
+}
+
+/// Encode tightly packed RGBA8888 pixels into uncompressed texels described by
+/// channel masks.
+///
+/// Inverse of [`decode_masked`]: writes `bits_per_pixel / 8` little-endian
+/// bytes per texel. When `masks.alpha == 0`, the alpha channel is omitted.
+/// Any texel decoded by [`decode_masked`] with contiguous masks round-trips
+/// losslessly through `encode_masked`.
+pub fn encode_masked(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    bits_per_pixel: u32,
+    masks: ChannelMasks,
+) -> Result<Vec<u8>> {
+    let texel_bytes = (bits_per_pixel / 8) as usize;
+    if texel_bytes == 0 || texel_bytes > 4 || !bits_per_pixel.is_multiple_of(8) {
+        return Err(Error::Unsupported(format!(
+            "DDS {bits_per_pixel}-bit uncompressed texel"
+        )));
+    }
+    let (width, height) = (width as usize, height as usize);
+    let count = width
+        .checked_mul(height)
+        .ok_or_else(|| Error::Malformed("masked pixel count overflow".into()))?;
+    let needed_rgba = count
+        .checked_mul(4)
+        .ok_or_else(|| Error::Malformed("masked pixel input extent overflow".into()))?;
+    if rgba.len() < needed_rgba {
+        return Err(Error::Truncated {
+            offset: 0,
+            needed: needed_rgba,
+            available: rgba.len(),
+        });
+    }
+    if rgba.len() != needed_rgba {
+        return Err(Error::Malformed(format!(
+            "masked pixel RGBA input length mismatch: expected {needed_rgba}, got {}",
+            rgba.len()
+        )));
+    }
+    let output_len = count
+        .checked_mul(texel_bytes)
+        .ok_or_else(|| Error::Malformed("masked pixel output extent overflow".into()))?;
+
+    let channel = |mask: u32| -> (u32, u32) {
+        if mask == 0 {
+            (0, 0)
+        } else {
+            (
+                mask.trailing_zeros(),
+                32 - mask.leading_zeros() - mask.trailing_zeros(),
+            )
+        }
+    };
+    let (r_shift, r_bits) = channel(masks.red);
+    let (g_shift, g_bits) = channel(masks.green);
+    let (b_shift, b_bits) = channel(masks.blue);
+    let (a_shift, a_bits) = channel(masks.alpha);
+
+    let mut out = vec![0u8; output_len];
+    for i in 0..count {
+        let r = (quantize_channel(rgba[i * 4], r_bits) << r_shift) & masks.red;
+        let g = (quantize_channel(rgba[i * 4 + 1], g_bits) << g_shift) & masks.green;
+        let b = (quantize_channel(rgba[i * 4 + 2], b_bits) << b_shift) & masks.blue;
+        let a = if masks.alpha == 0 {
+            0
+        } else {
+            (quantize_channel(rgba[i * 4 + 3], a_bits) << a_shift) & masks.alpha
+        };
+        let texel = r | g | b | a;
+        let le = texel.to_le_bytes();
+        out[i * texel_bytes..(i + 1) * texel_bytes].copy_from_slice(&le[..texel_bytes]);
+    }
+    Ok(out)
+}
+
 impl DxtFormat {
     /// Bytes occupied by one 4×4 block.
     pub fn block_bytes(self) -> usize {
@@ -369,5 +464,47 @@ mod tests {
             Err(Error::Truncated { .. })
         ));
         assert!(decode_masked(&[], u32::MAX, u32::MAX, 32, masks).is_err());
+    }
+
+    #[test]
+    fn encode_masked_round_trips_16bit_24bit_and_32bit_layouts() {
+        // RGB565
+        let rgb565 = ChannelMasks {
+            red: 0xF800,
+            green: 0x07E0,
+            blue: 0x001F,
+            alpha: 0,
+        };
+        let raw16 = [0x00, 0x00, 0x1F, 0x00, 0xE0, 0x07, 0x00, 0xF8, 0xFF, 0xFF];
+        let rgba = decode_masked(&raw16, 5, 1, 16, rgb565).unwrap();
+        let reencoded = encode_masked(&rgba, 5, 1, 16, rgb565).unwrap();
+        assert_eq!(reencoded, raw16);
+
+        // BGR888 (24-bit)
+        let bgr888 = ChannelMasks {
+            red: 0x00FF_0000,
+            green: 0x0000_FF00,
+            blue: 0x0000_00FF,
+            alpha: 0,
+        };
+        let raw24 = [0x11, 0x22, 0x33, 0xAA, 0xBB, 0xCC];
+        let rgba24 = decode_masked(&raw24, 2, 1, 24, bgr888).unwrap();
+        assert_eq!(encode_masked(&rgba24, 2, 1, 24, bgr888).unwrap(), raw24);
+
+        // BGRA8888 (32-bit)
+        let bgra8888 = ChannelMasks {
+            red: 0x00FF_0000,
+            green: 0x0000_FF00,
+            blue: 0x0000_00FF,
+            alpha: 0xFF00_0000,
+        };
+        let raw32 = [0x10, 0x20, 0x30, 0x80, 0xFF, 0x00, 0x55, 0xFF];
+        let rgba32 = decode_masked(&raw32, 2, 1, 32, bgra8888).unwrap();
+        assert_eq!(encode_masked(&rgba32, 2, 1, 32, bgra8888).unwrap(), raw32);
+
+        // Validation
+        assert!(encode_masked(&[0u8; 3], 1, 1, 16, rgb565).is_err());
+        assert!(encode_masked(&[0u8; 8], 1, 1, 16, rgb565).is_err());
+        assert!(encode_masked(&[0u8; 4], 1, 1, 12, rgb565).is_err());
     }
 }

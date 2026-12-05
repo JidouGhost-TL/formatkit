@@ -145,14 +145,58 @@ const HASH_NONE: u32 = u32::MAX;
 const MAX_HASH_WINDOW: usize = 1 << 20;
 
 #[inline]
+fn hash2(b0: u8, b1: u8) -> usize {
+    let v = (u32::from(b0) << 8) | u32::from(b1);
+    ((v.wrapping_mul(0x9E37_79B1)) >> (32 - HASH_BITS)) as usize & HASH_MASK
+}
+
+#[inline]
 fn hash3(b0: u8, b1: u8, b2: u8) -> usize {
     let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
     ((v.wrapping_mul(0x1E35_A7BD)) >> (32 - HASH_BITS)) as usize & HASH_MASK
 }
 
+#[inline]
+fn hash4(b0: u8, b1: u8, b2: u8, b3: u8) -> usize {
+    let v = u32::from_le_bytes([b0, b1, b2, b3]);
+    ((v.wrapping_mul(0x2654_4357)) >> (32 - HASH_BITS)) as usize & HASH_MASK
+}
+
+/// Hash key indexing strategy for [`HashMatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HashIndexMode {
+    /// Index 3-byte sequences at every byte offset (default; optimal for `min_len >= 3`).
+    #[default]
+    Byte3,
+    /// Index 2-byte sequences at every byte offset (supports `min_len == 2` without linear fallback).
+    Byte2,
+    /// Index 4-byte (two 16-bit word) sequences at even byte offsets (for 16-bit word-aligned LZSS).
+    Word16Pair,
+}
+
+impl HashIndexMode {
+    #[inline]
+    const fn key_len(self) -> usize {
+        match self {
+            Self::Byte3 => 3,
+            Self::Byte2 => 2,
+            Self::Word16Pair => 4,
+        }
+    }
+
+    #[inline]
+    fn hash_at(self, data: &[u8], pos: usize) -> usize {
+        match self {
+            Self::Byte3 => hash3(data[pos], data[pos + 1], data[pos + 2]),
+            Self::Byte2 => hash2(data[pos], data[pos + 1]),
+            Self::Word16Pair => hash4(data[pos], data[pos + 1], data[pos + 2], data[pos + 3]),
+        }
+    }
+}
+
 /// Hash-chain sliding-window match finder for LZ77/LZSS encoders.
 ///
-/// Indexes 3-byte sequences in a caller-supplied input slice using a fixed-size
+/// Indexes byte sequences in a caller-supplied input slice using a fixed-size
 /// hash table and circular `prev` chain, accelerating longest-match queries
 /// while preserving exact nearest-distance tie-breaking semantics identical to
 /// [`find_longest_match`].
@@ -163,16 +207,25 @@ pub struct HashMatcher {
     window_mask: usize,
     max_dist: usize,
     inserted_up_to: usize,
+    mode: HashIndexMode,
 }
 
 impl HashMatcher {
-    /// Create a match finder supporting back-reference distances up to `max_dist`.
+    /// Create a match finder using [`HashIndexMode::Byte3`] supporting
+    /// back-reference distances up to `max_dist`.
     ///
     /// For distances exceeding the internal hash-window ceiling (`1 << 20`),
     /// queries fall back cleanly to [`find_longest_match`] without overflowing
     /// or over-allocating.
     #[must_use]
     pub fn new(max_dist: usize) -> Self {
+        Self::with_mode(max_dist, HashIndexMode::Byte3)
+    }
+
+    /// Create a match finder with an explicit [`HashIndexMode`] supporting
+    /// back-reference distances up to `max_dist`.
+    #[must_use]
+    pub fn with_mode(max_dist: usize, mode: HashIndexMode) -> Self {
         let clamped = max_dist.max(1);
         let window_size = if clamped <= MAX_HASH_WINDOW {
             clamped.checked_next_power_of_two()
@@ -186,6 +239,7 @@ impl HashMatcher {
                 window_mask: size - 1,
                 max_dist,
                 inserted_up_to: 0,
+                mode,
             },
             None => Self {
                 head: Vec::new(),
@@ -193,8 +247,15 @@ impl HashMatcher {
                 window_mask: 0,
                 max_dist,
                 inserted_up_to: 0,
+                mode,
             },
         }
+    }
+
+    /// Return the configured [`HashIndexMode`].
+    #[must_use]
+    pub const fn mode(&self) -> HashIndexMode {
+        self.mode
     }
 
     /// Reset all hash chains so the matcher can be reused on a new input buffer.
@@ -204,11 +265,18 @@ impl HashMatcher {
         self.inserted_up_to = 0;
     }
 
-    /// Index a single position `pos` into the 3-byte hash chain.
+    /// Index a single position `pos` into the hash chain.
     #[inline]
     pub fn insert(&mut self, data: &[u8], pos: usize) {
-        if !self.prev.is_empty() && pos + 3 <= data.len() && pos < HASH_NONE as usize {
-            let h = hash3(data[pos], data[pos + 1], data[pos + 2]);
+        if self.prev.is_empty() || pos >= HASH_NONE as usize {
+            return;
+        }
+        if self.mode == HashIndexMode::Word16Pair && (pos & 1) != 0 {
+            return;
+        }
+        let key_len = self.mode.key_len();
+        if pos + key_len <= data.len() {
+            let h = self.mode.hash_at(data, pos);
             let slot = pos & self.window_mask;
             self.prev[slot] = self.head[h];
             self.head[h] = pos as u32;
@@ -216,13 +284,14 @@ impl HashMatcher {
     }
 
     /// Index all positions in `self.inserted_up_to..pos` so queries at `pos`
-    /// see every preceding 3-byte sequence in the window.
+    /// see every preceding key sequence in the window.
     #[inline]
     pub fn advance_to(&mut self, data: &[u8], pos: usize) {
         if self.prev.is_empty() {
             return;
         }
-        let target = pos.min(data.len().saturating_sub(2));
+        let key_len = self.mode.key_len();
+        let target = pos.min(data.len().saturating_sub(key_len - 1));
         while self.inserted_up_to < target {
             let p = self.inserted_up_to;
             self.insert(data, p);
@@ -236,9 +305,7 @@ impl HashMatcher {
     /// Find the longest match ending before `pos` for `data[pos..]`, returning
     /// `Some((distance, length))` with exact nearest-distance tie-breaking.
     ///
-    /// Automatically advances the internal hash index up to `pos`. For
-    /// `min_len < 3` or inputs exceeding `u32::MAX - 1` bytes, falls back to
-    /// [`find_longest_match`].
+    /// Automatically advances the internal hash index up to `pos`.
     pub fn find_longest_match(
         &mut self,
         data: &[u8],
@@ -247,6 +314,21 @@ impl HashMatcher {
         min_len: usize,
         max_len: usize,
     ) -> Option<(usize, usize)> {
+        self.find_longest_match_filtered(data, pos, min_dist, min_len, max_len, |_, _| true)
+    }
+
+    /// Find the longest match ending before `pos` for `data[pos..]` that
+    /// satisfies `accept(distance, length)`, returning `Some((distance, length))`
+    /// with exact nearest-distance tie-breaking.
+    pub fn find_longest_match_filtered(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        min_dist: usize,
+        min_len: usize,
+        max_len: usize,
+        mut accept: impl FnMut(usize, usize) -> bool,
+    ) -> Option<(usize, usize)> {
         if pos >= data.len()
             || min_dist == 0
             || min_dist > self.max_dist
@@ -254,9 +336,6 @@ impl HashMatcher {
             || min_len > max_len
         {
             return None;
-        }
-        if self.prev.is_empty() || min_len < 3 || data.len() >= HASH_NONE as usize {
-            return find_longest_match(data, pos, min_dist, self.max_dist, min_len, max_len);
         }
         let avail = data.len() - pos;
         let limit = max_len.min(avail);
@@ -268,13 +347,37 @@ impl HashMatcher {
             return None;
         }
 
+        let key_len = self.mode.key_len();
+        let use_hash = !self.prev.is_empty()
+            && min_len >= key_len
+            && data.len() < HASH_NONE as usize
+            && (self.mode != HashIndexMode::Word16Pair || (pos & 1) == 0);
+
+        if !use_hash {
+            let mut best_dist = 0usize;
+            let mut best_len = 0usize;
+            for dist in min_dist..=upper_dist {
+                let cand = pos - dist;
+                let mut len = 0usize;
+                while len < limit && data[cand + len] == data[pos + len] {
+                    len += 1;
+                }
+                if len >= min_len && len > best_len && accept(dist, len) {
+                    best_dist = dist;
+                    best_len = len;
+                    if best_len == limit {
+                        break;
+                    }
+                }
+            }
+            return (best_len >= min_len).then_some((best_dist, best_len));
+        }
+
         self.advance_to(data, pos);
 
         let min_cand = pos - upper_dist;
-        let b0 = data[pos];
-        let b1 = data[pos + 1];
-        let b2 = data[pos + 2];
-        let h = hash3(b0, b1, b2);
+        let h = self.mode.hash_at(data, pos);
+        let key_slice = &data[pos..pos + key_len];
 
         let mut best_dist = 0usize;
         let mut best_len = 0usize;
@@ -288,11 +391,9 @@ impl HashMatcher {
             let dist = pos - cand;
             if dist >= min_dist
                 && (best_len < min_len || data[cand + best_len] == data[pos + best_len])
-                && data[cand] == b0
-                && data[cand + 1] == b1
-                && data[cand + 2] == b2
+                && &data[cand..cand + key_len] == key_slice
             {
-                let mut len = 3usize;
+                let mut len = key_len;
                 while len + 8 <= limit
                     && data[cand + len..cand + len + 8] == data[pos + len..pos + len + 8]
                 {
@@ -301,7 +402,7 @@ impl HashMatcher {
                 while len < limit && data[cand + len] == data[pos + len] {
                     len += 1;
                 }
-                if len >= min_len && len > best_len {
+                if len >= min_len && len > best_len && accept(dist, len) {
                     best_dist = dist;
                     best_len = len;
                     if best_len == limit {
@@ -581,5 +682,24 @@ mod tests {
         let mut matcher = HashMatcher::new(usize::MAX);
         let data = b"abcdefabcdef";
         assert_eq!(matcher.find_longest_match(data, 6, 1, 3, 18), Some((6, 6)));
+    }
+
+    #[test]
+    fn hash_matcher_modes_and_filtered_match() {
+        // Byte2 finds 2-byte matches via hash chain and matches linear scan.
+        let data = b"abXXabYYabXX";
+        let mut m2 = HashMatcher::with_mode(64, HashIndexMode::Byte2);
+        assert_eq!(m2.mode(), HashIndexMode::Byte2);
+        assert_eq!(m2.find_longest_match(data, 4, 1, 2, 8), Some((4, 2)));
+        assert_eq!(m2.find_longest_match(data, 8, 1, 2, 8), Some((8, 4)));
+
+        // Filtered match rejects distance == 8 and accepts distance == 4.
+        let filtered = m2.find_longest_match_filtered(data, 8, 1, 2, 8, |dist, _len| dist <= 4);
+        assert_eq!(filtered, Some((4, 2)));
+
+        // Word16Pair indexes even offsets only.
+        let words = [0x11u8, 0x22, 0x33, 0x44, 0x99, 0x88, 0x11, 0x22, 0x33, 0x44];
+        let mut mw = HashMatcher::with_mode(64, HashIndexMode::Word16Pair);
+        assert_eq!(mw.find_longest_match(&words, 6, 2, 4, 16), Some((6, 4)));
     }
 }

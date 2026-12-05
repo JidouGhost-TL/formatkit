@@ -68,6 +68,14 @@ impl GltfBuilder {
             .generator
             .take()
             .unwrap_or_else(|| "formatkit-gltf".to_string());
+        let mut scene_fields = Vec::new();
+        if let Some(scene_name) = self.scene_name.take() {
+            scene_fields.push(("name", Json::Str(scene_name)));
+        }
+        scene_fields.push((
+            "nodes",
+            Json::Arr(scene_roots.iter().map(|&n| Json::UInt(n as u64)).collect()),
+        ));
         let mut root = vec![
             (
                 "asset",
@@ -77,13 +85,7 @@ impl GltfBuilder {
                 ]),
             ),
             ("scene", Json::UInt(0)),
-            (
-                "scenes",
-                Json::Arr(vec![Json::Obj(vec![(
-                    "nodes",
-                    Json::Arr(scene_roots.iter().map(|&n| Json::UInt(n as u64)).collect()),
-                )])]),
-            ),
+            ("scenes", Json::Arr(vec![Json::Obj(scene_fields)])),
             ("nodes", Json::Arr(nodes_json)),
         ];
         if self.uses_unlit {

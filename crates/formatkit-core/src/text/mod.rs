@@ -187,6 +187,231 @@ pub fn u16_be_prefixed(bytes: &[u8]) -> Result<&[u8]> {
     })
 }
 
+/// Write a `u8` byte count followed by `value` into `field`.
+///
+/// Validates `value.len() <= u8::MAX` and output capacity before mutating `field`.
+pub fn write_u8_prefixed(field: &mut [u8], value: &[u8]) -> Result<()> {
+    let len = u8::try_from(value.len()).map_err(|_| Error::InvalidField {
+        what: "u8-prefixed byte string length",
+        value: value.len() as u64,
+    })?;
+    let needed = 1 + value.len();
+    require_capacity(field, needed)?;
+    field[0] = len;
+    field[1..needed].copy_from_slice(value);
+    Ok(())
+}
+
+/// Write a little-endian `u16` byte count followed by `value` into `field`.
+///
+/// Validates `value.len() <= u16::MAX` and output capacity before mutating `field`.
+pub fn write_u16_le_prefixed(field: &mut [u8], value: &[u8]) -> Result<()> {
+    let len = u16::try_from(value.len()).map_err(|_| Error::InvalidField {
+        what: "u16-prefixed byte string length",
+        value: value.len() as u64,
+    })?;
+    let needed = 2 + value.len();
+    require_capacity(field, needed)?;
+    field[..2].copy_from_slice(&len.to_le_bytes());
+    field[2..needed].copy_from_slice(value);
+    Ok(())
+}
+
+/// Write a big-endian `u16` byte count followed by `value` into `field`.
+///
+/// Validates `value.len() <= u16::MAX` and output capacity before mutating `field`.
+pub fn write_u16_be_prefixed(field: &mut [u8], value: &[u8]) -> Result<()> {
+    let len = u16::try_from(value.len()).map_err(|_| Error::InvalidField {
+        what: "u16-prefixed byte string length",
+        value: value.len() as u64,
+    })?;
+    let needed = 2 + value.len();
+    require_capacity(field, needed)?;
+    field[..2].copy_from_slice(&len.to_be_bytes());
+    field[2..needed].copy_from_slice(value);
+    Ok(())
+}
+
+/// Decode a UTF-16LE byte slice into a Rust `String`.
+///
+/// Rejects odd byte lengths with [`Error::InvalidField`] and unpaired surrogates
+/// with [`Error::Malformed`].
+pub fn decode_utf16_le(bytes: &[u8]) -> Result<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(Error::InvalidField {
+            what: "UTF-16LE byte length",
+            value: bytes.len() as u64,
+        });
+    }
+    let iter = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&w| u16::from_le_bytes(w));
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(iter) {
+        match ch {
+            Ok(c) => out.push(c),
+            Err(err) => {
+                return Err(Error::Malformed(format!(
+                    "invalid UTF-16LE surrogate {:#06x}",
+                    err.unpaired_surrogate()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a UTF-16BE byte slice into a Rust `String`.
+///
+/// Rejects odd byte lengths with [`Error::InvalidField`] and unpaired surrogates
+/// with [`Error::Malformed`].
+pub fn decode_utf16_be(bytes: &[u8]) -> Result<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(Error::InvalidField {
+            what: "UTF-16BE byte length",
+            value: bytes.len() as u64,
+        });
+    }
+    let iter = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&w| u16::from_be_bytes(w));
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(iter) {
+        match ch {
+            Ok(c) => out.push(c),
+            Err(err) => {
+                return Err(Error::Malformed(format!(
+                    "invalid UTF-16BE surrogate {:#06x}",
+                    err.unpaired_surrogate()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Encode a UTF-8 string slice as UTF-16LE bytes.
+#[must_use]
+pub fn encode_utf16_le(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len().saturating_mul(2));
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// Encode a UTF-8 string slice as UTF-16BE bytes.
+#[must_use]
+pub fn encode_utf16_be(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len().saturating_mul(2));
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    out
+}
+
+/// Decode a NUL-terminated (`0x0000`) UTF-16LE string within `max_bytes` bytes.
+pub fn nul_terminated_utf16_le(bytes: &[u8], max_bytes: usize) -> Result<String> {
+    let bounded = bytes.get(..max_bytes).unwrap_or(bytes);
+    let pairs = bounded.as_chunks::<2>().0;
+    if let Some(unit_end) = pairs.iter().position(|&w| w == [0, 0]) {
+        return decode_utf16_le(&bounded[..unit_end * 2]);
+    }
+    if bytes.len() < max_bytes {
+        Err(Error::Truncated {
+            offset: 0,
+            needed: max_bytes,
+            available: bytes.len(),
+        })
+    } else {
+        Err(Error::Malformed(format!(
+            "UTF-16LE string has no NUL within {max_bytes} bytes"
+        )))
+    }
+}
+
+/// Decode a NUL-terminated (`0x0000`) UTF-16BE string within `max_bytes` bytes.
+pub fn nul_terminated_utf16_be(bytes: &[u8], max_bytes: usize) -> Result<String> {
+    let bounded = bytes.get(..max_bytes).unwrap_or(bytes);
+    let pairs = bounded.as_chunks::<2>().0;
+    if let Some(unit_end) = pairs.iter().position(|&w| w == [0, 0]) {
+        return decode_utf16_be(&bounded[..unit_end * 2]);
+    }
+    if bytes.len() < max_bytes {
+        Err(Error::Truncated {
+            offset: 0,
+            needed: max_bytes,
+            available: bytes.len(),
+        })
+    } else {
+        Err(Error::Malformed(format!(
+            "UTF-16BE string has no NUL within {max_bytes} bytes"
+        )))
+    }
+}
+
+/// Write `value` as UTF-16LE followed by a `0x0000` NUL terminator into `field`.
+///
+/// Rejects embedded NULs (`'\0'`) and insufficient capacity before mutating `field`.
+pub fn write_nul_terminated_utf16_le(field: &mut [u8], value: &str) -> Result<()> {
+    if let Some(idx) = value.find('\0') {
+        return Err(Error::InvalidField {
+            what: "UTF-16 string embedded NUL position",
+            value: idx as u64,
+        });
+    }
+    let units = value.encode_utf16().count();
+    let needed =
+        units
+            .checked_add(1)
+            .and_then(|u| u.checked_mul(2))
+            .ok_or(Error::InvalidField {
+                what: "UTF-16 string byte length",
+                value: u64::MAX,
+            })?;
+    require_capacity(field, needed)?;
+    let mut pos = 0usize;
+    for unit in value.encode_utf16() {
+        field[pos..pos + 2].copy_from_slice(&unit.to_le_bytes());
+        pos += 2;
+    }
+    field[pos..pos + 2].copy_from_slice(&[0, 0]);
+    Ok(())
+}
+
+/// Write `value` as UTF-16BE followed by a `0x0000` NUL terminator into `field`.
+///
+/// Rejects embedded NULs (`'\0'`) and insufficient capacity before mutating `field`.
+pub fn write_nul_terminated_utf16_be(field: &mut [u8], value: &str) -> Result<()> {
+    if let Some(idx) = value.find('\0') {
+        return Err(Error::InvalidField {
+            what: "UTF-16 string embedded NUL position",
+            value: idx as u64,
+        });
+    }
+    let units = value.encode_utf16().count();
+    let needed =
+        units
+            .checked_add(1)
+            .and_then(|u| u.checked_mul(2))
+            .ok_or(Error::InvalidField {
+                what: "UTF-16 string byte length",
+                value: u64::MAX,
+            })?;
+    require_capacity(field, needed)?;
+    let mut pos = 0usize;
+    for unit in value.encode_utf16() {
+        field[pos..pos + 2].copy_from_slice(&unit.to_be_bytes());
+        pos += 2;
+    }
+    field[pos..pos + 2].copy_from_slice(&[0, 0]);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +490,89 @@ mod tests {
         let mut empty = [];
         assert!(write_nul_terminated(&mut empty, b"").is_err());
         write_nul_or_full(&mut empty, b"").unwrap();
+    }
+
+    #[test]
+    fn prefixed_writers_round_trip_and_validate_transactionally() {
+        let mut buf = [0xAA; 8];
+        write_u8_prefixed(&mut buf, b"abc").unwrap();
+        assert_eq!(u8_prefixed(&buf).unwrap(), b"abc");
+        assert_eq!(&buf[4..], &[0xAA; 4]);
+
+        let mut buf16 = [0xAA; 8];
+        write_u16_le_prefixed(&mut buf16, b"hello").unwrap();
+        assert_eq!(u16_le_prefixed(&buf16).unwrap(), b"hello");
+
+        let mut buf16be = [0xAA; 8];
+        write_u16_be_prefixed(&mut buf16be, b"world").unwrap();
+        assert_eq!(u16_be_prefixed(&buf16be).unwrap(), b"world");
+
+        // Length overflow and short buffer leave output unchanged.
+        let long = vec![b'x'; 256];
+        let mut untouched = [0x55; 4];
+        assert!(write_u8_prefixed(&mut untouched, &long).is_err());
+        assert!(write_u8_prefixed(&mut untouched, b"1234").is_err());
+        assert!(write_u16_le_prefixed(&mut untouched, b"123").is_err());
+        assert!(write_u16_be_prefixed(&mut untouched, b"123").is_err());
+        assert_eq!(untouched, [0x55; 4]);
+    }
+
+    #[test]
+    fn utf16_encode_decode_and_nul_terminated_round_trip() {
+        // Includes ASCII, BMP non-ASCII, and a non-BMP surrogate pair.
+        let sample = "Hi \u{3042}\u{1F600}";
+        let le = encode_utf16_le(sample);
+        assert_eq!(decode_utf16_le(&le).unwrap(), sample);
+        let be = encode_utf16_be(sample);
+        assert_eq!(decode_utf16_be(&be).unwrap(), sample);
+
+        // Odd byte length and unpaired surrogates are rejected.
+        assert!(matches!(
+            decode_utf16_le(&[0x41]),
+            Err(Error::InvalidField { value: 1, .. })
+        ));
+        assert!(matches!(
+            decode_utf16_be(&[0x00, 0x41, 0x00]),
+            Err(Error::InvalidField { value: 3, .. })
+        ));
+        assert!(decode_utf16_le(&0xD800u16.to_le_bytes()).is_err());
+        assert!(decode_utf16_be(&0xDC00u16.to_be_bytes()).is_err());
+
+        // NUL-terminated UTF-16LE/BE round-trip and transactional error checks.
+        let mut field_le = [0xEE; 20];
+        write_nul_terminated_utf16_le(&mut field_le, sample).unwrap();
+        assert_eq!(
+            nul_terminated_utf16_le(&field_le, field_le.len()).unwrap(),
+            sample
+        );
+
+        let mut field_be = [0xEE; 20];
+        write_nul_terminated_utf16_be(&mut field_be, sample).unwrap();
+        assert_eq!(
+            nul_terminated_utf16_be(&field_be, field_be.len()).unwrap(),
+            sample
+        );
+
+        // Embedded NUL and short buffer are rejected without mutation.
+        let mut short = [0xAA; 4];
+        assert!(write_nul_terminated_utf16_le(&mut short, "a\0b").is_err());
+        assert!(write_nul_terminated_utf16_be(&mut short, "a\0b").is_err());
+        assert!(write_nul_terminated_utf16_le(&mut short, "ab").is_err());
+        assert!(write_nul_terminated_utf16_be(&mut short, "ab").is_err());
+        assert_eq!(short, [0xAA; 4]);
+
+        // Missing NUL: truncated vs malformed.
+        assert!(matches!(
+            nul_terminated_utf16_le(&[0x41, 0x00], 6),
+            Err(Error::Truncated {
+                needed: 6,
+                available: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            nul_terminated_utf16_be(&[0x00, 0x41, 0x00, 0x42], 4),
+            Err(Error::Malformed(_))
+        ));
     }
 }

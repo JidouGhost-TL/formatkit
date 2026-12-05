@@ -24,6 +24,7 @@ pub enum BitOrder {
 /// Okumura's `LZSS.C`. Use [`OkumuraConfig::with_initial_cursor`] for variants
 /// that start writing at a different ring index (for example `0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OkumuraConfig {
     /// Flag-byte bit order: which bit of each flag byte is consumed first.
     pub bit_order: BitOrder,
@@ -42,6 +43,20 @@ impl OkumuraConfig {
             fill,
             initial_cursor: RING - MAX_MATCH,
         }
+    }
+
+    /// Set [`OkumuraConfig::bit_order`].
+    #[must_use]
+    pub const fn with_bit_order(mut self, bit_order: BitOrder) -> Self {
+        self.bit_order = bit_order;
+        self
+    }
+
+    /// Set [`OkumuraConfig::fill`].
+    #[must_use]
+    pub const fn with_fill(mut self, fill: u8) -> Self {
+        self.fill = fill;
+        self
     }
 
     /// Override the initial write cursor into the 4096-byte ring buffer.
@@ -526,23 +541,40 @@ impl MatchTree {
 /// Round-trips for every input, both bit orders and any fill:
 /// `okumura_lzss(&okumura_lzss_compress(s, bo, f), s.len(), bo, f) == Some(s)`.
 pub fn okumura_lzss_compress(src: &[u8], bit_order: BitOrder, fill: u8) -> Vec<u8> {
+    okumura_lzss_compress_with_config(src, OkumuraConfig::new(bit_order, fill))
+}
+
+/// Compress `src` using Okumura ring-buffer LZSS with an explicit [`OkumuraConfig`].
+///
+/// Inverse of [`okumura_lzss_with_config`]. Supports any `initial_cursor`
+/// (wrapped modulo `4096`, matching the 4096-byte ring).
+pub fn okumura_lzss_compress_with_config(src: &[u8], config: OkumuraConfig) -> Vec<u8> {
     if src.is_empty() {
         return Vec::new();
     }
 
+    let bit_order = config.bit_order;
+    let fill = config.fill;
     let mut text = [fill; RING + MAX_MATCH - 1];
     let mut tree = MatchTree::new();
     let mut read = 0usize;
     let mut lookahead = src.len().min(MAX_MATCH);
-    let mut ring_read = 0usize;
-    let mut ring_write = RING - MAX_MATCH;
-    text[ring_write..ring_write + lookahead].copy_from_slice(&src[..lookahead]);
+    let mut ring_write = config.initial_cursor % RING;
+    let mut ring_read = (ring_write + MAX_MATCH) % RING;
+
+    for (i, &byte) in src[..lookahead].iter().enumerate() {
+        let idx = (ring_write + i) % RING;
+        text[idx] = byte;
+        if idx < MAX_MATCH - 1 {
+            text[idx + RING] = byte;
+        }
+    }
     read += lookahead;
 
     // Seed the tree exactly as the original encoder: the F predecessor nodes
     // first, then the current lookahead node.
     for distance in 1..=MAX_MATCH {
-        tree.insert(ring_write - distance, &text);
+        tree.insert((ring_write + RING - distance) % RING, &text);
     }
     tree.insert(ring_write, &text);
 
@@ -858,5 +890,25 @@ mod tests {
     #[test]
     fn short_stream_is_none() {
         assert!(okumura_lzss(&[0xff, b'a'], 4, BitOrder::LsbFirst, 0).is_none());
+    }
+
+    #[test]
+    fn compress_with_config_round_trips_custom_initial_cursors() {
+        let mut data = vec![0x20u8; 24];
+        data.extend_from_slice(b"hello world hello world 0123456789 ");
+        data.extend(core::iter::repeat_n(0x00, 32));
+        data.extend_from_slice(b"hello world hello world!");
+
+        for order in [BitOrder::LsbFirst, BitOrder::MsbFirst] {
+            for fill in [0x00u8, 0x20] {
+                for cursor in [0usize, 123, 0xFEE, 4095] {
+                    let cfg = OkumuraConfig::new(order, fill).with_initial_cursor(cursor);
+                    let compressed = okumura_lzss_compress_with_config(&data, cfg);
+                    let decoded =
+                        okumura_lzss_with_config(&compressed, data.len(), cfg, data.len()).unwrap();
+                    assert_eq!(decoded, data);
+                }
+            }
+        }
     }
 }

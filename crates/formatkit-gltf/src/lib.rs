@@ -96,8 +96,11 @@ pub use gltf::{
     AlphaMode, GltfBuilder, GltfError, GltfSplitOutput, MaterialOptions, MorphTarget, Prim,
     PrimExtras,
 };
-pub use topology::{triangle_fan, triangle_strip};
+pub use topology::{quad_list, triangle_fan, triangle_strip};
 #[cfg(any(feature = "std", feature = "libm"))]
 pub use transform::{
-    normalize_basis_columns, shepperd_quaternion_unnormalized, DegenerateColumnScale,
+    euler_to_quat, mat4_from_trs, mat4_to_trs, normalize_basis_columns, normalize_quaternion,
+    normalize_top4_skin_weights, normalize_vec3, quaternion_multiply, sanitize_matrix,
+    sanitize_vec2, sanitize_vec3, sanitize_vec4, shepperd_quaternion_unnormalized,
+    DegenerateColumnScale, EulerOrder,
 };

@@ -4,6 +4,157 @@
 //! deciding which bytes are covered, how checksums are stored, and whether a
 //! mismatch is fatal.
 
+use crate::prelude::*;
+
+/// Parameters for an 8-bit CRC with matching input/output bit orientation.
+///
+/// Reflected algorithms supply the reflected polynomial (for example `0x8C` for
+/// CRC-8/MAXIM-DOW), while MSB-first algorithms supply the normal polynomial
+/// (for example `0x07` for CRC-8/SMBUS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crc8Params {
+    /// Normal (when `reflected == false`) or reflected (when `reflected == true`) polynomial.
+    pub polynomial: u8,
+    /// Initial shift-register value.
+    pub seed: u8,
+    /// Final XOR mask applied on completion.
+    pub xor_out: u8,
+    /// Whether input bytes and shift-register state are processed LSB first.
+    pub reflected: bool,
+}
+
+impl Crc8Params {
+    /// CRC-8/SMBUS (`poly = 0x07, seed = 0x00, xor_out = 0x00`, MSB-first). Check value: `0xF4`.
+    pub const SMBUS: Self = Self {
+        polynomial: 0x07,
+        seed: 0x00,
+        xor_out: 0x00,
+        reflected: false,
+    };
+
+    /// CRC-8/MAXIM-DOW (`poly = 0x8C` reflected of `0x31`, `seed = 0x00, xor_out = 0x00`). Check value: `0xA1`.
+    pub const MAXIM: Self = Self {
+        polynomial: 0x8c,
+        seed: 0x00,
+        xor_out: 0x00,
+        reflected: true,
+    };
+
+    /// CRC-8/AUTOSAR (`poly = 0x2F, seed = 0xFF, xor_out = 0xFF`, MSB-first). Check value: `0xDF`.
+    pub const AUTOSAR: Self = Self {
+        polynomial: 0x2f,
+        seed: 0xff,
+        xor_out: 0xff,
+        reflected: false,
+    };
+
+    /// CRC-8/SAE-J1850 (`poly = 0x1D, seed = 0xFF, xor_out = 0xFF`, MSB-first). Check value: `0x4B`.
+    pub const SAE_J1850: Self = Self {
+        polynomial: 0x1d,
+        seed: 0xff,
+        xor_out: 0xff,
+        reflected: false,
+    };
+
+    /// Compute the finalized CRC-8 over `bytes`.
+    pub fn compute(self, bytes: &[u8]) -> u8 {
+        let mut state = Crc8::new(self);
+        state.update(bytes);
+        state.finish()
+    }
+
+    /// Compute the finalized CRC-8 over `bytes` with `zero_range` treated as zero bytes.
+    ///
+    /// Validates `zero_range.start <= zero_range.end && zero_range.end <= bytes.len()`
+    /// without allocating a temporary copy of `bytes`.
+    pub fn compute_with_zeroed_range(
+        self,
+        bytes: &[u8],
+        zero_range: core::ops::Range<usize>,
+    ) -> crate::Result<u8> {
+        if zero_range.start > zero_range.end {
+            return Err(crate::Error::InvalidField {
+                what: "checksum zero range start",
+                value: zero_range.start as u64,
+            });
+        }
+        if zero_range.end > bytes.len() {
+            return Err(crate::Error::InvalidField {
+                what: "checksum zero range end",
+                value: zero_range.end as u64,
+            });
+        }
+        let mut state = Crc8::new(self);
+        state.update(&bytes[..zero_range.start]);
+        let zeros = [0u8; 64];
+        let mut remaining = zero_range.len();
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len());
+            state.update(&zeros[..chunk]);
+            remaining -= chunk;
+        }
+        state.update(&bytes[zero_range.end..]);
+        Ok(state.finish())
+    }
+}
+
+/// Incremental CRC-8 arithmetic. Coverage is owner policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crc8 {
+    params: Crc8Params,
+    state: u8,
+}
+
+impl Crc8 {
+    /// Start an incremental CRC-8 calculation with `params`.
+    #[must_use]
+    pub const fn new(params: Crc8Params) -> Self {
+        Self {
+            state: params.seed,
+            params,
+        }
+    }
+
+    /// Incorporate another byte sequence into the running CRC-8 state.
+    pub fn update(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut crc = self.state;
+        let poly = self.params.polynomial;
+        if self.params.reflected {
+            for &byte in bytes {
+                crc ^= byte;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (poly & mask);
+                }
+            }
+        } else {
+            for &byte in bytes {
+                crc ^= byte;
+                for _ in 0..8 {
+                    let mask = (crc >> 7).wrapping_neg();
+                    crc = (crc << 1) ^ (poly & mask);
+                }
+            }
+        }
+        self.state = crc;
+    }
+
+    /// Unfinalized shift-register state, useful for explicit chained records.
+    #[must_use]
+    pub const fn raw_state(self) -> u8 {
+        self.state
+    }
+
+    /// Finalize the CRC-8 by applying `xor_out`.
+    #[must_use]
+    pub const fn finish(self) -> u8 {
+        self.state ^ self.params.xor_out
+    }
+}
+
 /// Parameters for a 16-bit CRC with matching input/output bit orientation.
 ///
 /// Reflected algorithms supply the reflected polynomial (for example 0x8408),
@@ -816,21 +967,42 @@ pub enum FoldOp {
     WeightedByteOffset { base: u64 },
 }
 
+/// How [`FoldChecksum`] handles trailing bytes when the input length is not a
+/// multiple of [`FoldUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FoldTailPolicy {
+    /// Reject inputs whose length is not an exact multiple of the unit width.
+    #[default]
+    Reject,
+    /// Zero-pad the final partial unit with trailing `0x00` bytes.
+    ZeroPad,
+}
+
 /// Configurable arithmetic or bitwise fold checksum over fixed-width units.
 ///
 /// The accumulator is masked to `bits` (`1..=64`) at initialization, after each
-/// step, and after applying `xor_out`. Input length must be an exact multiple
-/// of the selected [`FoldUnit`] width.
+/// step, and after applying `xor_out`. By default ([`FoldTailPolicy::Reject`]),
+/// input length must be an exact multiple of the selected [`FoldUnit`] width;
+/// set [`Self::with_tail_policy`] to [`FoldTailPolicy::ZeroPad`] to zero-pad
+/// a trailing partial unit.
 #[doc(alias = "additive")]
 #[doc(alias = "rolling")]
 #[doc(alias = "xor")]
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FoldChecksum {
+    /// Unit width and byte order decoded at each step.
     pub unit: FoldUnit,
+    /// Accumulation operation applied per unit.
     pub op: FoldOp,
+    /// Output width in bits (`1..=64`).
     pub bits: u8,
+    /// Initial accumulator value (masked to `bits`).
     pub seed: u64,
+    /// Final XOR mask (masked to `bits`).
     pub xor_out: u64,
+    /// Policy for trailing bytes shorter than one [`FoldUnit`].
+    pub tail_policy: FoldTailPolicy,
 }
 
 #[inline]
@@ -846,6 +1018,40 @@ fn rotate_left_bits(value: u64, shift: u32, bits: u8, mask: u64) -> u64 {
 }
 
 impl FoldChecksum {
+    /// Create a fold checksum with `seed = 0`, `xor_out = 0`, and [`FoldTailPolicy::Reject`].
+    #[must_use]
+    pub const fn new(unit: FoldUnit, op: FoldOp, bits: u8) -> Self {
+        Self {
+            unit,
+            op,
+            bits,
+            seed: 0,
+            xor_out: 0,
+            tail_policy: FoldTailPolicy::Reject,
+        }
+    }
+
+    /// Set the initial accumulator seed.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Set the final XOR mask.
+    #[must_use]
+    pub const fn with_xor_out(mut self, xor_out: u64) -> Self {
+        self.xor_out = xor_out;
+        self
+    }
+
+    /// Set how trailing partial units are handled.
+    #[must_use]
+    pub const fn with_tail_policy(mut self, tail_policy: FoldTailPolicy) -> Self {
+        self.tail_policy = tail_policy;
+        self
+    }
+
     /// Compute the fold checksum over `bytes`.
     pub fn compute(&self, bytes: &[u8]) -> crate::Result<u64> {
         self.compute_masked(bytes, 0..0)
@@ -887,7 +1093,7 @@ impl FoldChecksum {
             });
         }
         let unit_size = self.unit.byte_len();
-        if !bytes.len().is_multiple_of(unit_size) {
+        if !bytes.len().is_multiple_of(unit_size) && self.tail_policy == FoldTailPolicy::Reject {
             return Err(crate::Error::InvalidField {
                 what: "checksum input length",
                 value: bytes.len() as u64,
@@ -1046,83 +1252,474 @@ impl FoldChecksum {
             }
         };
 
-        if zero_range.is_empty() {
-            acc = fold_run(acc, 0, bytes, self.unit);
-        } else {
-            let before_units = zero_range.start / unit_size;
-            let after_units_start = zero_range.end.div_ceil(unit_size);
-            let before_end_byte = before_units * unit_size;
-            let after_start_byte = after_units_start * unit_size;
-
-            acc = fold_run(acc, 0, &bytes[..before_end_byte], self.unit);
-
+        let read_unit = |base: usize, masked: bool| -> u64 {
             let read_byte = |pos: usize| -> u8 {
-                if zero_range.contains(&pos) {
+                if pos >= bytes.len() || (masked && zero_range.contains(&pos)) {
                     0
                 } else {
                     bytes[pos]
                 }
             };
+            match self.unit {
+                FoldUnit::Byte => u64::from(read_byte(base)),
+                FoldUnit::U16(crate::Endian::Little) => {
+                    u64::from(u16::from_le_bytes([read_byte(base), read_byte(base + 1)]))
+                }
+                FoldUnit::U16(crate::Endian::Big) => {
+                    u64::from(u16::from_be_bytes([read_byte(base), read_byte(base + 1)]))
+                }
+                FoldUnit::U32(crate::Endian::Little) => u64::from(u32::from_le_bytes([
+                    read_byte(base),
+                    read_byte(base + 1),
+                    read_byte(base + 2),
+                    read_byte(base + 3),
+                ])),
+                FoldUnit::U32(crate::Endian::Big) => u64::from(u32::from_be_bytes([
+                    read_byte(base),
+                    read_byte(base + 1),
+                    read_byte(base + 2),
+                    read_byte(base + 3),
+                ])),
+                FoldUnit::U64(crate::Endian::Little) => u64::from_le_bytes([
+                    read_byte(base),
+                    read_byte(base + 1),
+                    read_byte(base + 2),
+                    read_byte(base + 3),
+                    read_byte(base + 4),
+                    read_byte(base + 5),
+                    read_byte(base + 6),
+                    read_byte(base + 7),
+                ]),
+                FoldUnit::U64(crate::Endian::Big) => u64::from_be_bytes([
+                    read_byte(base),
+                    read_byte(base + 1),
+                    read_byte(base + 2),
+                    read_byte(base + 3),
+                    read_byte(base + 4),
+                    read_byte(base + 5),
+                    read_byte(base + 6),
+                    read_byte(base + 7),
+                ]),
+            }
+        };
+
+        let full_units = bytes.len() / unit_size;
+        let full_bytes_len = full_units * unit_size;
+        let has_tail = full_bytes_len < bytes.len();
+        let total_units = full_units + usize::from(has_tail);
+
+        if zero_range.is_empty() {
+            acc = fold_run(acc, 0, &bytes[..full_bytes_len], self.unit);
+            if has_tail {
+                let val = read_unit(full_bytes_len, false);
+                acc = step_one(acc, val, full_units as u64);
+            }
+        } else {
+            let before_units = zero_range.start / unit_size;
+            let after_units_start = zero_range.end.div_ceil(unit_size).min(total_units);
+            let before_end_byte = before_units * unit_size;
+
+            acc = fold_run(acc, 0, &bytes[..before_end_byte], self.unit);
+
             for idx in before_units..after_units_start {
                 let base = idx * unit_size;
                 let val = if base >= zero_range.start && base + unit_size <= zero_range.end {
                     0u64
                 } else {
-                    match self.unit {
-                        FoldUnit::Byte => u64::from(read_byte(base)),
-                        FoldUnit::U16(crate::Endian::Little) => {
-                            u64::from(u16::from_le_bytes([read_byte(base), read_byte(base + 1)]))
-                        }
-                        FoldUnit::U16(crate::Endian::Big) => {
-                            u64::from(u16::from_be_bytes([read_byte(base), read_byte(base + 1)]))
-                        }
-                        FoldUnit::U32(crate::Endian::Little) => u64::from(u32::from_le_bytes([
-                            read_byte(base),
-                            read_byte(base + 1),
-                            read_byte(base + 2),
-                            read_byte(base + 3),
-                        ])),
-                        FoldUnit::U32(crate::Endian::Big) => u64::from(u32::from_be_bytes([
-                            read_byte(base),
-                            read_byte(base + 1),
-                            read_byte(base + 2),
-                            read_byte(base + 3),
-                        ])),
-                        FoldUnit::U64(crate::Endian::Little) => u64::from_le_bytes([
-                            read_byte(base),
-                            read_byte(base + 1),
-                            read_byte(base + 2),
-                            read_byte(base + 3),
-                            read_byte(base + 4),
-                            read_byte(base + 5),
-                            read_byte(base + 6),
-                            read_byte(base + 7),
-                        ]),
-                        FoldUnit::U64(crate::Endian::Big) => u64::from_be_bytes([
-                            read_byte(base),
-                            read_byte(base + 1),
-                            read_byte(base + 2),
-                            read_byte(base + 3),
-                            read_byte(base + 4),
-                            read_byte(base + 5),
-                            read_byte(base + 6),
-                            read_byte(base + 7),
-                        ]),
-                    }
+                    read_unit(base, true)
                 };
                 acc = step_one(acc, val, idx as u64);
             }
 
-            acc = fold_run(
-                acc,
-                after_units_start,
-                &bytes[after_start_byte..],
-                self.unit,
-            );
+            if after_units_start < full_units {
+                let after_start_byte = after_units_start * unit_size;
+                acc = fold_run(
+                    acc,
+                    after_units_start,
+                    &bytes[after_start_byte..full_bytes_len],
+                    self.unit,
+                );
+            }
+            if has_tail && after_units_start < total_units {
+                let val = read_unit(full_bytes_len, true);
+                acc = step_one(acc, val, full_units as u64);
+            }
         }
 
         Ok((acc ^ self.xor_out) & mask)
     }
+}
+
+/// How [`feed_masked_segments`] and [`compute_with_segments_and_exclusions`]
+/// handle excluded byte ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskMode {
+    /// Replace excluded bytes with `0x00`.
+    Zero,
+    /// Omit excluded bytes from the fed stream.
+    Skip,
+}
+
+fn validate_range(range: &core::ops::Range<usize>, len: usize) -> crate::Result<()> {
+    if range.start > range.end {
+        return Err(crate::Error::InvalidField {
+            what: "checksum range start",
+            value: range.start as u64,
+        });
+    }
+    if range.end > len {
+        return Err(crate::Error::InvalidField {
+            what: "checksum range end",
+            value: range.end as u64,
+        });
+    }
+    Ok(())
+}
+
+/// Feed `segments` of `bytes` into `update` while applying `exclusions` under `mode`,
+/// without allocating.
+///
+/// Validates every range in `segments` and `exclusions` (`start <= end <= bytes.len()`)
+/// before invoking `update`. Unsorted, duplicate, or overlapping `exclusions` are
+/// clipped and merged per segment so bytes are never double-processed or underflowed.
+pub fn feed_masked_segments(
+    bytes: &[u8],
+    segments: &[core::ops::Range<usize>],
+    exclusions: &[core::ops::Range<usize>],
+    mode: MaskMode,
+    mut update: impl FnMut(&[u8]),
+) -> crate::Result<()> {
+    for seg in segments {
+        validate_range(seg, bytes.len())?;
+    }
+    for ex in exclusions {
+        validate_range(ex, bytes.len())?;
+    }
+
+    let zeros = [0u8; 64];
+    for seg in segments {
+        let mut cursor = seg.start;
+        while cursor < seg.end {
+            // Find the earliest clipped non-empty exclusion intersecting `cursor..seg.end`.
+            let mut next_ex: Option<(usize, usize)> = None;
+            for ex in exclusions {
+                let s = ex.start.max(cursor);
+                let e = ex.end.min(seg.end);
+                if s < e {
+                    match next_ex {
+                        None => next_ex = Some((s, e)),
+                        Some((best_s, best_e)) if s < best_s || (s == best_s && e > best_e) => {
+                            next_ex = Some((s, e));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let Some((ex_start, mut ex_end)) = next_ex else {
+                update(&bytes[cursor..seg.end]);
+                break;
+            };
+
+            if ex_start > cursor {
+                update(&bytes[cursor..ex_start]);
+            }
+
+            // Merge any overlapping or adjacent exclusions within this segment.
+            loop {
+                let mut extended = false;
+                for ex in exclusions {
+                    let s = ex.start.max(ex_start);
+                    let e = ex.end.min(seg.end);
+                    if s < e && s <= ex_end && e > ex_end {
+                        ex_end = e;
+                        extended = true;
+                    }
+                }
+                if !extended {
+                    break;
+                }
+            }
+
+            if mode == MaskMode::Zero {
+                let mut remaining = ex_end - ex_start;
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len());
+                    update(&zeros[..chunk]);
+                    remaining -= chunk;
+                }
+            }
+
+            cursor = ex_end;
+        }
+    }
+
+    Ok(())
+}
+
+/// Materialize masked `segments` of `bytes` (applying `exclusions` under `mode`)
+/// into a contiguous buffer and pass it to `f`.
+///
+/// Validates all ranges via [`feed_masked_segments`] before allocating.
+pub fn compute_with_segments_and_exclusions<T, F>(
+    bytes: &[u8],
+    segments: &[core::ops::Range<usize>],
+    exclusions: &[core::ops::Range<usize>],
+    mode: MaskMode,
+    f: F,
+) -> crate::Result<T>
+where
+    F: FnOnce(&[u8]) -> crate::Result<T>,
+{
+    for seg in segments {
+        validate_range(seg, bytes.len())?;
+    }
+    for ex in exclusions {
+        validate_range(ex, bytes.len())?;
+    }
+    let mut buf = Vec::new();
+    feed_masked_segments(bytes, segments, exclusions, mode, |chunk| {
+        buf.extend_from_slice(chunk);
+    })?;
+    f(&buf)
+}
+
+/// Streaming 16-bit one's-complement checksum (including RFC 1071 Internet checksum).
+///
+/// Odd trailing bytes are buffered across [`Self::update`] calls. On finalization,
+/// a leftover odd byte `b` is padded with a trailing zero byte (`[b, 0]`) and decoded
+/// in the configured [`crate::Endian`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnesComplement16 {
+    endian: crate::Endian,
+    sum: u32,
+    pending: Option<u8>,
+}
+
+impl OnesComplement16 {
+    /// Start a 16-bit one's-complement checksum in `endian` word order.
+    #[must_use]
+    pub const fn new(endian: crate::Endian) -> Self {
+        Self {
+            endian,
+            sum: 0,
+            pending: None,
+        }
+    }
+
+    /// Start an RFC 1071 big-endian Internet checksum.
+    #[must_use]
+    pub const fn rfc1071() -> Self {
+        Self::new(crate::Endian::Big)
+    }
+
+    /// Incorporate another byte sequence into the running one's-complement sum.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut sum = self.sum;
+        if let Some(prev) = self.pending.take() {
+            let word = match self.endian {
+                crate::Endian::Big => u16::from_be_bytes([prev, bytes[0]]),
+                crate::Endian::Little => u16::from_le_bytes([prev, bytes[0]]),
+            };
+            sum += u32::from(word);
+            sum = (sum & 0xffff) + (sum >> 16);
+            bytes = &bytes[1..];
+        }
+        let (pairs, rem) = bytes.as_chunks::<2>();
+        for chunk in pairs.chunks(32_768) {
+            for &pair in chunk {
+                let word = match self.endian {
+                    crate::Endian::Big => u16::from_be_bytes(pair),
+                    crate::Endian::Little => u16::from_le_bytes(pair),
+                };
+                sum += u32::from(word);
+            }
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        if !rem.is_empty() {
+            self.pending = Some(rem[0]);
+        }
+        self.sum = sum;
+    }
+
+    /// Return the folded 16-bit one's-complement sum (before bitwise negation).
+    #[must_use]
+    pub const fn sum(self) -> u16 {
+        let mut sum = self.sum;
+        if let Some(b) = self.pending {
+            let word = match self.endian {
+                crate::Endian::Big => u16::from_be_bytes([b, 0]),
+                crate::Endian::Little => u16::from_le_bytes([b, 0]),
+            };
+            sum = (sum & 0xffff) + (sum >> 16) + (word as u32);
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    /// Return the finalized 16-bit one's-complement checksum (`!self.sum()`).
+    #[must_use]
+    pub const fn finish(self) -> u16 {
+        !self.sum()
+    }
+}
+
+/// Compute the finalized 16-bit one's-complement checksum over `bytes` in `endian` word order.
+#[must_use]
+pub fn ones_complement_16(bytes: &[u8], endian: crate::Endian) -> u16 {
+    let mut state = OnesComplement16::new(endian);
+    state.update(bytes);
+    state.finish()
+}
+
+/// Compute the finalized RFC 1071 big-endian Internet checksum over `bytes`.
+#[must_use]
+pub fn rfc1071_checksum(bytes: &[u8]) -> u16 {
+    ones_complement_16(bytes, crate::Endian::Big)
+}
+
+/// Streaming Fletcher-16 checksum (modulo `255`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fletcher16 {
+    sum1: u32,
+    sum2: u32,
+}
+
+impl Fletcher16 {
+    /// Start a Fletcher-16 calculation.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { sum1: 0, sum2: 0 }
+    }
+
+    /// Incorporate another byte sequence into the running Fletcher-16 state.
+    pub fn update(&mut self, bytes: &[u8]) {
+        const NMAX: usize = 5800;
+        let mut sum1 = self.sum1;
+        let mut sum2 = self.sum2;
+        for chunk in bytes.chunks(NMAX) {
+            for &byte in chunk {
+                sum1 += u32::from(byte);
+                sum2 += sum1;
+            }
+            sum1 %= 255;
+            sum2 %= 255;
+        }
+        self.sum1 = sum1;
+        self.sum2 = sum2;
+    }
+
+    /// Return the finalized 16-bit Fletcher-16 checksum `(sum2 << 8) | sum1`.
+    #[must_use]
+    pub const fn finish(self) -> u16 {
+        ((self.sum2 as u16) << 8) | (self.sum1 as u16)
+    }
+}
+
+impl Default for Fletcher16 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compute the Fletcher-16 checksum over `bytes`.
+#[must_use]
+pub fn fletcher16(bytes: &[u8]) -> u16 {
+    let mut state = Fletcher16::new();
+    state.update(bytes);
+    state.finish()
+}
+
+/// Streaming Fletcher-32 checksum over 16-bit words (modulo `0xFFFF`).
+///
+/// Odd trailing bytes are buffered across [`Self::update`] calls; on finalization,
+/// a leftover odd byte `b` is padded with a trailing zero byte (`[b, 0]`) in the
+/// configured [`crate::Endian`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fletcher32 {
+    endian: crate::Endian,
+    sum1: u32,
+    sum2: u32,
+    pending: Option<u8>,
+}
+
+impl Fletcher32 {
+    /// Start a Fletcher-32 calculation in `endian` 16-bit word order.
+    #[must_use]
+    pub const fn new(endian: crate::Endian) -> Self {
+        Self {
+            endian,
+            sum1: 0,
+            sum2: 0,
+            pending: None,
+        }
+    }
+
+    /// Incorporate another byte sequence into the running Fletcher-32 state.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        const NMAX: usize = 360;
+        let mut sum1 = self.sum1;
+        let mut sum2 = self.sum2;
+        if let Some(prev) = self.pending.take() {
+            let word = match self.endian {
+                crate::Endian::Big => u16::from_be_bytes([prev, bytes[0]]),
+                crate::Endian::Little => u16::from_le_bytes([prev, bytes[0]]),
+            };
+            sum1 = (sum1 + (word as u32)) % 0xffff;
+            sum2 = (sum2 + sum1) % 0xffff;
+            bytes = &bytes[1..];
+        }
+        let (pairs, rem) = bytes.as_chunks::<2>();
+        for chunk in pairs.chunks(NMAX) {
+            for &pair in chunk {
+                let word = match self.endian {
+                    crate::Endian::Big => u16::from_be_bytes(pair),
+                    crate::Endian::Little => u16::from_le_bytes(pair),
+                };
+                sum1 += u32::from(word);
+                sum2 += sum1;
+            }
+            sum1 %= 0xffff;
+            sum2 %= 0xffff;
+        }
+        if !rem.is_empty() {
+            self.pending = Some(rem[0]);
+        }
+        self.sum1 = sum1;
+        self.sum2 = sum2;
+    }
+
+    /// Return the finalized 32-bit Fletcher-32 checksum `(sum2 << 16) | sum1`.
+    #[must_use]
+    pub const fn finish(self) -> u32 {
+        let mut sum1 = self.sum1;
+        let mut sum2 = self.sum2;
+        if let Some(b) = self.pending {
+            let word = match self.endian {
+                crate::Endian::Big => u16::from_be_bytes([b, 0]),
+                crate::Endian::Little => u16::from_le_bytes([b, 0]),
+            };
+            sum1 = (sum1 + (word as u32)) % 0xffff;
+            sum2 = (sum2 + sum1) % 0xffff;
+        }
+        (sum2 << 16) | sum1
+    }
+}
+
+/// Compute the Fletcher-32 checksum over `bytes` in `endian` 16-bit word order.
+#[must_use]
+pub fn fletcher32(bytes: &[u8], endian: crate::Endian) -> u32 {
+    let mut state = Fletcher32::new(endian);
+    state.update(bytes);
+    state.finish()
 }
 
 /// Compute a checksum or digest over `bytes` with `zero_range` treated as zero bytes.
@@ -1378,13 +1975,8 @@ mod arithmetic_checksum_tests {
             0x1111_1111 ^ 0x0102_0304
         );
 
-        let u64_fold_le = FoldChecksum {
-            unit: FoldUnit::U64(Endian::Little),
-            op: FoldOp::Sum,
-            bits: 64,
-            seed: 1,
-            xor_out: 0,
-        };
+        let u64_fold_le =
+            FoldChecksum::new(FoldUnit::U64(Endian::Little), FoldOp::Sum, 64).with_seed(1);
         let u64_data = [
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, //
             0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
@@ -1394,13 +1986,7 @@ mod arithmetic_checksum_tests {
             1u64.wrapping_add(0x0807_0605_0403_0201)
                 .wrapping_add(0x8070_6050_4030_2010)
         );
-        let u64_fold_be = FoldChecksum {
-            unit: FoldUnit::U64(Endian::Big),
-            op: FoldOp::Xor,
-            bits: 64,
-            seed: 0,
-            xor_out: 0,
-        };
+        let u64_fold_be = FoldChecksum::new(FoldUnit::U64(Endian::Big), FoldOp::Xor, 64);
         assert_eq!(
             u64_fold_be.compute(&u64_data).unwrap(),
             0x0102_0304_0506_0708 ^ 0x1020_3040_5060_7080
@@ -1412,100 +1998,62 @@ mod arithmetic_checksum_tests {
     fn fold_checksum_covers_units_ops_and_masks() {
         let data = [0x01, 0x02, 0x03, 0x04];
 
-        let sum_u16_le = FoldChecksum {
-            unit: FoldUnit::U16(Endian::Little),
-            op: FoldOp::Sum,
-            bits: 16,
-            seed: 0x0010,
-            xor_out: 0xFFFF,
-        };
+        let sum_u16_le = FoldChecksum::new(FoldUnit::U16(Endian::Little), FoldOp::Sum, 16)
+            .with_seed(0x0010)
+            .with_xor_out(0xFFFF);
         assert_eq!(
             sum_u16_le.compute(&data).unwrap(),
             (0x0010u16.wrapping_add(0x0201).wrapping_add(0x0403) ^ 0xFFFF) as u64
         );
 
-        let xor_u32_be = FoldChecksum {
-            unit: FoldUnit::U32(Endian::Big),
-            op: FoldOp::Xor,
-            bits: 32,
-            seed: 0xA5A5_5A5A,
-            xor_out: 0,
-        };
+        let xor_u32_be =
+            FoldChecksum::new(FoldUnit::U32(Endian::Big), FoldOp::Xor, 32).with_seed(0xA5A5_5A5A);
         assert_eq!(
             xor_u32_be.compute(&data).unwrap(),
             u64::from(0xA5A5_5A5Au32 ^ 0x0102_0304)
         );
 
-        let rot_then_sum = FoldChecksum {
-            unit: FoldUnit::Byte,
-            op: FoldOp::RotateLeftThenSum(1),
-            bits: 16,
-            seed: 0x8000,
-            xor_out: 0,
-        };
+        let rot_then_sum =
+            FoldChecksum::new(FoldUnit::Byte, FoldOp::RotateLeftThenSum(1), 16).with_seed(0x8000);
         // Step 0: rotl16(0x8000, 1) + 1 = 0x0001 + 1 = 0x0002
         // Step 1: rotl16(0x0002, 1) + 2 = 0x0004 + 2 = 0x0006
         assert_eq!(rot_then_sum.compute(&[1, 2]).unwrap(), 0x0006);
 
-        let sum_then_rot = FoldChecksum {
-            unit: FoldUnit::Byte,
-            op: FoldOp::SumThenRotateLeft(1),
-            bits: 8,
-            seed: 0x80,
-            xor_out: 0,
-        };
+        let sum_then_rot =
+            FoldChecksum::new(FoldUnit::Byte, FoldOp::SumThenRotateLeft(1), 8).with_seed(0x80);
         // Step 0: rotl8((0x80 + 1) & 0xFF, 1) = rotl8(0x81, 1) = 0x03
         assert_eq!(sum_then_rot.compute(&[1]).unwrap(), 0x03);
 
-        let rot_then_xor = FoldChecksum {
-            unit: FoldUnit::Byte,
-            op: FoldOp::RotateLeftThenXor(1),
-            bits: 16,
-            seed: 0x8000,
-            xor_out: 0,
-        };
+        let rot_then_xor =
+            FoldChecksum::new(FoldUnit::Byte, FoldOp::RotateLeftThenXor(1), 16).with_seed(0x8000);
         // Step 0: rotl16(0x8000, 1) ^ 0x03 = 0x0001 ^ 0x03 = 0x0002
         // Step 1: rotl16(0x0002, 1) ^ 0x05 = 0x0004 ^ 0x05 = 0x0001
         assert_eq!(rot_then_xor.compute(&[0x03, 0x05]).unwrap(), 0x0001);
 
-        let xor_then_rot = FoldChecksum {
-            unit: FoldUnit::Byte,
-            op: FoldOp::XorThenRotateLeft(1),
-            bits: 8,
-            seed: 0x80,
-            xor_out: 0,
-        };
+        let xor_then_rot =
+            FoldChecksum::new(FoldUnit::Byte, FoldOp::XorThenRotateLeft(1), 8).with_seed(0x80);
         // Step 0: rotl8((0x80 ^ 0x01) & 0xFF, 1) = rotl8(0x81, 1) = 0x03
         // Step 1: rotl8((0x03 ^ 0x02) & 0xFF, 1) = rotl8(0x01, 1) = 0x02
         assert_eq!(xor_then_rot.compute(&[0x01, 0x02]).unwrap(), 0x02);
 
-        let rot_xor_12bit = FoldChecksum {
-            unit: FoldUnit::U16(Endian::Big),
-            op: FoldOp::RotateLeftThenXor(13), // 13 % 12 == 1
-            bits: 12,
-            seed: 0x0800,
-            xor_out: 0,
-        };
+        let rot_xor_12bit = FoldChecksum::new(
+            FoldUnit::U16(Endian::Big),
+            FoldOp::RotateLeftThenXor(13), // 13 % 12 == 1
+            12,
+        )
+        .with_seed(0x0800);
         // Step 0: (rotl12(0x800, 1) ^ 0xF005) & 0xFFF = (0x001 ^ 0x005) = 0x004
         assert_eq!(rot_xor_12bit.compute(&[0xF0, 0x05]).unwrap(), 0x004);
 
-        let weighted = FoldChecksum {
-            unit: FoldUnit::Byte,
-            op: FoldOp::WeightedOffset { base: 1 },
-            bits: 64,
-            seed: 0,
-            xor_out: 0,
-        };
+        let weighted = FoldChecksum::new(FoldUnit::Byte, FoldOp::WeightedOffset { base: 1 }, 64);
         // 1*1 + 2*2 + 3*3 + 4*4 = 30
         assert_eq!(weighted.compute(&data).unwrap(), 30);
 
-        let weighted_byte_offset_u16 = FoldChecksum {
-            unit: FoldUnit::U16(Endian::Little),
-            op: FoldOp::WeightedByteOffset { base: 1 },
-            bits: 64,
-            seed: 0,
-            xor_out: 0,
-        };
+        let weighted_byte_offset_u16 = FoldChecksum::new(
+            FoldUnit::U16(Endian::Little),
+            FoldOp::WeightedByteOffset { base: 1 },
+            64,
+        );
         // Unit 0 at byte offset 0: 0x0201 * (1 + 0)
         // Unit 1 at byte offset 2: 0x0403 * (1 + 2)
         assert_eq!(
@@ -1513,13 +2061,11 @@ mod arithmetic_checksum_tests {
             0x0201u64 + 0x0403u64 * 3
         );
 
-        let weighted_byte_offset_u32 = FoldChecksum {
-            unit: FoldUnit::U32(Endian::Big),
-            op: FoldOp::WeightedByteOffset { base: 10 },
-            bits: 64,
-            seed: 0,
-            xor_out: 0,
-        };
+        let weighted_byte_offset_u32 = FoldChecksum::new(
+            FoldUnit::U32(Endian::Big),
+            FoldOp::WeightedByteOffset { base: 10 },
+            64,
+        );
         let eight = [0, 0, 0, 2, 0, 0, 0, 5];
         // Unit 0 at byte offset 0: 2 * 10 = 20
         // Unit 1 at byte offset 4: 5 * 14 = 70
@@ -1528,13 +2074,7 @@ mod arithmetic_checksum_tests {
 
     #[test]
     fn fold_checksum_rejects_invalid_bits_and_unaligned_input() {
-        let bad_zero = FoldChecksum {
-            unit: FoldUnit::Byte,
-            op: FoldOp::Sum,
-            bits: 0,
-            seed: 0,
-            xor_out: 0,
-        };
+        let bad_zero = FoldChecksum::new(FoldUnit::Byte, FoldOp::Sum, 0);
         assert!(matches!(
             bad_zero.compute(&[]),
             Err(Error::InvalidField {
@@ -1543,10 +2083,7 @@ mod arithmetic_checksum_tests {
             })
         ));
 
-        let bad_wide = FoldChecksum {
-            bits: 65,
-            ..bad_zero
-        };
+        let bad_wide = FoldChecksum::new(FoldUnit::Byte, FoldOp::Sum, 65);
         assert!(matches!(
             bad_wide.compute(&[]),
             Err(Error::InvalidField {
@@ -1555,13 +2092,7 @@ mod arithmetic_checksum_tests {
             })
         ));
 
-        let u32_fold = FoldChecksum {
-            unit: FoldUnit::U32(Endian::Little),
-            op: FoldOp::Sum,
-            bits: 32,
-            seed: 0,
-            xor_out: 0,
-        };
+        let u32_fold = FoldChecksum::new(FoldUnit::U32(Endian::Little), FoldOp::Sum, 32);
         assert!(matches!(
             u32_fold.compute(&[1, 2, 3]),
             Err(Error::InvalidField {
@@ -1632,13 +2163,9 @@ mod arithmetic_checksum_tests {
             FoldUnit::U64(Endian::Little),
             FoldUnit::U64(Endian::Big),
         ] {
-            let fold = FoldChecksum {
-                unit,
-                op: FoldOp::XorThenRotateLeft(3),
-                bits: 32,
-                seed: 0x1234_5678,
-                xor_out: 0x00FF_00FF,
-            };
+            let fold = FoldChecksum::new(unit, FoldOp::XorThenRotateLeft(3), 32)
+                .with_seed(0x1234_5678)
+                .with_xor_out(0x00FF_00FF);
             assert_eq!(
                 fold.compute_with_zeroed_range(&data, range.clone())
                     .unwrap(),
@@ -1650,13 +2177,7 @@ mod arithmetic_checksum_tests {
             );
         }
 
-        let fold = FoldChecksum {
-            unit: FoldUnit::U32(Endian::Little),
-            op: FoldOp::Sum,
-            bits: 32,
-            seed: 0,
-            xor_out: 0,
-        };
+        let fold = FoldChecksum::new(FoldUnit::U32(Endian::Little), FoldOp::Sum, 32);
         assert!(matches!(
             fold.compute_with_zeroed_range(&data, core::ops::Range { start: 6, end: 2 }),
             Err(Error::InvalidField {
@@ -1743,5 +2264,161 @@ mod arithmetic_checksum_tests {
             }
             assert_eq!(adler32(buf), (b << 16) | a);
         }
+    }
+
+    #[test]
+    fn crc8_presets_match_published_check_values_and_stream_incrementally() {
+        assert_eq!(Crc8Params::SMBUS.compute(b"123456789"), 0xF4);
+        assert_eq!(Crc8Params::MAXIM.compute(b"123456789"), 0xA1);
+        assert_eq!(Crc8Params::AUTOSAR.compute(b"123456789"), 0xDF);
+        assert_eq!(Crc8Params::SAE_J1850.compute(b"123456789"), 0x4B);
+
+        let mut st = Crc8::new(Crc8Params::MAXIM);
+        st.update(b"1234");
+        st.update(b"56789");
+        assert_eq!(st.finish(), 0xA1);
+
+        let data = [0x11, 0x22, 0xAA, 0xBB, 0x33];
+        let zeroed = [0x11, 0x22, 0x00, 0x00, 0x33];
+        assert_eq!(
+            Crc8Params::SMBUS
+                .compute_with_zeroed_range(&data, 2..4)
+                .unwrap(),
+            Crc8Params::SMBUS.compute(&zeroed)
+        );
+    }
+
+    #[test]
+    fn ones_complement_16_matches_rfc1071_and_buffers_odd_bytes() {
+        // RFC 1071 Section 3 example: 00 01 f2 03 f4 f5 f6 f7 -> sum 0xddf2
+        let rfc = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        let mut s = OnesComplement16::rfc1071();
+        s.update(&rfc);
+        assert_eq!(s.sum(), 0xddf2);
+        assert_eq!(s.finish(), !0xddf2);
+        assert_eq!(rfc1071_checksum(&rfc), !0xddf2);
+
+        // Odd-length streaming across chunk boundaries for both endians.
+        let odd = [0x12, 0x34, 0x56, 0x78, 0x9A];
+        for endian in [Endian::Big, Endian::Little] {
+            let mut inc = OnesComplement16::new(endian);
+            for b in &odd {
+                inc.update(&[*b]);
+            }
+            assert_eq!(inc.finish(), ones_complement_16(&odd, endian));
+        }
+        // Verify trailing odd byte padding: [0x9A, 0x00].
+        assert_eq!(
+            ones_complement_16(&[0x9A], Endian::Big),
+            ones_complement_16(&[0x9A, 0x00], Endian::Big)
+        );
+        assert_eq!(
+            ones_complement_16(&[0x9A], Endian::Little),
+            ones_complement_16(&[0x9A, 0x00], Endian::Little)
+        );
+    }
+
+    #[test]
+    fn fletcher16_and_fletcher32_match_known_vectors_and_stream_across_chunks() {
+        // Known Fletcher-16 test vectors (Wikipedia / RFC 1146):
+        assert_eq!(fletcher16(b"abcde"), 0xC8F0);
+        assert_eq!(fletcher16(b"abcdef"), 0x2057);
+        assert_eq!(fletcher16(b"abcdefgh"), 0x0627);
+
+        let mut f16 = Fletcher16::new();
+        f16.update(b"abc");
+        f16.update(b"de");
+        assert_eq!(f16.finish(), 0xC8F0);
+
+        // Known Fletcher-32 little-endian vectors:
+        assert_eq!(fletcher32(b"abcde", Endian::Little), 0xF04F_C729);
+        assert_eq!(fletcher32(b"abcdef", Endian::Little), 0x5650_2D2A);
+        assert_eq!(fletcher32(b"abcdefgh", Endian::Little), 0xEBE1_9591);
+
+        // Streaming byte-by-byte matches one-shot for odd lengths and large inputs (>360 words).
+        let big = vec![0xFFu8; 2001];
+        for endian in [Endian::Little, Endian::Big] {
+            let mut f32 = Fletcher32::new(endian);
+            for chunk in big.chunks(7) {
+                f32.update(chunk);
+            }
+            assert_eq!(f32.finish(), fletcher32(&big, endian));
+        }
+    }
+
+    #[test]
+    fn fold_checksum_zero_pad_tail_policy_matches_padded_copy() {
+        let data = [0x11, 0x22, 0x33, 0x44, 0x55];
+        let padded_u16 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x00];
+        let padded_u32 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x00, 0x00, 0x00];
+
+        let fold_u16 = FoldChecksum::new(FoldUnit::U16(Endian::Little), FoldOp::Sum, 16)
+            .with_tail_policy(FoldTailPolicy::ZeroPad);
+        assert_eq!(
+            fold_u16.compute(&data).unwrap(),
+            fold_u16.compute(&padded_u16).unwrap()
+        );
+
+        let fold_u32 = FoldChecksum::new(FoldUnit::U32(Endian::Big), FoldOp::Xor, 32)
+            .with_tail_policy(FoldTailPolicy::ZeroPad);
+        assert_eq!(
+            fold_u32.compute(&data).unwrap(),
+            fold_u32.compute(&padded_u32).unwrap()
+        );
+
+        // Zero-range overlapping the partial tail unit.
+        let mut expected = padded_u32;
+        expected[3..5].fill(0);
+        assert_eq!(
+            fold_u32.compute_with_zeroed_range(&data, 3..5).unwrap(),
+            fold_u32.compute(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn feed_masked_segments_merges_unsorted_overlapping_exclusions_and_validates() {
+        let data = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let segments = [0..6, 4..10];
+        // Unsorted, overlapping, and out-of-segment exclusions.
+        let exclusions = [7..9, 2..5, 1..3, 4..4, 8..10];
+
+        let mut zero_out = Vec::new();
+        feed_masked_segments(&data, &segments, &exclusions, MaskMode::Zero, |c| {
+            zero_out.extend_from_slice(c);
+        })
+        .unwrap();
+        // Segment 0..6 with [1..5] zeroed -> [0, 0, 0, 0, 0, 5]
+        // Segment 4..10 with [4..5] and [7..10] zeroed -> [0, 5, 6, 0, 0, 0]
+        assert_eq!(zero_out, vec![0, 0, 0, 0, 0, 5, 0, 5, 6, 0, 0, 0]);
+
+        let skip_out = compute_with_segments_and_exclusions(
+            &data,
+            &segments,
+            &exclusions,
+            MaskMode::Skip,
+            |buf| Ok(buf.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(skip_out, vec![0, 5, 5, 6]);
+
+        // Invalid range is rejected before calling update.
+        let mut called = false;
+        assert!(feed_masked_segments(
+            &data,
+            core::slice::from_ref(&(0..5)),
+            core::slice::from_ref(&core::ops::Range { start: 4, end: 2 }),
+            MaskMode::Zero,
+            |_| called = true,
+        )
+        .is_err());
+        assert!(!called);
+        assert!(feed_masked_segments(
+            &data,
+            core::slice::from_ref(&(0..11)),
+            &[],
+            MaskMode::Skip,
+            |_| {},
+        )
+        .is_err());
     }
 }

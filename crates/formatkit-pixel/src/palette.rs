@@ -311,6 +311,219 @@ pub fn quantize_rgba(
     Ok((palette, indices))
 }
 
+/// Grid layout for rendering and sampling RGBA palette swatches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PaletteSwatchLayout {
+    /// Number of swatch columns per row (must be non-zero).
+    pub columns: u32,
+    /// Width and height of each square swatch cell in pixels (must be non-zero).
+    pub cell_size: u32,
+    /// Background RGBA color used for trailing empty cells in the final row.
+    pub background: [u8; 4],
+}
+
+impl PaletteSwatchLayout {
+    /// Create a swatch layout with `columns` cells per row and `cell_size × cell_size`
+    /// pixel cells, using transparent black (`[0, 0, 0, 0]`) for empty trailing cells.
+    #[must_use]
+    pub const fn new(columns: u32, cell_size: u32) -> Self {
+        Self {
+            columns,
+            cell_size,
+            background: [0, 0, 0, 0],
+        }
+    }
+
+    /// Override the RGBA background color for trailing empty cells.
+    #[must_use]
+    pub const fn with_background(mut self, background: [u8; 4]) -> Self {
+        self.background = background;
+        self
+    }
+
+    /// Compute the `(width, height)` in pixels required for `color_count` entries.
+    pub fn dimensions(&self, color_count: usize) -> Result<(u32, u32), PackError> {
+        if self.columns == 0 || self.cell_size == 0 {
+            return Err(PackError::InvalidLayout {
+                reason: "palette swatch columns and cell_size must be non-zero",
+            });
+        }
+        if color_count == 0 {
+            return Err(PackError::InvalidLayout {
+                reason: "palette swatch color_count must be non-zero",
+            });
+        }
+        let cols = self.columns as usize;
+        let rows = color_count.div_ceil(cols);
+        let rows_u32 = u32::try_from(rows).map_err(|_| PackError::InvalidLayout {
+            reason: "palette swatch row count overflow",
+        })?;
+        let width = self
+            .columns
+            .checked_mul(self.cell_size)
+            .ok_or(PackError::InvalidLayout {
+                reason: "palette swatch width overflow",
+            })?;
+        let height = rows_u32
+            .checked_mul(self.cell_size)
+            .ok_or(PackError::InvalidLayout {
+                reason: "palette swatch height overflow",
+            })?;
+        Ok((width, height))
+    }
+}
+
+/// Render `palette` as an RGBA8888 swatch grid into `out` without allocation.
+///
+/// Returns the rendered `(width, height)` in pixels. `out.len()` must equal
+/// `width * height * 4`.
+pub fn render_palette_swatch_into(
+    palette: &[[u8; 4]],
+    layout: PaletteSwatchLayout,
+    out: &mut [u8],
+) -> Result<(u32, u32), PackError> {
+    let (width, height) = layout.dimensions(palette.len())?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(PackError::InvalidLayout {
+            reason: "palette swatch byte length overflow",
+        })?;
+    if out.len() != expected {
+        return Err(PackError::LengthMismatch {
+            expected,
+            actual: out.len(),
+        });
+    }
+
+    let cols = layout.columns as usize;
+    let cell = layout.cell_size as usize;
+    let rows = palette.len().div_ceil(cols);
+    let stride = (width as usize) * 4;
+
+    for row in 0..rows {
+        for col in 0..cols {
+            let idx = row * cols + col;
+            let color = palette.get(idx).copied().unwrap_or(layout.background);
+            let base_y = row * cell;
+            let base_x = col * cell;
+            for dy in 0..cell {
+                let row_off = (base_y + dy) * stride + base_x * 4;
+                for dx in 0..cell {
+                    let off = row_off + dx * 4;
+                    out[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+    Ok((width, height))
+}
+
+/// Render `palette` as an RGBA8888 swatch grid, returning `(width, height, rgba)`.
+pub fn render_palette_swatch(
+    palette: &[[u8; 4]],
+    layout: PaletteSwatchLayout,
+) -> Result<(u32, u32, Vec<u8>), PackError> {
+    let (width, height) = layout.dimensions(palette.len())?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(PackError::InvalidLayout {
+            reason: "palette swatch byte length overflow",
+        })?;
+    let mut out = vec![0u8; expected];
+    render_palette_swatch_into(palette, layout, &mut out)?;
+    Ok((width, height, out))
+}
+
+/// Sample `color_count` RGBA colors from a rendered palette swatch grid.
+///
+/// Inverse of [`render_palette_swatch`]: samples the center pixel of each swatch
+/// cell in row-major order.
+pub fn sample_palette_swatch(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    layout: PaletteSwatchLayout,
+    color_count: usize,
+) -> Result<Vec<[u8; 4]>, PackError> {
+    let (expected_w, expected_h) = layout.dimensions(color_count)?;
+    if width != expected_w || height != expected_h {
+        return Err(PackError::InvalidLayout {
+            reason: "palette swatch image dimensions do not match layout",
+        });
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(PackError::InvalidLayout {
+            reason: "palette swatch byte length overflow",
+        })?;
+    if rgba.len() != expected_len {
+        return Err(PackError::LengthMismatch {
+            expected: expected_len,
+            actual: rgba.len(),
+        });
+    }
+
+    let cols = layout.columns as usize;
+    let cell = layout.cell_size as usize;
+    let half = cell / 2;
+    let stride = (width as usize) * 4;
+    let mut out = Vec::with_capacity(color_count);
+    for idx in 0..color_count {
+        let row = idx / cols;
+        let col = idx % cols;
+        let y = row * cell + half;
+        let x = col * cell + half;
+        let off = y * stride + x * 4;
+        out.push([rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]);
+    }
+    Ok(out)
+}
+
+/// Encode up to 256 RGBA palette entries into a standard 768-byte Adobe `.act`
+/// color table (256 packed RGB triplets, zero-padded if fewer than 256 entries).
+#[must_use]
+pub fn encode_act_palette(palette: &[[u8; 4]]) -> [u8; 768] {
+    let mut out = [0u8; 768];
+    for (i, &[r, g, b, _]) in palette.iter().take(256).enumerate() {
+        out[i * 3] = r;
+        out[i * 3 + 1] = g;
+        out[i * 3 + 2] = b;
+    }
+    out
+}
+
+/// Decode a 768-byte (256-entry) or 772-byte (counted) Adobe `.act` color table
+/// into opaque RGBA8888 palette entries.
+pub fn decode_act_palette(bytes: &[u8]) -> Result<Vec<[u8; 4]>, PackError> {
+    let count = match bytes.len() {
+        768 => 256usize,
+        772 => {
+            let n = usize::from(u16::from_be_bytes([bytes[768], bytes[769]]));
+            if n == 0 || n > 256 {
+                return Err(PackError::InvalidLayout {
+                    reason: "ACT footer color count must be in 1..=256",
+                });
+            }
+            n
+        }
+        actual => {
+            return Err(PackError::LengthMismatch {
+                expected: 768,
+                actual,
+            });
+        }
+    };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push([bytes[i * 3], bytes[i * 3 + 1], bytes[i * 3 + 2], 255]);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +605,52 @@ mod tests {
             quantize_rgba(&[], 16, PaletteDistanceMetric::Rgb).unwrap(),
             (Vec::new(), Vec::new())
         );
+    }
+
+    #[test]
+    fn palette_swatch_renders_and_samples_round_trip() {
+        let palette = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [12, 34, 56, 128],
+            [200, 210, 220, 255],
+        ];
+        let layout = PaletteSwatchLayout::new(4, 3).with_background([9, 8, 7, 6]);
+        assert_eq!(layout.dimensions(palette.len()).unwrap(), (12, 6));
+        let (w, h, rgba) = render_palette_swatch(&palette, layout).unwrap();
+        assert_eq!((w, h), (12, 6));
+        let sampled = sample_palette_swatch(&rgba, w, h, layout, palette.len()).unwrap();
+        assert_eq!(sampled, palette);
+        // Check trailing empty cell uses background color.
+        let empty_cell_off = (3 * (w as usize) + 3 * 3) * 4;
+        assert_eq!(&rgba[empty_cell_off..empty_cell_off + 4], &[9, 8, 7, 6]);
+        // Reject invalid layouts.
+        assert!(PaletteSwatchLayout::new(0, 4).dimensions(4).is_err());
+        assert!(PaletteSwatchLayout::new(4, 0).dimensions(4).is_err());
+        assert!(layout.dimensions(0).is_err());
+    }
+
+    #[test]
+    fn act_palette_round_trips_768_and_772_byte_forms() {
+        let mut pal = grayscale_palette(16);
+        pal[0] = [10, 20, 30, 255];
+        pal[15] = [250, 240, 230, 255];
+        let encoded = encode_act_palette(&pal);
+        assert_eq!(encoded.len(), 768);
+        let decoded = decode_act_palette(&encoded).unwrap();
+        assert_eq!(decoded.len(), 256);
+        assert_eq!(&decoded[..16], &pal[..]);
+        assert_eq!(decoded[16], [0, 0, 0, 255]);
+
+        let mut with_footer = encoded.to_vec();
+        with_footer.extend_from_slice(&[0x00, 0x10, 0xFF, 0xFF]); // 16 colors
+        let decoded16 = decode_act_palette(&with_footer).unwrap();
+        assert_eq!(decoded16, pal);
+
+        assert!(decode_act_palette(&[0u8; 767]).is_err());
+        let mut bad_footer = encoded.to_vec();
+        bad_footer.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // 0 colors
+        assert!(decode_act_palette(&bad_footer).is_err());
     }
 }

@@ -11,15 +11,15 @@
 //!   [`RingBuffer`] building blocks when you own the entire control loop.
 //!
 //! # Other codecs
-//! - **Stream compression**: [`deflate`], [`mod@inflate`], [`gzip`], [`lzma`], [`rnc`], [`huffman`],
-//!   [`rle`], [`delta`].
+//! - **Stream compression**: [`deflate`], [`mod@inflate`], [`gzip`], [`lzma`], [`lzo1x`], [`bpe`],
+//!   [`rnc`], [`huffman`], [`rle`], [`delta`].
 //! - **Tagged-header stream family** (one tag byte + 24-bit size, see [`tagged_header`]):
 //!   [`tagged_lz77`] (compact and extended-length LZ77), [`tagged_huffman`] (packed-tree
 //!   4/8-bit Huffman), [`rle::decode_tagged_rle`], and [`delta::decode_tagged_delta`].
 //! - **Audio**: [`ima_adpcm`] (IMA ADPCM 4-bit codes), [`smf`] (Standard MIDI File reader/writer),
 //!   and [`sf2`] (SoundFont 2.04 writer and validator).
-//! - **Bit-depth widening**: [`mod@bit_unpack`].
-//! - **Image containers**: [`png`], [`pcx`], [`tga`], and optional [`dds`] (feature `dds`).
+//! - **Bit-depth widening & narrowing**: [`mod@bit_unpack`].
+//! - **Image containers**: [`png`], [`gif`], [`pcx`], [`tga`], and optional [`dds`] (feature `dds`).
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -73,10 +73,13 @@ pub use okumura::*;
 pub mod rnc;
 pub use rnc::*;
 
-/// Bit-depth widening of packed 1/2/4/8-bit units with a conditional offset.
+/// Bit-depth widening and narrowing of packed 1/2/4/8-bit units with a conditional offset.
 #[doc(alias = "bitunpack")]
 pub mod bit_unpack;
-pub use bit_unpack::{bit_unpack, BitUnpackConfig};
+pub use bit_unpack::{bit_pack, bit_unpack, BitUnpackConfig};
+/// Philip Gage (1994) Byte Pair Encoding (BPE) decompression and stored-block encoding.
+pub mod bpe;
+pub use bpe::{decode_bpe, encode_bpe_stored};
 /// Externally counted LZ commands with lazy interleaved LSB-first control bytes.
 #[doc(alias = "lz")]
 #[doc(alias = "lzss")]
@@ -108,13 +111,19 @@ pub use ima_adpcm::{
     encode_ima_adpcm_codes_exact, encode_ima_adpcm_codes_nearest, ImaAdpcmHeader, ImaAdpcmState,
     ImaHeaderSample, ImaNibbleOrder, IMA_INDEX_TABLE, IMA_MAX_STEP_INDEX, IMA_STEP_TABLE,
 };
-/// Parameterized flag-byte / flag-word LZSS stream executor.
+/// Parameterized flag-byte / flag-word LZSS stream executor and encoder.
 #[doc(alias = "lzss")]
 pub mod flag_lzss;
 pub use flag_lzss::{
-    decode_flag_lzss, decode_flag_lzss_actions, decode_flag_lzss_ring_to_end, FlagAction,
-    FlagBitOrder, FlagLzssConfig, FlagLzssMatch, FlagLzssOutcome, FlagPolarity, FlagWidth,
-    OvershootPolicy,
+    decode_flag_lzss, decode_flag_lzss_actions, decode_flag_lzss_ring_to_end, encode_flag_lzss,
+    FlagAction, FlagBitOrder, FlagLzssConfig, FlagLzssEncodeConfig, FlagLzssMatch, FlagLzssOutcome,
+    FlagPolarity, FlagWidth, OvershootPolicy,
+};
+/// Pure `no_std + alloc` GIF87a/89a decoder and GIF89a LZW encoder.
+pub mod gif;
+pub use gif::{
+    decode_gif, decode_gif_first_frame_rgba, encode_gif, GifDisposal, GifEncodeFrame, GifFrame,
+    GifImage, GifVersion,
 };
 /// Canonical Huffman code-length construction and table decoding.
 pub mod huffman;
@@ -122,6 +131,9 @@ pub use huffman::{
     build_code_lengths, CanonicalCode, CanonicalHuffmanTable, HuffmanBitOrder,
     MAX_HUFFMAN_CODE_BITS,
 };
+/// Pure `no_std + alloc` LZO1X decompression and LZO1X-1 compression.
+pub mod lzo1x;
+pub use lzo1x::{decode_lzo1x, encode_lzo1x_1};
 /// PCX image decoding and indexed/RGBA encoding.
 pub mod pcx;
 pub use pcx::{decode_pcx_rgba, encode_pcx_indexed, encode_pcx_rgba};
@@ -131,11 +143,12 @@ pub use png::{
     decode_png_rgba, encode_rgba_png, encode_rgba_png_with, PngCompression, PngEncodeOptions,
     PngFilter,
 };
-/// Configurable high-bit run-length encoding (RLE) and decoding, plus tagged-header framing.
+/// Configurable high-bit and double-byte run-length encoding (RLE) and decoding, plus tagged-header framing.
 pub mod rle;
 pub use rle::{
-    decode_high_bit_rle, decode_tagged_rle, encode_high_bit_rle, encode_tagged_rle,
-    HighBitRleConfig,
+    decode_double_byte_rle, decode_high_bit_rle, decode_tagged_rle, encode_double_byte_rle,
+    encode_high_bit_rle, encode_tagged_rle, HighBitRleConfig, RleFlagPolarity, RleFlagWidth,
+    RleTermination,
 };
 /// SoundFont 2.04 (`.sf2`) RIFF `sfbk` writer and structural validator.
 #[doc(alias = "soundfont")]
@@ -147,7 +160,9 @@ pub use sf2::{
 };
 /// Bounded sliding-window match copying, longest-match search, and ring buffer.
 pub mod sliding_window;
-pub use sliding_window::{append_match, find_longest_match, HashMatcher, MatchError, RingBuffer};
+pub use sliding_window::{
+    append_match, find_longest_match, HashIndexMode, HashMatcher, MatchError, RingBuffer,
+};
 /// Standard MIDI File (SMF) format 0/1/2 reader and writer with meta events and running status.
 #[doc(alias = "midi")]
 #[doc(alias = "mid")]

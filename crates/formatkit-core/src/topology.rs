@@ -65,6 +65,30 @@ where
     })
 }
 
+/// Expand a list of quads (`[a, b, c, d]`) into pairs of triangles (`[a, b, c]`, `[a, c, d]`).
+///
+/// Trailing fewer than four indices are ignored. Preserves caller index values
+/// and emits degenerates, matching [`triangle_strip`] and [`triangle_fan`].
+pub fn quad_list<I>(indices: I) -> impl Iterator<Item = [I::Item; 3]>
+where
+    I: IntoIterator,
+    I::Item: Copy,
+{
+    let mut iter = indices.into_iter();
+    let mut pending: Option<[I::Item; 3]> = None;
+    core::iter::from_fn(move || {
+        if let Some(tri) = pending.take() {
+            return Some(tri);
+        }
+        let a = iter.next()?;
+        let b = iter.next()?;
+        let c = iter.next()?;
+        let d = iter.next()?;
+        pending = Some([a, c, d]);
+        Some([a, b, c])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +118,31 @@ mod tests {
         assert_eq!(
             triangle_fan([u16::MAX, 1, 1, 2]).collect::<Vec<_>>(),
             [[u16::MAX, 1, 1], [u16::MAX, 1, 2]]
+        );
+    }
+
+    #[test]
+    fn quad_list_splits_complete_quads_and_ignores_trailing_indices() {
+        assert_eq!(
+            quad_list(0u16..0).collect::<Vec<_>>(),
+            Vec::<[u16; 3]>::new()
+        );
+        assert_eq!(
+            quad_list(0u16..3).collect::<Vec<_>>(),
+            Vec::<[u16; 3]>::new()
+        );
+        assert_eq!(
+            quad_list([0u16, 1, 2, 3]).collect::<Vec<_>>(),
+            [[0, 1, 2], [0, 2, 3]]
+        );
+        assert_eq!(
+            quad_list([0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9]).collect::<Vec<_>>(),
+            [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]
+        );
+        // Preserves degenerates.
+        assert_eq!(
+            quad_list([5u16, 5, 5, 5]).collect::<Vec<_>>(),
+            [[5, 5, 5], [5, 5, 5]]
         );
     }
 }

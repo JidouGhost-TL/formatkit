@@ -1,17 +1,17 @@
 //! Umbrella re-export crate for the Formatkit binary data toolkit.
 //!
 //! With `default = ["std"]`, the umbrella re-exports the core foundation crates:
-//! - [`core`] (`formatkit-core`): checked bytes/bits, sources, budgets, checksums, and shared values
-//! - [`layout`] (`formatkit-layout`): fields, records, declarative table/chunk/marker specs, symmetric `pack_*` writers, offset-graph rewrites, IFF/RIFF, charmaps, and edits
+//! - [`core`] (`formatkit-core`): checked bytes/bits, bit tables & word-bit streams, sources, budgets, checksums (CRC-8/16/32, Fletcher-16/32, RFC 1071, masked segments), math/fixed-point, topology, UTF-16/length-prefixed text, and shared values
+//! - [`layout`] (`formatkit-layout`): fields, records, declarative `#[non_exhaustive]` table/chunk/marker specs, symmetric `pack_*` writers, free-space scanning, offset-graph rewrites, IFF/RIFF read/pack, charmaps, and edits
 //! - [`catalog`] (`formatkit-catalog`): open format identities, detection, and operation contracts
 //! - [`runtime`] (`formatkit-runtime`): explicit owner-module composition and dispatch
 //!
 //! Optional crates are gated behind Cargo features:
 //! - `archive` → `archive` (`formatkit-archive`)
-//! - `pixel` → `pixel` (`formatkit-pixel`)
-//! - `codec` → `codec` (`formatkit-codec`)
+//! - `pixel` → `pixel` (`formatkit-pixel`): unified `Pixel16Format`, chunky/planar 8×8 tiles, Morton swizzle, swatches & `.act`, DXT/masked codecs
+//! - `codec` → `codec` (`formatkit-codec`): DEFLATE/zlib, LZSS/Okumura/FlagLZSS, LZO1X, BPE, RLE, bit pack/unpack, PNG, GIF87a/89a, PCX, TGA, DDS, IMA ADPCM, SMF, SF2
 //! - `patch` → `patch` (`formatkit-patch`)
-//! - `gltf` → `gltf` (`formatkit-gltf`)
+//! - `gltf` → `gltf` (`formatkit-gltf`): glTF 2.0 `.glb`/split builder, Euler/TRS/matrix/skin-weight transforms, and topology iterators
 //! - `corpus` → `corpus` (`formatkit-corpus`) and `corpus_test` (`formatkit-corpus-test`)
 //!
 //! `std` (default) enables the standard-library services of every enabled

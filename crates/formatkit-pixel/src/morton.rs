@@ -89,6 +89,54 @@ pub fn morton_index(
 }
 
 #[inline]
+const fn compact_bits_u32(mut v: u32) -> u32 {
+    v &= 0x5555_5555;
+    v = (v | (v >> 1)) & 0x3333_3333;
+    v = (v | (v >> 2)) & 0x0F0F_0F0F;
+    v = (v | (v >> 4)) & 0x00FF_00FF;
+    v = (v | (v >> 8)) & 0x0000_FFFF;
+    v
+}
+
+#[inline]
+const fn deinterleave_u64(m: u64, order: MortonAxisOrder) -> (u32, u32) {
+    let even = compact_bits_u32(m as u32) | (compact_bits_u32((m >> 32) as u32) << 16);
+    let odd = compact_bits_u32((m >> 1) as u32) | (compact_bits_u32((m >> 33) as u32) << 16);
+    match order {
+        MortonAxisOrder::XFirst => (even, odd),
+        MortonAxisOrder::YFirst => (odd, even),
+    }
+}
+
+/// Compute the `(x, y)` surface coordinates for a linear Morton storage `index`
+/// in a `width × height` surface.
+///
+/// Exact inverse of [`morton_index`]. Returns `None` if `index` is out of bounds
+/// or the surface geometry is invalid.
+#[must_use]
+pub fn morton_coords(
+    index: usize,
+    width: u32,
+    height: u32,
+    order: MortonAxisOrder,
+) -> Option<(u32, u32)> {
+    let tile_size = validate_morton_geometry(width, height).ok()?;
+    let total_pixels = u64::from(width).checked_mul(u64::from(height))?;
+    let idx = index as u64;
+    if idx >= total_pixels {
+        return None;
+    }
+    let tile_area = u64::from(tile_size) * u64::from(tile_size);
+    let tiles_per_row = u64::from(width / tile_size);
+    let tile_idx = idx / tile_area;
+    let local_idx = idx % tile_area;
+    let tile_x = (tile_idx % tiles_per_row) as u32;
+    let tile_y = (tile_idx / tiles_per_row) as u32;
+    let (local_x, local_y) = deinterleave_u64(local_idx, order);
+    Some((tile_x * tile_size + local_x, tile_y * tile_size + local_y))
+}
+
+#[inline]
 const fn spread_u32(v: u32) -> u64 {
     let lo = spread_bits_u16(v & 0xFFFF) as u64;
     let hi = spread_bits_u16(v >> 16) as u64;
@@ -357,5 +405,22 @@ mod tests {
         assert_eq!(morton_index(0, 0, 3, 3, MortonAxisOrder::XFirst), None);
         assert!(swizzle_morton(&[0u8; 15], 4, 4, 1, MortonAxisOrder::XFirst).is_err());
         assert!(unswizzle_morton(&[0u8; 16], 4, 4, 0, MortonAxisOrder::XFirst).is_err());
+    }
+
+    #[test]
+    fn morton_coords_inverts_morton_index_across_geometries() {
+        for (w, h) in [(4u32, 4u32), (8, 4), (4, 8), (12, 4), (4, 12), (1, 4)] {
+            for order in [MortonAxisOrder::XFirst, MortonAxisOrder::YFirst] {
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = morton_index(x, y, w, h, order).unwrap();
+                        assert_eq!(morton_coords(idx, w, h, order), Some((x, y)));
+                    }
+                }
+                assert_eq!(morton_coords((w * h) as usize, w, h, order), None);
+            }
+        }
+        assert_eq!(morton_coords(0, 0, 4, MortonAxisOrder::XFirst), None);
+        assert_eq!(morton_coords(0, 6, 4, MortonAxisOrder::XFirst), None);
     }
 }

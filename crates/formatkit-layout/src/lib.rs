@@ -43,7 +43,9 @@ pub mod chunks;
 pub mod edit;
 /// Typed scalar, array, and fixed-byte field descriptors.
 pub mod field;
-/// Generic IFF `FORM` and RIFF container chunk parsing.
+/// Aligned free-space scanning over resident binary images.
+pub mod free_space;
+/// Generic IFF `FORM` and RIFF container chunk parsing and packing.
 pub mod iff;
 /// Aligned magic-marker delimited stream scanning and packing.
 pub mod marker_scan;
@@ -75,7 +77,11 @@ pub use field::{
     I32Field, I64Field, I8Field, ScaledU32Field, U16ArrayField, U16Field, U32ArrayField, U32Field,
     U64Field, U8Field,
 };
+pub use free_space::{
+    find_free_space, find_free_space_candidates, find_free_space_prefer_ff, FreeSpaceQuery,
+};
 pub use iff::{
+    pack_iff_form, pack_iff_list, pack_riff_form, pack_riff_form_with_size_mode, pack_riff_list,
     parse_iff_form, parse_iff_form_with_options, parse_riff_form, parse_riff_form_with_options,
     IffChunk, IffForm, RiffParseOptions, RiffSizeMode, IFF_FORM_MAGIC, RIFF_MAGIC,
 };
@@ -104,11 +110,11 @@ pub use tables::{
     parse_fixed_record_table_counted_metadata, parse_fixed_record_table_metadata,
     parse_fixed_record_table_with_extent, parse_fixed_record_table_with_name_pool,
     AlignedSizeChain, AlignedSizeCursor, AlignedSizeError, AlignedSizeExtent, CountedBoundaryError,
-    CountedBoundaryTable, CountedOffsetArraySpec, CountedU16BoundaryError,
-    CountedU16BoundaryTable, DerivedAlignedSizes, FirstWordOffsetError, FirstWordOffsetTable,
-    FixedRecordEntry, FixedRecordInput, FixedRecordTableIter, FixedRecordTableResult,
-    FixedRecordTableSpec, FixedRecordView, FixedStrideOffsetTable, NameEncoding, NameFieldSpec,
-    NamePoolFormat, NamePoolSpec, OffsetLengthRow, OffsetLengthRows, OffsetOrderPolicy, OffsetSpan,
+    CountedBoundaryTable, CountedOffsetArraySpec, CountedU16BoundaryError, CountedU16BoundaryTable,
+    DerivedAlignedSizes, FirstWordOffsetError, FirstWordOffsetTable, FixedRecordEntry,
+    FixedRecordInput, FixedRecordTableIter, FixedRecordTableResult, FixedRecordTableSpec,
+    FixedRecordView, FixedStrideOffsetTable, NameEncoding, NameFieldSpec, NamePoolFormat,
+    NamePoolSpec, OffsetLengthRow, OffsetLengthRows, OffsetOrderPolicy, OffsetSpan,
     PositiveSizeError, PositiveSizeExtent, PositiveSizeList, RowFieldPredicate, SizeAlignment,
     SizeMode, TableParseOptions, TableSizeMode, TableTermination, TerminalOffsetError,
     TerminalOffsetTable, ValidatedCountedBoundaries, ValidatedCountedU16Boundaries,

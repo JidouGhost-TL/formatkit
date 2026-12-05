@@ -234,6 +234,16 @@ pub fn pack_fixed_record_table_with_post_table(
                 }
                 pool_start_u64 = biased;
             }
+            OffsetBase::TableEndAligned(align) => {
+                let aligned = OffsetBase::aligned_table_end(table_end_u64, align)?;
+                if aligned < post_table_end_u64 {
+                    return Err(LayoutError::InvalidSpec {
+                        field: "name_pool",
+                        reason: "TableEndAligned pool_base overlaps post_table",
+                    });
+                }
+                pool_start_u64 = aligned;
+            }
             _ => {}
         }
         raw_name_offsets

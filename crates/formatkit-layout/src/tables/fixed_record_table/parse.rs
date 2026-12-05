@@ -357,10 +357,8 @@ impl FixedRecordTableSpec {
         opts: TableParseOptions<'a>,
     ) -> Result<FixedRecordTableResult, LayoutError> {
         let iter = self.iter_with(data, opts)?;
-        let consumed_end =
-            usize::try_from(iter.table_end()).map_err(|_| LayoutError::Overflow {
-                what: "table_end",
-            })?;
+        let consumed_end = usize::try_from(iter.table_end())
+            .map_err(|_| LayoutError::Overflow { what: "table_end" })?;
         let entries = collect_entries(iter)?;
         Ok(FixedRecordTableResult {
             entries,

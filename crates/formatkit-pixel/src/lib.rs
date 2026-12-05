@@ -2,10 +2,11 @@
 //!
 //! # Modules
 //! - [`atlas`]: RGBA cropping, blitting, and grid atlas composition.
-//! - [`dxt`]: S3TC / DXT1–DXT5 block decoding and arbitrary channel-mask pixel unpacking.
+//! - [`chunky`]: Chunky 8×8 tiled surface packing and unpacking (arbitrary bpp and 4bpp).
+//! - [`dxt`]: S3TC / DXT1–DXT5 block decoding and arbitrary channel-mask pixel packing/unpacking.
 //! - [`glyph`]: 1bpp, 2bpp, and 4bpp packed glyph row unpacking and packing.
 //! - [`morton`]: Morton (Z-order) coordinate interleaving and 2D texture swizzle/unswizzle.
-//! - [`palette`]: Grayscale palettes, nearest-color lookup, and RGBA quantization.
+//! - [`palette`]: Grayscale palettes, nearest-color lookup, RGBA quantization, swatch grids, and `.act` tables.
 //! - [`planar`]: Interleaved-row planar 8×8 tile unpacking and packing (1/2/4 bitplanes).
 //! - [`tilemap`]: 16-bit text tilemap entries, 32×32 screen-block entry order, and 8×8
 //!   indexed tile-to-RGBA blitting with palette base, flips, and index-0 transparency.
@@ -74,9 +75,20 @@ use crate::prelude::*;
 pub mod atlas;
 pub use atlas::{blit_rgba, compose_grid_atlas, crop_rgba, GridAtlasLayout};
 
-/// S3TC / DXT1–DXT5 block decoding and arbitrary channel-mask decoding.
+/// Chunky 8×8 tiled surface packing and unpacking.
+#[doc(alias = "tile")]
+pub mod chunky;
+pub use chunky::{
+    tile_chunky_4bpp_8x8_into, tile_chunky_8x8, tile_chunky_8x8_into, untile_chunky_4bpp_8x8_into,
+    untile_chunky_8x8, untile_chunky_8x8_into,
+};
+
+/// S3TC / DXT1–DXT5 block decoding and arbitrary channel-mask decoding/encoding.
 pub mod dxt;
-pub use dxt::{decode_dxt, decode_masked, is_contiguous, rgb565_to_rgba, ChannelMasks, DxtFormat};
+pub use dxt::{
+    decode_dxt, decode_masked, encode_masked, is_contiguous, rgb565_to_rgba, ChannelMasks,
+    DxtFormat,
+};
 
 /// Packed 1bpp, 2bpp, and 4bpp bitmap glyph unpacking and packing.
 pub mod glyph;
@@ -89,11 +101,15 @@ pub use glyph::{
 #[doc(alias = "z-order")]
 #[doc(alias = "swizzle")]
 pub mod morton;
-pub use morton::{morton_index, swizzle_morton, unswizzle_morton, MortonAxisOrder};
+pub use morton::{morton_coords, morton_index, swizzle_morton, unswizzle_morton, MortonAxisOrder};
 
-/// Palette generation, nearest-color lookup, and RGBA quantization.
+/// Palette generation, nearest-color lookup, RGBA quantization, swatch grids, and `.act` tables.
 pub mod palette;
-pub use palette::{grayscale_palette, nearest_palette_index, quantize_rgba, PaletteDistanceMetric};
+pub use palette::{
+    decode_act_palette, encode_act_palette, grayscale_palette, nearest_palette_index,
+    quantize_rgba, render_palette_swatch, render_palette_swatch_into, sample_palette_swatch,
+    PaletteDistanceMetric, PaletteSwatchLayout,
+};
 
 /// Interleaved-row planar 8×8 tile packing and unpacking.
 #[doc(alias = "bitplane")]
@@ -750,6 +766,318 @@ pub fn rgba_to_bgr555_le_words(
     Ok(())
 }
 
+/// Unified 16-bit packed pixel format descriptor using strict MSB-to-LSB channel naming.
+///
+/// Each variant explicitly documents its `[hi..lo]` bit ranges within the 16-bit word,
+/// removing any channel-order ambiguity with legacy LSB-to-MSB helper names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pixel16Format {
+    /// `R[15..11] G[10..5] B[4..0]` (opaque).
+    Rgb565,
+    /// `B[15..11] G[10..5] R[4..0]` (opaque; matches legacy [`rgba5650_to_rgba`]).
+    Bgr565,
+    /// `A[15] B[14..10] G[9..5] R[4..0]` (matches [`bgr555_to_rgba`]).
+    Bgr555(Alpha555Policy),
+    /// `A[15] R[14..10] G[9..5] B[4..0]`.
+    Rgb555(Alpha555Policy),
+    /// `R[15..11] G[10..6] B[5..1] A[0]`.
+    Rgba5551,
+    /// `A[15] R[14..10] G[9..5] B[4..0]` (1-bit alpha in MSB).
+    Argb1555,
+    /// `A[15] B[14..10] G[9..5] R[4..0]` (1-bit alpha in MSB; matches legacy [`rgba5551_to_rgba`]).
+    Abgr1555,
+    /// `R[15..12] G[11..8] B[7..4] A[3..0]`.
+    Rgba4444,
+    /// `A[15..12] R[11..8] G[7..4] B[3..0]`.
+    Argb4444,
+    /// `A[15..12] B[11..8] G[7..4] R[3..0]` (matches legacy [`rgba4444_to_rgba`]).
+    Abgr4444,
+    /// `B[15..12] G[11..8] R[7..4] A[3..0]`.
+    Bgra4444,
+    /// `0[15..12] R[11..8] G[7..4] B[3..0]` (opaque).
+    Rgb444,
+    /// `0[15..12] B[11..8] G[7..4] R[3..0]` (opaque).
+    Bgr444,
+}
+
+#[inline]
+const fn expand5(v: u16) -> u8 {
+    (((v << 3) | (v >> 2)) & 0xff) as u8
+}
+
+#[inline]
+const fn expand6(v: u16) -> u8 {
+    (((v << 2) | (v >> 4)) & 0xff) as u8
+}
+
+#[inline]
+const fn expand4(v: u16) -> u8 {
+    (((v << 4) | v) & 0xff) as u8
+}
+
+/// Decode a single 16-bit packed pixel word into RGBA8888 according to `format`.
+#[must_use]
+pub fn decode_pixel16(word: u16, format: Pixel16Format) -> [u8; 4] {
+    match format {
+        Pixel16Format::Rgb565 => [
+            expand5((word >> 11) & 0x1f),
+            expand6((word >> 5) & 0x3f),
+            expand5(word & 0x1f),
+            255,
+        ],
+        Pixel16Format::Bgr565 => [
+            expand5(word & 0x1f),
+            expand6((word >> 5) & 0x3f),
+            expand5((word >> 11) & 0x1f),
+            255,
+        ],
+        Pixel16Format::Bgr555(alpha) => bgr555_to_rgba(word, alpha),
+        Pixel16Format::Rgb555(alpha) => {
+            let a = match alpha {
+                Alpha555Policy::Opaque => 255,
+                Alpha555Policy::ZeroIsTransparent => {
+                    if word == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                }
+                Alpha555Policy::TopBitAlpha => {
+                    if (word & 0x8000) != 0 {
+                        255
+                    } else {
+                        0
+                    }
+                }
+            };
+            [
+                expand5((word >> 10) & 0x1f),
+                expand5((word >> 5) & 0x1f),
+                expand5(word & 0x1f),
+                a,
+            ]
+        }
+        Pixel16Format::Rgba5551 => [
+            expand5((word >> 11) & 0x1f),
+            expand5((word >> 6) & 0x1f),
+            expand5((word >> 1) & 0x1f),
+            if (word & 1) != 0 { 255 } else { 0 },
+        ],
+        Pixel16Format::Argb1555 => [
+            expand5((word >> 10) & 0x1f),
+            expand5((word >> 5) & 0x1f),
+            expand5(word & 0x1f),
+            if (word & 0x8000) != 0 { 255 } else { 0 },
+        ],
+        Pixel16Format::Abgr1555 => rgba5551_to_rgba(word),
+        Pixel16Format::Rgba4444 => [
+            expand4((word >> 12) & 0xf),
+            expand4((word >> 8) & 0xf),
+            expand4((word >> 4) & 0xf),
+            expand4(word & 0xf),
+        ],
+        Pixel16Format::Argb4444 => [
+            expand4((word >> 8) & 0xf),
+            expand4((word >> 4) & 0xf),
+            expand4(word & 0xf),
+            expand4((word >> 12) & 0xf),
+        ],
+        Pixel16Format::Abgr4444 => rgba4444_to_rgba(word),
+        Pixel16Format::Bgra4444 => [
+            expand4((word >> 4) & 0xf),
+            expand4((word >> 8) & 0xf),
+            expand4((word >> 12) & 0xf),
+            expand4(word & 0xf),
+        ],
+        Pixel16Format::Rgb444 => rgb444_to_rgba(word),
+        Pixel16Format::Bgr444 => bgr444_to_rgba(word),
+    }
+}
+
+/// Encode an RGBA8888 pixel into a single 16-bit packed pixel word according to `format`.
+#[must_use]
+pub fn encode_pixel16(rgba: [u8; 4], format: Pixel16Format) -> u16 {
+    let [r, g, b, a] = rgba;
+    match format {
+        Pixel16Format::Rgb565 => rgba8_to_rgb565(rgba),
+        Pixel16Format::Bgr565 => rgba8_to_rgba5650(rgba),
+        Pixel16Format::Bgr555(alpha) => rgba8_to_bgr555(rgba, alpha),
+        Pixel16Format::Rgb555(alpha) => {
+            let rgb = (u16::from(r >> 3) << 10) | (u16::from(g >> 3) << 5) | u16::from(b >> 3);
+            match alpha {
+                Alpha555Policy::Opaque => rgb,
+                Alpha555Policy::TopBitAlpha => {
+                    if a >= 0x80 {
+                        rgb | 0x8000
+                    } else {
+                        rgb
+                    }
+                }
+                Alpha555Policy::ZeroIsTransparent => {
+                    if a < 0x80 {
+                        0
+                    } else {
+                        rgb
+                    }
+                }
+            }
+        }
+        Pixel16Format::Rgba5551 => {
+            (u16::from(r >> 3) << 11)
+                | (u16::from(g >> 3) << 6)
+                | (u16::from(b >> 3) << 1)
+                | u16::from(a >= 0x80)
+        }
+        Pixel16Format::Argb1555 => {
+            (u16::from(r >> 3) << 10)
+                | (u16::from(g >> 3) << 5)
+                | u16::from(b >> 3)
+                | if a >= 0x80 { 0x8000 } else { 0 }
+        }
+        Pixel16Format::Abgr1555 => rgba8_to_rgba5551(rgba),
+        Pixel16Format::Rgba4444 => {
+            (u16::from(r >> 4) << 12)
+                | (u16::from(g >> 4) << 8)
+                | (u16::from(b >> 4) << 4)
+                | u16::from(a >> 4)
+        }
+        Pixel16Format::Argb4444 => {
+            (u16::from(a >> 4) << 12)
+                | (u16::from(r >> 4) << 8)
+                | (u16::from(g >> 4) << 4)
+                | u16::from(b >> 4)
+        }
+        Pixel16Format::Abgr4444 => rgba8_to_rgba4444(rgba),
+        Pixel16Format::Bgra4444 => {
+            (u16::from(b >> 4) << 12)
+                | (u16::from(g >> 4) << 8)
+                | (u16::from(r >> 4) << 4)
+                | u16::from(a >> 4)
+        }
+        Pixel16Format::Rgb444 => rgb8_to_rgb444(r, g, b),
+        Pixel16Format::Bgr444 => rgb8_to_bgr444(r, g, b),
+    }
+}
+
+/// Decode 16-bit packed pixel words into a caller-supplied RGBA8888 buffer without allocation.
+///
+/// `bytes.len()` must be even, and `out.len()` must equal `(bytes.len() / 2) * 4`.
+pub fn decode_pixel16_words_into(
+    bytes: &[u8],
+    endian: formatkit_core::Endian,
+    format: Pixel16Format,
+    out: &mut [u8],
+) -> Result<(), PackError> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(PackError::LengthMismatch {
+            expected: bytes.len() + 1,
+            actual: bytes.len(),
+        });
+    }
+    let expected_out = (bytes.len() / 2).saturating_mul(4);
+    if out.len() != expected_out {
+        return Err(PackError::LengthMismatch {
+            expected: expected_out,
+            actual: out.len(),
+        });
+    }
+    for (src, dst) in bytes.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+        let word = match endian {
+            formatkit_core::Endian::Little => u16::from_le_bytes([src[0], src[1]]),
+            formatkit_core::Endian::Big => u16::from_be_bytes([src[0], src[1]]),
+        };
+        dst.copy_from_slice(&decode_pixel16(word, format));
+    }
+    Ok(())
+}
+
+/// Encode RGBA8888 pixels into 16-bit packed pixel words in `out` without allocation.
+///
+/// `rgba.len()` must be a multiple of `4`, and `out.len()` must equal `(rgba.len() / 4) * 2`.
+pub fn encode_pixel16_words_into(
+    rgba: &[u8],
+    endian: formatkit_core::Endian,
+    format: Pixel16Format,
+    out: &mut [u8],
+) -> Result<(), PackError> {
+    if !rgba.len().is_multiple_of(4) {
+        return Err(PackError::LengthMismatch {
+            expected: rgba.len() + (4 - rgba.len() % 4),
+            actual: rgba.len(),
+        });
+    }
+    let expected_out = (rgba.len() / 4).saturating_mul(2);
+    if out.len() != expected_out {
+        return Err(PackError::LengthMismatch {
+            expected: expected_out,
+            actual: out.len(),
+        });
+    }
+    for (src, dst) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
+        let word = encode_pixel16([src[0], src[1], src[2], src[3]], format);
+        let raw = match endian {
+            formatkit_core::Endian::Little => word.to_le_bytes(),
+            formatkit_core::Endian::Big => word.to_be_bytes(),
+        };
+        dst.copy_from_slice(&raw);
+    }
+    Ok(())
+}
+
+/// Pack an RGBA8888 pixel into a 12-bit RGB444 word (`0x0RGB`; alpha ignored).
+#[inline]
+#[must_use]
+pub fn rgba8_to_rgb444(rgba: [u8; 4]) -> u16 {
+    rgb8_to_rgb444(rgba[0], rgba[1], rgba[2])
+}
+
+/// Pack an RGBA8888 pixel into a 12-bit BGR444 word (`0x0BGR`; alpha ignored).
+#[inline]
+#[must_use]
+pub fn rgba8_to_bgr444(rgba: [u8; 4]) -> u16 {
+    rgb8_to_bgr444(rgba[0], rgba[1], rgba[2])
+}
+
+/// Decode little-endian 16-bit RGB444 words (`0x0RGB`) into RGBA8888 pixels without allocation.
+pub fn rgb444_le_words_to_rgba(bytes: &[u8], out: &mut [u8]) -> Result<(), PackError> {
+    decode_pixel16_words_into(
+        bytes,
+        formatkit_core::Endian::Little,
+        Pixel16Format::Rgb444,
+        out,
+    )
+}
+
+/// Encode RGBA8888 pixels into little-endian 16-bit RGB444 words (`0x0RGB`) without allocation.
+pub fn rgba_to_rgb444_le_words(rgba: &[u8], out: &mut [u8]) -> Result<(), PackError> {
+    encode_pixel16_words_into(
+        rgba,
+        formatkit_core::Endian::Little,
+        Pixel16Format::Rgb444,
+        out,
+    )
+}
+
+/// Decode little-endian 16-bit BGR444 words (`0x0BGR`) into RGBA8888 pixels without allocation.
+pub fn bgr444_le_words_to_rgba(bytes: &[u8], out: &mut [u8]) -> Result<(), PackError> {
+    decode_pixel16_words_into(
+        bytes,
+        formatkit_core::Endian::Little,
+        Pixel16Format::Bgr444,
+        out,
+    )
+}
+
+/// Encode RGBA8888 pixels into little-endian 16-bit BGR444 words (`0x0BGR`) without allocation.
+pub fn rgba_to_bgr444_le_words(rgba: &[u8], out: &mut [u8]) -> Result<(), PackError> {
+    encode_pixel16_words_into(
+        rgba,
+        formatkit_core::Endian::Little,
+        Pixel16Format::Bgr444,
+        out,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,5 +1468,105 @@ mod tests {
                 actual: 4
             })
         );
+    }
+
+    #[test]
+    fn pixel16_format_all_variants_bit_positions_and_round_trips() {
+        // Pure red channel check for every MSB-to-LSB variant.
+        assert_eq!(
+            decode_pixel16(0xF800, Pixel16Format::Rgb565),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0x001F, Pixel16Format::Bgr565),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0x001F, Pixel16Format::Bgr555(Alpha555Policy::Opaque)),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0x7C00, Pixel16Format::Rgb555(Alpha555Policy::Opaque)),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0xF801, Pixel16Format::Rgba5551),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0xF800, Pixel16Format::Rgba5551),
+            [255, 0, 0, 0]
+        );
+        assert_eq!(
+            decode_pixel16(0xFC00, Pixel16Format::Argb1555),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0x801F, Pixel16Format::Abgr1555),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0xF00F, Pixel16Format::Rgba4444),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0xFF00, Pixel16Format::Argb4444),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0xF00F, Pixel16Format::Abgr4444),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0x00FF, Pixel16Format::Bgra4444),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0x0F00, Pixel16Format::Rgb444),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            decode_pixel16(0x000F, Pixel16Format::Bgr444),
+            [255, 0, 0, 255]
+        );
+
+        let all_formats = [
+            Pixel16Format::Rgb565,
+            Pixel16Format::Bgr565,
+            Pixel16Format::Bgr555(Alpha555Policy::TopBitAlpha),
+            Pixel16Format::Rgb555(Alpha555Policy::TopBitAlpha),
+            Pixel16Format::Rgba5551,
+            Pixel16Format::Argb1555,
+            Pixel16Format::Abgr1555,
+            Pixel16Format::Rgba4444,
+            Pixel16Format::Argb4444,
+            Pixel16Format::Abgr4444,
+            Pixel16Format::Bgra4444,
+        ];
+        for fmt in all_formats {
+            for word in [0x0000u16, 0x001F, 0x07E0, 0xF800, 0x8421, 0x1234, 0xFFFF] {
+                assert_eq!(encode_pixel16(decode_pixel16(word, fmt), fmt), word);
+            }
+        }
+
+        // Batch word helpers in both endiannesses and convenience 444 wrappers.
+        let src = [0x23u8, 0x01, 0xF0, 0x0F];
+        let mut rgba = [0u8; 8];
+        let mut out = [0u8; 4];
+        for endian in [formatkit_core::Endian::Little, formatkit_core::Endian::Big] {
+            decode_pixel16_words_into(&src, endian, Pixel16Format::Argb4444, &mut rgba).unwrap();
+            encode_pixel16_words_into(&rgba, endian, Pixel16Format::Argb4444, &mut out).unwrap();
+            assert_eq!(out, src);
+        }
+
+        assert_eq!(rgba8_to_rgb444([0x11, 0x22, 0x33, 0xFF]), 0x0123);
+        assert_eq!(rgba8_to_bgr444([0x11, 0x22, 0x33, 0xFF]), 0x0321);
+        let rgb444_le = [0x23u8, 0x01, 0x0F, 0x0F];
+        rgb444_le_words_to_rgba(&rgb444_le, &mut rgba).unwrap();
+        rgba_to_rgb444_le_words(&rgba, &mut out).unwrap();
+        assert_eq!(out, rgb444_le);
+        bgr444_le_words_to_rgba(&rgb444_le, &mut rgba).unwrap();
+        rgba_to_bgr444_le_words(&rgba, &mut out).unwrap();
+        assert_eq!(out, rgb444_le);
     }
 }

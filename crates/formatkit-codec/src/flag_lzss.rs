@@ -15,7 +15,7 @@ use crate::prelude::*;
 
 use formatkit_core::{u16_at, u16_at_endian, u32_at, u32_at_endian, u8_at, Endian, Error, Result};
 
-use crate::sliding_window::{self, MatchError, RingBuffer};
+use crate::sliding_window::{self, HashIndexMode, HashMatcher, MatchError, RingBuffer};
 
 /// Width of each interleaved control flag word in the compressed stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,7 @@ pub enum OvershootPolicy {
 
 /// Parameters controlling flag reading, polarity, and overshoot handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FlagLzssConfig {
     /// Width of each interleaved flag word.
     pub flag_width: FlagWidth,
@@ -81,6 +82,131 @@ pub struct FlagLzssConfig {
     pub polarity: FlagPolarity,
     /// How to handle a match whose length exceeds the remaining output size.
     pub overshoot: OvershootPolicy,
+}
+
+impl FlagLzssConfig {
+    /// Construct a [`FlagLzssConfig`] with [`OvershootPolicy::Reject`].
+    #[must_use]
+    pub const fn new(
+        flag_width: FlagWidth,
+        bit_order: FlagBitOrder,
+        polarity: FlagPolarity,
+    ) -> Self {
+        Self {
+            flag_width,
+            bit_order,
+            polarity,
+            overshoot: OvershootPolicy::Reject,
+        }
+    }
+
+    /// Set [`FlagLzssConfig::flag_width`].
+    #[must_use]
+    pub const fn with_flag_width(mut self, flag_width: FlagWidth) -> Self {
+        self.flag_width = flag_width;
+        self
+    }
+
+    /// Set [`FlagLzssConfig::bit_order`].
+    #[must_use]
+    pub const fn with_bit_order(mut self, bit_order: FlagBitOrder) -> Self {
+        self.bit_order = bit_order;
+        self
+    }
+
+    /// Set [`FlagLzssConfig::polarity`].
+    #[must_use]
+    pub const fn with_polarity(mut self, polarity: FlagPolarity) -> Self {
+        self.polarity = polarity;
+        self
+    }
+
+    /// Set [`FlagLzssConfig::overshoot`].
+    #[must_use]
+    pub const fn with_overshoot(mut self, overshoot: OvershootPolicy) -> Self {
+        self.overshoot = overshoot;
+        self
+    }
+}
+
+/// Parameters controlling [`encode_flag_lzss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FlagLzssEncodeConfig {
+    /// Flag-word width, bit order, and literal/match polarity.
+    pub flag: FlagLzssConfig,
+    /// Minimum one-based back-reference distance (must be `>= 1`, default `1`).
+    pub min_dist: usize,
+    /// Maximum one-based back-reference distance (must be `>= min_dist`).
+    pub max_dist: usize,
+    /// Minimum match length in bytes (must be `>= 1`).
+    pub min_len: usize,
+    /// Maximum match length in bytes (must be `>= min_len`).
+    pub max_len: usize,
+    /// Hash key indexing mode used by [`HashMatcher`] (default [`HashIndexMode::Byte3`]).
+    pub index_mode: HashIndexMode,
+}
+
+impl FlagLzssEncodeConfig {
+    /// Construct a [`FlagLzssEncodeConfig`] with `min_dist: 1` and [`HashIndexMode::Byte3`].
+    #[must_use]
+    pub const fn new(
+        flag: FlagLzssConfig,
+        max_dist: usize,
+        min_len: usize,
+        max_len: usize,
+    ) -> Self {
+        Self {
+            flag,
+            min_dist: 1,
+            max_dist,
+            min_len,
+            max_len,
+            index_mode: HashIndexMode::Byte3,
+        }
+    }
+
+    /// Set [`FlagLzssEncodeConfig::flag`].
+    #[must_use]
+    pub const fn with_flag(mut self, flag: FlagLzssConfig) -> Self {
+        self.flag = flag;
+        self
+    }
+
+    /// Set [`FlagLzssEncodeConfig::min_dist`].
+    #[must_use]
+    pub const fn with_min_dist(mut self, min_dist: usize) -> Self {
+        self.min_dist = min_dist;
+        self
+    }
+
+    /// Set [`FlagLzssEncodeConfig::max_dist`].
+    #[must_use]
+    pub const fn with_max_dist(mut self, max_dist: usize) -> Self {
+        self.max_dist = max_dist;
+        self
+    }
+
+    /// Set [`FlagLzssEncodeConfig::min_len`].
+    #[must_use]
+    pub const fn with_min_len(mut self, min_len: usize) -> Self {
+        self.min_len = min_len;
+        self
+    }
+
+    /// Set [`FlagLzssEncodeConfig::max_len`].
+    #[must_use]
+    pub const fn with_max_len(mut self, max_len: usize) -> Self {
+        self.max_len = max_len;
+        self
+    }
+
+    /// Set [`FlagLzssEncodeConfig::index_mode`].
+    #[must_use]
+    pub const fn with_index_mode(mut self, index_mode: HashIndexMode) -> Self {
+        self.index_mode = index_mode;
+        self
+    }
 }
 
 /// Decoded back-reference parameters returned by a format's match parser.
@@ -574,12 +700,12 @@ where
 ///     FlagWidth, OvershootPolicy,
 /// };
 ///
-/// let config = FlagLzssConfig {
-///     flag_width: FlagWidth::U8,
-///     bit_order: FlagBitOrder::LsbFirst,
-///     polarity: FlagPolarity::LiteralIsOne,
-///     overshoot: OvershootPolicy::Reject,
-/// };
+/// let config = FlagLzssConfig::new(
+///     FlagWidth::U8,
+///     FlagBitOrder::LsbFirst,
+///     FlagPolarity::LiteralIsOne,
+/// )
+/// .with_overshoot(OvershootPolicy::Reject);
 /// // Literal 'a', then a match token `[distance, length]`, then a zero end marker.
 /// let stream = [0b0000_0001, b'a', 1, 3, 0];
 /// let outcome = decode_flag_lzss_actions(&stream, &[], None, 16, config, |src, pos| {
@@ -706,6 +832,92 @@ where
         bytes_consumed: pos,
         remaining_flag_bits: remaining_bits,
     })
+}
+
+fn write_flag_word(out: &mut Vec<u8>, width: FlagWidth, flag: u32) {
+    match width {
+        FlagWidth::U8 => out.push(flag as u8),
+        FlagWidth::U16Le => out.extend_from_slice(&(flag as u16).to_le_bytes()),
+        FlagWidth::U16Be => out.extend_from_slice(&(flag as u16).to_be_bytes()),
+        FlagWidth::U32Le => out.extend_from_slice(&flag.to_le_bytes()),
+        FlagWidth::U32Be => out.extend_from_slice(&flag.to_be_bytes()),
+    }
+}
+
+/// Encode `src` into a parameterized flag-word LZSS stream using [`HashMatcher`].
+///
+/// Buffers up to `config.flag.flag_width.bits()` (8, 16, or 32) tokens per flag
+/// group, invoking `emit_match(distance, length, &mut group_buf)` for each
+/// back-reference match and writing literal bytes directly. Unused trailing
+/// flag bits in the final partial group are zero-padded.
+pub fn encode_flag_lzss(
+    src: &[u8],
+    config: FlagLzssEncodeConfig,
+    mut emit_match: impl FnMut(usize, usize, &mut Vec<u8>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    if config.min_dist == 0 || config.min_dist > config.max_dist {
+        return Err(Error::InvalidField {
+            what: "flag LZSS distance bounds",
+            value: config.min_dist as u64,
+        });
+    }
+    if config.min_len == 0 || config.min_len > config.max_len {
+        return Err(Error::InvalidField {
+            what: "flag LZSS length bounds",
+            value: config.min_len as u64,
+        });
+    }
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let group_bits = config.flag.flag_width.bits();
+    let literal_bit = matches!(config.flag.polarity, FlagPolarity::LiteralIsOne);
+    let mut matcher = HashMatcher::with_mode(config.max_dist, config.index_mode);
+    let mut out = Vec::with_capacity(src.len());
+    let mut group_buf = Vec::with_capacity(64);
+    let mut flag_word = 0u32;
+    let mut group_count = 0u8;
+    let mut pos = 0usize;
+
+    while pos < src.len() {
+        let is_lit = if let Some((dist, len)) =
+            matcher.find_longest_match(src, pos, config.min_dist, config.min_len, config.max_len)
+        {
+            emit_match(dist, len, &mut group_buf)?;
+            pos += len;
+            false
+        } else {
+            group_buf.push(src[pos]);
+            pos += 1;
+            true
+        };
+
+        let bit_val = if is_lit { literal_bit } else { !literal_bit };
+        if bit_val {
+            let bit_idx = match config.flag.bit_order {
+                FlagBitOrder::LsbFirst => u32::from(group_count),
+                FlagBitOrder::MsbFirst => u32::from(group_bits - 1 - group_count),
+            };
+            flag_word |= 1u32 << bit_idx;
+        }
+        group_count += 1;
+
+        if group_count == group_bits {
+            write_flag_word(&mut out, config.flag.flag_width, flag_word);
+            out.extend_from_slice(&group_buf);
+            group_buf.clear();
+            flag_word = 0;
+            group_count = 0;
+        }
+    }
+
+    if group_count > 0 {
+        write_flag_word(&mut out, config.flag.flag_width, flag_word);
+        out.extend_from_slice(&group_buf);
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1412,6 +1624,51 @@ mod tests {
                 decode_flag_lzss_actions(&ring, b"XY", None, 64, config, decode_synthetic_action)
                     .unwrap_err();
             assert!(matches!(err, Error::Malformed(_)));
+        }
+    }
+
+    #[test]
+    fn encode_flag_lzss_round_trips_all_widths_orders_and_polarities() {
+        let data = b"ABCDABCDABCD0123456789ABCDABCD--repeat--repeat--repeat!!";
+        for width in [
+            FlagWidth::U8,
+            FlagWidth::U16Le,
+            FlagWidth::U16Be,
+            FlagWidth::U32Le,
+            FlagWidth::U32Be,
+        ] {
+            for order in [FlagBitOrder::LsbFirst, FlagBitOrder::MsbFirst] {
+                for polarity in [FlagPolarity::LiteralIsOne, FlagPolarity::LiteralIsZero] {
+                    let flag = FlagLzssConfig::new(width, order, polarity);
+                    let enc_cfg = FlagLzssEncodeConfig::new(flag, 4096, 3, 18);
+                    let encoded = encode_flag_lzss(data, enc_cfg, |dist, len, buf| {
+                        let packed = (((dist - 1) as u16) << 4) | ((len - 3) as u16);
+                        buf.extend_from_slice(&packed.to_le_bytes());
+                        Ok(())
+                    })
+                    .unwrap();
+                    let decoded = decode_flag_lzss(
+                        &encoded,
+                        &[],
+                        data.len(),
+                        data.len(),
+                        flag,
+                        |src, pos| {
+                            let raw = u16_at(src, pos)?;
+                            Ok((
+                                FlagLzssMatch {
+                                    distance: usize::from(raw >> 4) + 1,
+                                    length: usize::from(raw & 0x0F) + 3,
+                                },
+                                2,
+                            ))
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(decoded.output, data);
+                    assert_eq!(decoded.bytes_consumed, encoded.len());
+                }
+            }
         }
     }
 }

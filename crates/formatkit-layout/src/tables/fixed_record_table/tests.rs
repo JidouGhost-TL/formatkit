@@ -1549,3 +1549,62 @@ fn emit_terminator_and_parse_with_extent_round_trip() {
         })
     ));
 }
+
+#[test]
+fn table_end_aligned_round_trips_and_rejects_zero_alignment() {
+    // 2 records * 8 bytes = 16 bytes starting at offset 4 -> table_end = 20 -> aligned to 16 = 32.
+    const SPEC: FixedRecordTableSpec = FixedRecordTableSpec::new(
+        8,
+        4,
+        16,
+        Some(IntFieldSpec::u32_le(0)),
+        SizeMode::Stored(IntFieldSpec::u32_le(4)),
+        TableTermination::Counted(2),
+    )
+    .with_offset_base(OffsetBase::TableEndAligned(16));
+
+    let inputs = [
+        FixedRecordInput {
+            name: None,
+            key: None,
+            payload: b"ALPHA",
+            record_template: None,
+        },
+        FixedRecordInput {
+            name: None,
+            key: None,
+            payload: b"BETA!",
+            record_template: None,
+        },
+    ];
+
+    let packed = pack_fixed_record_table(&SPEC, &PackPolicy::TIGHT, b"HDR!", &inputs).unwrap();
+    // Stored raw offsets are relative to aligned table end (32): 0 and 5.
+    assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(packed[12..16].try_into().unwrap()), 5);
+
+    let parsed = parse_fixed_record_table(&packed, &SPEC).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].offset, 32);
+    assert_eq!(parsed[0].payload(&packed), Some(&b"ALPHA"[..]));
+    assert_eq!(parsed[1].offset, 37);
+    assert_eq!(parsed[1].payload(&packed), Some(&b"BETA!"[..]));
+
+    // align == 0 must be rejected as InvalidSpec.
+    const BAD_ALIGN: FixedRecordTableSpec = FixedRecordTableSpec::new(
+        8,
+        0,
+        16,
+        Some(IntFieldSpec::u32_le(0)),
+        SizeMode::Stored(IntFieldSpec::u32_le(4)),
+        TableTermination::Counted(1),
+    )
+    .with_offset_base(OffsetBase::TableEndAligned(0));
+    assert!(matches!(
+        parse_fixed_record_table(&packed, &BAD_ALIGN),
+        Err(LayoutError::InvalidSpec {
+            field: "offset_base",
+            ..
+        })
+    ));
+}

@@ -373,3 +373,49 @@ fn embedded_png_texture_and_finish_split_round_trip() {
     let decoded = formatkit_codec::png::decode_png_rgba(&split.textures[0].1, 1024).unwrap();
     assert_eq!(decoded, Image::new(2, 2, vec![255; 16]));
 }
+
+#[test]
+fn pbr_material_vec3_color_matrix_node_and_custom_names() {
+    let mut builder = GltfBuilder::new();
+    builder.set_scene_name("custom_scene");
+    let mat = builder
+        .add_pbr_material(
+            Some("metal_mat"),
+            [0.8, 0.4, 0.2, 1.0],
+            0.75,
+            0.25,
+            None,
+            MaterialOptions::default(),
+        )
+        .unwrap();
+    let colors_rgb = Some(vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let mesh = builder
+        .add_mesh_with_vec3_colors(
+            Some("tri_mesh"),
+            vec![(triangle(mat), colors_rgb, PrimExtras::default())],
+        )
+        .unwrap();
+    let matrix = [
+        2.0, 0.0, 0.0, 0.0, //
+        0.0, 2.0, 0.0, 0.0, //
+        0.0, 0.0, 2.0, 0.0, //
+        1.0, 2.0, 3.0, 1.0,
+    ];
+    let node = builder
+        .try_add_node_matrix(Some("scaled".into()), matrix, Some(mesh))
+        .unwrap();
+    assert!(builder
+        .try_add_node_matrix(None, [f32::NAN; 16], None)
+        .is_err());
+
+    let glb = builder.try_finish_glb(vec![node]).unwrap();
+    let (json_bytes, _) = read_glb(&glb).unwrap();
+    let json = core::str::from_utf8(json_bytes).unwrap();
+    assert!(json.contains("\"name\":\"custom_scene\""));
+    assert!(json.contains("\"name\":\"tri_mesh\""));
+    assert!(json.contains("\"name\":\"metal_mat\""));
+    assert!(json.contains("\"metallicFactor\":0.75"));
+    assert!(json.contains("\"roughnessFactor\":0.25"));
+    assert!(json.contains("\"COLOR_0\""));
+    assert!(json.contains("\"matrix\":[2,0,0,0,0,2,0,0,0,0,2,0,1,2,3,1]"));
+}

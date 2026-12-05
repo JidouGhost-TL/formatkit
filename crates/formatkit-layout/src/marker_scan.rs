@@ -36,6 +36,7 @@ use crate::tables::OffsetSpan;
 #[doc(alias = "magic stream")]
 #[doc(alias = "delimited stream")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MarkerScanStreamSpec {
     /// Byte offset where scanning begins.
     pub start_offset: usize,
@@ -118,6 +119,34 @@ impl MarkerScanStreamSpec {
     #[must_use]
     pub const fn with_min_entry_size(mut self, min_entry_size: usize) -> Self {
         self.min_entry_size = min_entry_size;
+        self
+    }
+
+    /// Set [`MarkerScanStreamSpec::start_offset`].
+    #[must_use]
+    pub const fn with_start_offset(mut self, start_offset: usize) -> Self {
+        self.start_offset = start_offset;
+        self
+    }
+
+    /// Set [`MarkerScanStreamSpec::step_alignment`].
+    #[must_use]
+    pub const fn with_step_alignment(mut self, step_alignment: usize) -> Self {
+        self.step_alignment = step_alignment;
+        self
+    }
+
+    /// Set [`MarkerScanStreamSpec::marker`].
+    #[must_use]
+    pub const fn with_marker(mut self, marker: &'static [u8]) -> Self {
+        self.marker = marker;
+        self
+    }
+
+    /// Set [`MarkerScanStreamSpec::max_entries`].
+    #[must_use]
+    pub const fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
         self
     }
 }

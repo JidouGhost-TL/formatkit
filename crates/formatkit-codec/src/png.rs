@@ -164,6 +164,7 @@ pub enum PngFilter {
 /// [`Default`] is [`PngEncodeOptions::COMPRESSED`].
 #[doc(alias = "png compression")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PngEncodeOptions {
     /// Zlib payload strategy.
     pub compression: PngCompression,
@@ -182,6 +183,26 @@ impl PngEncodeOptions {
         compression: PngCompression::Deflate { level: 9 },
         filter: PngFilter::Adaptive,
     };
+
+    /// Construct [`PngEncodeOptions`] with default [`PngEncodeOptions::COMPRESSED`] settings.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::COMPRESSED
+    }
+
+    /// Set [`PngEncodeOptions::compression`].
+    #[must_use]
+    pub const fn with_compression(mut self, compression: PngCompression) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// Set [`PngEncodeOptions::filter`].
+    #[must_use]
+    pub const fn with_filter(mut self, filter: PngFilter) -> Self {
+        self.filter = filter;
+        self
+    }
 }
 
 impl Default for PngEncodeOptions {

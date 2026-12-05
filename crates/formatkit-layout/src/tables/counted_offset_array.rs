@@ -82,6 +82,7 @@ pub enum OffsetOrderPolicy {
 #[doc(alias = "boundary array")]
 #[doc(alias = "pointer table")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CountedOffsetArraySpec {
     /// Byte offset where the offset array begins.
     pub array_offset: usize,
@@ -227,6 +228,48 @@ impl CountedOffsetArraySpec {
         self
     }
 
+    /// Set [`CountedOffsetArraySpec::array_offset`].
+    #[must_use]
+    pub const fn with_array_offset(mut self, array_offset: usize) -> Self {
+        self.array_offset = array_offset;
+        self
+    }
+
+    /// Set [`CountedOffsetArraySpec::count`].
+    #[must_use]
+    pub const fn with_count(mut self, count: usize) -> Self {
+        self.count = count;
+        self
+    }
+
+    /// Set [`CountedOffsetArraySpec::entry_width`].
+    #[must_use]
+    pub const fn with_entry_width(mut self, entry_width: IntWidth) -> Self {
+        self.entry_width = entry_width;
+        self
+    }
+
+    /// Set [`CountedOffsetArraySpec::endian`].
+    #[must_use]
+    pub const fn with_endian(mut self, endian: Endian) -> Self {
+        self.endian = endian;
+        self
+    }
+
+    /// Set [`CountedOffsetArraySpec::bit_shift`].
+    #[must_use]
+    pub const fn with_bit_shift(mut self, bit_shift: u8) -> Self {
+        self.bit_shift = bit_shift;
+        self
+    }
+
+    /// Set [`CountedOffsetArraySpec::max_entries`].
+    #[must_use]
+    pub const fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
     #[inline]
     const fn entry_field(&self, offset: usize) -> IntFieldSpec {
         IntFieldSpec::new(offset, self.entry_width, self.endian)
@@ -268,6 +311,7 @@ fn validate_array_spec(spec: &CountedOffsetArraySpec) -> Result<(), LayoutError>
             reason: "must be nonzero",
         });
     }
+    spec.offset_base.validate()?;
     spec.entry_field(0).validate()?;
     Ok(())
 }

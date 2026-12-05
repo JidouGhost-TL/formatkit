@@ -268,6 +268,7 @@ enum ImageRecord {
 #[derive(Default)]
 pub struct GltfBuilder {
     generator: Option<String>,
+    scene_name: Option<String>,
     buffer: Vec<u8>,
     buffer_views: Vec<Json>,
     accessors: Vec<Json>,
@@ -320,6 +321,11 @@ impl GltfBuilder {
     /// Override the `asset.generator` string (defaults to `"formatkit-gltf"`).
     pub fn set_generator(&mut self, generator: impl Into<String>) {
         self.generator = Some(generator.into());
+    }
+
+    /// Set an optional `name` on the default glTF scene (`scenes[0].name`).
+    pub fn set_scene_name(&mut self, name: impl Into<String>) {
+        self.scene_name = Some(name.into());
     }
 }
 

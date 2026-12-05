@@ -464,23 +464,75 @@ pub fn zlib_store(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Parsed two-byte RFC 1950 zlib header (`CMF` and `FLG`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZlibHeader {
+    /// Raw `CMF` byte.
+    pub cmf: u8,
+    /// Raw `FLG` byte.
+    pub flg: u8,
+    /// Compression method (`CM`, always `8` for DEFLATE).
+    pub method: u8,
+    /// Base-2 logarithm of the LZ77 window size minus 8 (`CINFO`, `0..=7`).
+    pub window_bits_minus_8: u8,
+    /// Whether the `FDICT` preset-dictionary flag is set.
+    pub has_dict: bool,
+    /// Compression level hint (`FLEVEL`, `0..=3`).
+    pub level: u8,
+}
+
+impl ZlibHeader {
+    /// Sliding window size in bytes (`256 << window_bits_minus_8`, up to 32 KiB).
+    #[must_use]
+    pub const fn window_size(self) -> usize {
+        1usize << (self.window_bits_minus_8 as u32 + 8)
+    }
+}
+
+/// Validate and parse the 2-byte RFC 1950 zlib header at the start of `bytes`.
+///
+/// Enforces `CM == 8` (DEFLATE), `CINFO <= 7` (window `<= 32 KiB`), and
+/// `((CMF << 8) | FLG) % 31 == 0`. Returns `None` if fewer than 2 bytes are
+/// available or any header invariant fails.
+#[must_use]
+pub fn parse_zlib_header(bytes: &[u8]) -> Option<ZlibHeader> {
+    let cmf = *bytes.first()?;
+    let flg = *bytes.get(1)?;
+    let method = cmf & 0x0f;
+    let window_bits_minus_8 = cmf >> 4;
+    if method != 8 || window_bits_minus_8 > 7 {
+        return None;
+    }
+    if ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
+        return None;
+    }
+    Some(ZlibHeader {
+        cmf,
+        flg,
+        method,
+        window_bits_minus_8,
+        has_dict: (flg & 0x20) != 0,
+        level: (flg >> 6) & 0x03,
+    })
+}
+
+/// Return `true` if `bytes` begins with a valid RFC 1950 zlib header without a
+/// preset dictionary (`FDICT == 0`).
+#[must_use]
+pub fn is_valid_zlib_header(bytes: &[u8]) -> bool {
+    parse_zlib_header(bytes).is_some_and(|hdr| !hdr.has_dict)
+}
+
 /// Decompress one zlib stream (RFC 1950): a two-byte header, a DEFLATE body,
 /// and a trailing big-endian Adler-32 of the decompressed bytes.
 ///
-/// The header's method must be 8 (DEFLATE), the check bits must satisfy the
-/// RFC 1950 modulo, and a preset dictionary is rejected. The checksum is read
-/// immediately after the final DEFLATE block and verified. Bytes after that
-/// checksum are not consumed.
+/// The header's method must be 8 (DEFLATE), `CINFO <= 7`, the check bits must
+/// satisfy the RFC 1950 modulo, and a preset dictionary is rejected. The
+/// checksum is read immediately after the final DEFLATE block and verified.
+/// Bytes after that checksum are not consumed.
 pub fn zlib_inflate_one_with_limit(src: &[u8], max_output_len: usize) -> Option<DecodeOutcome> {
-    let cmf = *src.first()?;
-    let flg = *src.get(1)?;
-    if cmf & 0x0f != 8 {
-        return None;
-    }
-    if (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
-        return None;
-    }
-    if flg & 0x20 != 0 {
+    let hdr = parse_zlib_header(src)?;
+    if hdr.has_dict {
         // FDICT: a preset dictionary we do not have.
         return None;
     }
@@ -585,6 +637,30 @@ mod tests {
     #[test]
     fn rejects_bad_zlib_check_bits() {
         assert!(zlib_inflate(&[0x78, 0x00, 0x00]).is_none());
+    }
+
+    #[test]
+    fn parse_and_validate_zlib_header_rules() {
+        let hdr = parse_zlib_header(&[0x78, 0x9C]).unwrap();
+        assert_eq!(hdr.method, 8);
+        assert_eq!(hdr.window_bits_minus_8, 7);
+        assert_eq!(hdr.window_size(), 32768);
+        assert!(!hdr.has_dict);
+        assert_eq!(hdr.level, 2);
+        assert!(is_valid_zlib_header(&[0x78, 0x9C]));
+        assert!(is_valid_zlib_header(&[0x78, 0x01]));
+        assert!(is_valid_zlib_header(&[0x78, 0xDA]));
+
+        // FDICT set (0x78, 0xBB -> 0x78BB = 30907 = 997 * 31)
+        let fdict = parse_zlib_header(&[0x78, 0xBB]).unwrap();
+        assert!(fdict.has_dict);
+        assert!(!is_valid_zlib_header(&[0x78, 0xBB]));
+
+        // CINFO > 7 rejected even if FCHECK % 31 == 0 (0x88, 0x98 -> 0x8898 = 34968 = 1128 * 31)
+        assert_eq!(parse_zlib_header(&[0x88, 0x98]), None);
+        assert!(!is_valid_zlib_header(&[0x88, 0x98]));
+        // Short input
+        assert_eq!(parse_zlib_header(&[0x78]), None);
     }
 
     #[test]

@@ -13,19 +13,22 @@
 //! and is checked against `max_output` before allocating.
 //!
 //! ```
-//! use formatkit_codec::bit_unpack::{bit_unpack, BitUnpackConfig};
+//! use formatkit_codec::bit_unpack::{bit_pack, bit_unpack, BitUnpackConfig};
 //!
 //! // 1bpp 0b1010_0101 -> 4bpp, nonzero units become 1 + 2 = 3.
-//! let cfg = BitUnpackConfig { src_bits: 1, dst_bits: 4, offset: 2, offset_zero: false };
-//! assert_eq!(bit_unpack(&[0b1010_0101], cfg, 64).unwrap(), [0x03, 0x03, 0x30, 0x30]);
+//! let cfg = BitUnpackConfig::new(1, 4).with_offset(2);
+//! let unpacked = bit_unpack(&[0b1010_0101], cfg, 64).unwrap();
+//! assert_eq!(unpacked, [0x03, 0x03, 0x30, 0x30]);
+//! assert_eq!(bit_pack(&unpacked, cfg).unwrap(), [0b1010_0101]);
 //! ```
 
 use crate::prelude::*;
 
 use formatkit_core::{Error, Result};
 
-/// Parameters for [`bit_unpack`].
+/// Parameters for [`bit_unpack`] and [`bit_pack`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BitUnpackConfig {
     /// Source unit width in bits (`1`, `2`, `4`, or `8`).
     pub src_bits: u8,
@@ -37,6 +40,69 @@ pub struct BitUnpackConfig {
     pub offset_zero: bool,
 }
 
+impl BitUnpackConfig {
+    /// Construct a [`BitUnpackConfig`] with `offset: 0` and `offset_zero: false`.
+    #[must_use]
+    pub const fn new(src_bits: u8, dst_bits: u8) -> Self {
+        Self {
+            src_bits,
+            dst_bits,
+            offset: 0,
+            offset_zero: false,
+        }
+    }
+
+    /// Set [`BitUnpackConfig::src_bits`].
+    #[must_use]
+    pub const fn with_src_bits(mut self, src_bits: u8) -> Self {
+        self.src_bits = src_bits;
+        self
+    }
+
+    /// Set [`BitUnpackConfig::dst_bits`].
+    #[must_use]
+    pub const fn with_dst_bits(mut self, dst_bits: u8) -> Self {
+        self.dst_bits = dst_bits;
+        self
+    }
+
+    /// Set [`BitUnpackConfig::offset`].
+    #[must_use]
+    pub const fn with_offset(mut self, offset: u32) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Set [`BitUnpackConfig::offset_zero`].
+    #[must_use]
+    pub const fn with_offset_zero(mut self, offset_zero: bool) -> Self {
+        self.offset_zero = offset_zero;
+        self
+    }
+
+    fn validate(self) -> Result<()> {
+        if !matches!(self.src_bits, 1 | 2 | 4 | 8) {
+            return Err(Error::InvalidField {
+                what: "bit unpack source bits",
+                value: u64::from(self.src_bits),
+            });
+        }
+        if !matches!(self.dst_bits, 1 | 2 | 4 | 8 | 16 | 32) {
+            return Err(Error::InvalidField {
+                what: "bit unpack destination bits",
+                value: u64::from(self.dst_bits),
+            });
+        }
+        if self.dst_bits < self.src_bits {
+            return Err(Error::InvalidField {
+                what: "bit unpack destination narrower than source",
+                value: u64::from(self.dst_bits),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Widen every `cfg.src_bits` unit of `input` to `cfg.dst_bits`, applying the offset.
 ///
 /// Fails with [`Error::InvalidField`] for unsupported or narrowing widths and
@@ -44,24 +110,7 @@ pub struct BitUnpackConfig {
 #[doc(alias = "bitunpack")]
 #[doc(alias = "bit depth")]
 pub fn bit_unpack(input: &[u8], cfg: BitUnpackConfig, max_output: usize) -> Result<Vec<u8>> {
-    if !matches!(cfg.src_bits, 1 | 2 | 4 | 8) {
-        return Err(Error::InvalidField {
-            what: "bit unpack source bits",
-            value: u64::from(cfg.src_bits),
-        });
-    }
-    if !matches!(cfg.dst_bits, 1 | 2 | 4 | 8 | 16 | 32) {
-        return Err(Error::InvalidField {
-            what: "bit unpack destination bits",
-            value: u64::from(cfg.dst_bits),
-        });
-    }
-    if cfg.dst_bits < cfg.src_bits {
-        return Err(Error::InvalidField {
-            what: "bit unpack destination narrower than source",
-            value: u64::from(cfg.dst_bits),
-        });
-    }
+    cfg.validate()?;
 
     let ratio = usize::from(cfg.dst_bits / cfg.src_bits);
     let out_len = input.len().checked_mul(ratio);
@@ -109,6 +158,92 @@ pub fn bit_unpack(input: &[u8], cfg: BitUnpackConfig, max_output: usize) -> Resu
             }
         }
     }
+    debug_assert_eq!(out.len(), out_len);
+    Ok(out)
+}
+
+/// Narrow every `cfg.dst_bits` unit of `src` back to `cfg.src_bits`, inverting
+/// [`bit_unpack`].
+///
+/// Fails with [`Error::InvalidField`] if `src.len()` is not a multiple of
+/// `cfg.dst_bits / cfg.src_bits`, if `cfg` has invalid widths, or if any
+/// un-offset unit value exceeds `(1 << cfg.src_bits) - 1`.
+pub fn bit_pack(src: &[u8], cfg: BitUnpackConfig) -> Result<Vec<u8>> {
+    cfg.validate()?;
+    let ratio = usize::from(cfg.dst_bits / cfg.src_bits);
+    if !src.len().is_multiple_of(ratio) {
+        return Err(Error::InvalidField {
+            what: "bit pack input byte length",
+            value: src.len() as u64,
+        });
+    }
+    let out_len = src.len() / ratio;
+    let src_mask = (1u32 << cfg.src_bits) - 1;
+    let dst_mask = if cfg.dst_bits == 32 {
+        u32::MAX
+    } else {
+        (1u32 << cfg.dst_bits) - 1
+    };
+
+    let mut out = Vec::with_capacity(out_len);
+    let mut acc = 0u8;
+    let mut bit = 0u8;
+
+    let mut push_unit = |unit: u32| -> Result<()> {
+        let raw = if !cfg.offset_zero && unit == 0 {
+            0
+        } else {
+            let unshifted = unit.wrapping_sub(cfg.offset) & dst_mask;
+            if !cfg.offset_zero && cfg.offset > 0 && unshifted == 0 {
+                return Err(Error::InvalidField {
+                    what: "bit pack unit value",
+                    value: u64::from(unit),
+                });
+            }
+            unshifted
+        };
+        if raw > src_mask {
+            return Err(Error::InvalidField {
+                what: "bit pack unit value",
+                value: u64::from(raw),
+            });
+        }
+        acc |= (raw as u8) << bit;
+        bit += cfg.src_bits;
+        if bit == 8 {
+            out.push(acc);
+            acc = 0;
+            bit = 0;
+        }
+        Ok(())
+    };
+
+    match cfg.dst_bits {
+        8 => {
+            for &b in src {
+                push_unit(u32::from(b))?;
+            }
+        }
+        16 => {
+            for chunk in src.chunks_exact(2) {
+                push_unit(u32::from(u16::from_le_bytes([chunk[0], chunk[1]])))?;
+            }
+        }
+        32 => {
+            for chunk in src.chunks_exact(4) {
+                push_unit(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))?;
+            }
+        }
+        sub_byte => {
+            let sub_mask = (1u32 << sub_byte) - 1;
+            for &b in src {
+                for shift in (0..8).step_by(usize::from(sub_byte)) {
+                    push_unit((u32::from(b) >> shift) & sub_mask)?;
+                }
+            }
+        }
+    }
+
     debug_assert_eq!(out.len(), out_len);
     Ok(out)
 }
@@ -209,5 +344,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn bit_pack_inverts_bit_unpack_across_all_width_pairs() {
+        let input: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(17)).collect();
+        for src in [1u8, 2, 4, 8] {
+            for dst in [1u8, 2, 4, 8, 16, 32].into_iter().filter(|&d| d >= src) {
+                for offset_zero in [false, true] {
+                    let offset = if dst > src { 2 } else { 0 };
+                    let c = BitUnpackConfig::new(src, dst)
+                        .with_offset(offset)
+                        .with_offset_zero(offset_zero);
+                    let unpacked = bit_unpack(&input, c, usize::MAX).unwrap();
+                    let repacked = bit_pack(&unpacked, c).unwrap();
+                    assert_eq!(repacked, input);
+                }
+            }
+        }
+        // Rejects non-multiple length and out-of-range unit values.
+        assert!(bit_pack(&[0, 0, 0], BitUnpackConfig::new(1, 4)).is_err());
+        assert!(bit_pack(&[0x05, 0, 0, 0], BitUnpackConfig::new(1, 4)).is_err());
     }
 }

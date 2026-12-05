@@ -26,6 +26,93 @@ pub fn q12_i16_to_f32(value: i16) -> f32 {
     value as f32 / ONE as f32
 }
 
+/// Convert a signed 16-bit fixed-point scalar with `frac_bits` fractional bits to `f32`.
+///
+/// Pure `no_std`. Values with `frac_bits > 1022` underflow to signed zero.
+#[inline]
+pub fn q_i16_to_f32(value: i16, frac_bits: u32) -> f32 {
+    if frac_bits == 0 {
+        return value as f32;
+    }
+    if frac_bits > 1022 {
+        return if value < 0 { -0.0 } else { 0.0 };
+    }
+    let scale = f64::from_bits((1023u64 - u64::from(frac_bits)) << 52);
+    ((value as f64) * scale) as f32
+}
+
+/// Convert a signed 32-bit fixed-point scalar with `frac_bits` fractional bits to `f32`.
+///
+/// Pure `no_std`. Uses an `f64` intermediate so every `i32` is scaled without
+/// double rounding. Values with `frac_bits > 1022` underflow to signed zero.
+#[inline]
+pub fn q_i32_to_f32(value: i32, frac_bits: u32) -> f32 {
+    if frac_bits == 0 {
+        return value as f32;
+    }
+    if frac_bits > 1022 {
+        return if value < 0 { -0.0 } else { 0.0 };
+    }
+    let scale = f64::from_bits((1023u64 - u64::from(frac_bits)) << 52);
+    ((value as f64) * scale) as f32
+}
+
+/// Quantize `value` to a signed 16-bit fixed-point scalar with `frac_bits` fractional bits.
+///
+/// Pure `no_std` (no `std`/`libm` dependency). Rounds to nearest integer (ties away
+/// from zero), saturates to `i16::MIN..=i16::MAX`, and maps `NaN` to `0`.
+#[inline]
+pub fn f32_to_q_i16(value: f32, frac_bits: u32) -> i16 {
+    if value.is_nan() || value == 0.0 {
+        return 0;
+    }
+    if frac_bits >= 165 {
+        return if value > 0.0 { i16::MAX } else { i16::MIN };
+    }
+    let scale = f64::from_bits((1023u64 + u64::from(frac_bits)) << 52);
+    let scaled = (value as f64) * scale;
+    if scaled >= i16::MAX as f64 {
+        return i16::MAX;
+    }
+    if scaled <= i16::MIN as f64 {
+        return i16::MIN;
+    }
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5) as i32
+    } else {
+        (scaled - 0.5) as i32
+    };
+    rounded.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Quantize `value` to a signed 32-bit fixed-point scalar with `frac_bits` fractional bits.
+///
+/// Pure `no_std` (no `std`/`libm` dependency). Rounds to nearest integer (ties away
+/// from zero), saturates to `i32::MIN..=i32::MAX`, and maps `NaN` to `0`.
+#[inline]
+pub fn f32_to_q_i32(value: f32, frac_bits: u32) -> i32 {
+    if value.is_nan() || value == 0.0 {
+        return 0;
+    }
+    if frac_bits >= 181 {
+        return if value > 0.0 { i32::MAX } else { i32::MIN };
+    }
+    let scale = f64::from_bits((1023u64 + u64::from(frac_bits)) << 52);
+    let scaled = (value as f64) * scale;
+    if scaled >= i32::MAX as f64 {
+        return i32::MAX;
+    }
+    if scaled <= i32::MIN as f64 {
+        return i32::MIN;
+    }
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5) as i64
+    } else {
+        (scaled - 0.5) as i64
+    };
+    rounded.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 /// A fixed-point rigid/scale transform: a 3×3 rotation-scale matrix `m` (each
 /// element `4096 == 1.0`, row-major) and an integer translation `t`.
 ///
@@ -89,6 +176,56 @@ pub fn binary16_to_f32(value: u16, nan: Binary16Nan) -> f32 {
         _ => sign | ((u32::from(exponent) + 112) << 23) | (u32::from(fraction) << 13),
     };
     f32::from_bits(bits)
+}
+
+/// Narrow an `f32` to an IEEE-754 binary16 bit pattern using round-to-nearest-even.
+///
+/// Pure `no_std`:
+/// - Preserves signed zero (`-0.0 -> 0x8000`, `+0.0 -> 0x0000`) and signed infinity.
+/// - Handles subnormal rounding (including subnormal-to-normal carry `0x0400`) and
+///   normal-to-infinity overflow (`0x7C00`).
+/// - Preserves NaN sign and sets the quiet NaN bit (`0x0200`) so signaling NaNs
+///   never become infinity.
+#[must_use]
+pub fn f32_to_binary16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        if frac == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | ((frac >> 13) as u16);
+    }
+
+    let unbiased = exp - 127;
+    if exp == 0 || unbiased < -25 {
+        return sign;
+    }
+
+    if unbiased <= -15 {
+        let mant = frac | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let truncated = mant >> shift;
+        let half = 1u32 << (shift - 1);
+        let rem = mant & ((1u32 << shift) - 1);
+        let round_up = rem > half || (rem == half && (truncated & 1) != 0);
+        let rounded = truncated + u32::from(round_up);
+        return sign | (rounded as u16);
+    }
+
+    if unbiased <= 15 {
+        let h_exp = (unbiased + 15) as u32;
+        let truncated = frac >> 13;
+        let rem = frac & 0x1fff;
+        let round_up = rem > 0x1000 || (rem == 0x1000 && (truncated & 1) != 0);
+        let rounded = ((h_exp << 10) | truncated) + u32::from(round_up);
+        return sign | (rounded as u16);
+    }
+
+    sign | 0x7c00
 }
 
 /// Saturating narrow of an `i64` to `i32` (the translation/world-coordinate
@@ -541,5 +678,80 @@ mod tests {
         let m = Matrix::from_translation([40000, 0, 0]);
         // 100 + 40000 = 40100 -> clamped to i16::MAX.
         assert_eq!(m.apply_i16([100, 0, 0])[0], i16::MAX);
+    }
+
+    #[test]
+    fn f32_to_binary16_round_trips_all_65536_values_and_handles_edge_cases() {
+        for raw in 0..=u16::MAX {
+            let f = binary16_to_f32(raw, Binary16Nan::PreservePayload);
+            let back = f32_to_binary16(f);
+            let exp = (raw >> 10) & 0x1f;
+            let frac = raw & 0x03ff;
+            if exp == 0x1f && frac != 0 {
+                // NaN: must remain quiet NaN with same sign.
+                assert_eq!(back & 0x8000, raw & 0x8000);
+                assert_eq!(back & 0x7e00, 0x7e00);
+                assert_ne!(back & 0x03ff, 0);
+            } else {
+                assert_eq!(back, raw, "round-trip failed for {raw:#06x}");
+            }
+        }
+
+        // Signed zero.
+        assert_eq!(f32_to_binary16(0.0), 0x0000);
+        assert_eq!(f32_to_binary16(-0.0), 0x8000);
+
+        // Signaling NaN (payload bit 0 only, quiet bit 0) must not become Inf.
+        let snan = f32::from_bits(0x7f80_0001);
+        let h_snan = f32_to_binary16(snan);
+        assert_eq!(h_snan & 0x7e00, 0x7e00);
+
+        // Subnormal -> normal carry (0x0400): midpoint between max subnormal (0x03ff) and min normal (0x0400).
+        let max_sub = binary16_to_f32(0x03ff, Binary16Nan::Canonical);
+        let min_norm = binary16_to_f32(0x0400, Binary16Nan::Canonical);
+        let mid_sub_norm = 0.5 * (max_sub + min_norm);
+        assert_eq!(f32_to_binary16(mid_sub_norm), 0x0400);
+
+        // Normal -> Inf overflow (0x7c00): 65520.0 is midpoint between 65504 (max f16) and 65536.
+        assert_eq!(f32_to_binary16(65520.0), 0x7c00);
+        assert_eq!(f32_to_binary16(-65520.0), 0xfc00);
+        assert_eq!(f32_to_binary16(65519.0), 0x7bff);
+
+        // Ties-to-even at smallest subnormal (2^-25 ties to 0; slightly above rounds to 1).
+        assert_eq!(f32_to_binary16(f32::from_bits((127 - 25) << 23)), 0x0000);
+        assert_eq!(
+            f32_to_binary16(f32::from_bits(((127 - 25) << 23) | 1)),
+            0x0001
+        );
+    }
+
+    #[test]
+    fn fixed_point_q_conversions_round_trip_and_handle_edge_cases() {
+        for v in [i16::MIN, -4096, -1, 0, 1, 4096, i16::MAX] {
+            assert_eq!(q_i16_to_f32(v, 12).to_bits(), q12_i16_to_f32(v).to_bits());
+            assert_eq!(f32_to_q_i16(q_i16_to_f32(v, 12), 12), v);
+        }
+        assert_eq!(q_i16_to_f32(100, 0), 100.0);
+        assert_eq!(q_i16_to_f32(-1, 2000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(q_i16_to_f32(1, 2000).to_bits(), 0.0f32.to_bits());
+
+        assert_eq!(f32_to_q_i16(f32::NAN, 12), 0);
+        assert_eq!(f32_to_q_i16(f32::INFINITY, 12), i16::MAX);
+        assert_eq!(f32_to_q_i16(f32::NEG_INFINITY, 12), i16::MIN);
+        assert_eq!(f32_to_q_i16(1.0, 200), i16::MAX);
+        assert_eq!(f32_to_q_i16(-1.0, 200), i16::MIN);
+        assert_eq!(f32_to_q_i16(0.49999997, 0), 0);
+        assert_eq!(f32_to_q_i16(0.5, 0), 1);
+        assert_eq!(f32_to_q_i16(-0.5, 0), -1);
+
+        assert_eq!(q_i32_to_f32(1 << 16, 16), 1.0);
+        assert_eq!(f32_to_q_i32(1.5, 16), 98_304);
+        assert_eq!(f32_to_q_i32(-1.5, 16), -98_304);
+        assert_eq!(f32_to_q_i32(f32::NAN, 16), 0);
+        assert_eq!(f32_to_q_i32(f32::INFINITY, 16), i32::MAX);
+        assert_eq!(f32_to_q_i32(f32::NEG_INFINITY, 16), i32::MIN);
+        assert_eq!(f32_to_q_i32(1.0, 200), i32::MAX);
+        assert_eq!(f32_to_q_i32(-1.0, 200), i32::MIN);
+        assert_eq!(q_i32_to_f32(1, 2000).to_bits(), 0.0f32.to_bits());
     }
 }

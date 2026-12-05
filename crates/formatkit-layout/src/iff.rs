@@ -55,6 +55,7 @@ pub enum RiffSizeMode {
 
 /// Options controlling [`parse_riff_form_with_options`] and [`parse_iff_form_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct RiffParseOptions {
     /// Whether outer and/or child chunk length fields exclude or include their 8-byte headers
     /// (default [`RiffSizeMode::Exclusive`]).
@@ -367,6 +368,130 @@ pub fn parse_riff_form_with_options(bytes: &[u8], options: RiffParseOptions) -> 
     )
 }
 
+#[inline]
+fn encode_u32(value: u32, endian: Endian) -> [u8; 4] {
+    match endian {
+        Endian::Big => value.to_be_bytes(),
+        Endian::Little => value.to_le_bytes(),
+    }
+}
+
+fn pack_container(
+    magic: [u8; 4],
+    form_type: [u8; 4],
+    chunks: &[([u8; 4], &[u8])],
+    endian: Endian,
+    inclusive: bool,
+) -> Result<Vec<u8>> {
+    let mut body_len = 4usize;
+    for &(_, payload) in chunks {
+        let declared = if inclusive {
+            payload.len().checked_add(8).ok_or(Error::InvalidField {
+                what: "IFF/RIFF chunk length",
+                value: payload.len() as u64,
+            })?
+        } else {
+            payload.len()
+        };
+        if u32::try_from(declared).is_err() {
+            return Err(Error::InvalidField {
+                what: "IFF/RIFF chunk length",
+                value: declared as u64,
+            });
+        }
+        let padded = payload
+            .len()
+            .checked_add(payload.len() & 1)
+            .and_then(|n| n.checked_add(8))
+            .ok_or(Error::InvalidField {
+                what: "IFF/RIFF container length",
+                value: body_len as u64,
+            })?;
+        body_len = body_len.checked_add(padded).ok_or(Error::InvalidField {
+            what: "IFF/RIFF container length",
+            value: body_len as u64,
+        })?;
+    }
+
+    let outer_declared = if inclusive {
+        body_len.checked_add(8).ok_or(Error::InvalidField {
+            what: "IFF/RIFF container length",
+            value: body_len as u64,
+        })?
+    } else {
+        body_len
+    };
+    let outer_u32 = u32::try_from(outer_declared).map_err(|_| Error::InvalidField {
+        what: "IFF/RIFF container length",
+        value: outer_declared as u64,
+    })?;
+    let total_len = body_len.checked_add(8).ok_or(Error::InvalidField {
+        what: "IFF/RIFF container length",
+        value: body_len as u64,
+    })?;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&magic);
+    out.extend_from_slice(&encode_u32(outer_u32, endian));
+    out.extend_from_slice(&form_type);
+    for &(id, payload) in chunks {
+        let declared = if inclusive {
+            (payload.len() + 8) as u32
+        } else {
+            payload.len() as u32
+        };
+        out.extend_from_slice(&id);
+        out.extend_from_slice(&encode_u32(declared, endian));
+        out.extend_from_slice(payload);
+        if (payload.len() & 1) == 1 {
+            out.push(0);
+        }
+    }
+    Ok(out)
+}
+
+/// Pack a big-endian IFF-85 `"FORM"` container from flat `(id, payload)` chunks.
+///
+/// Odd-length chunk payloads are followed by a `0x00` even-alignment pad byte.
+pub fn pack_iff_form(form_type: [u8; 4], chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>> {
+    pack_container(IFF_FORM_MAGIC, form_type, chunks, Endian::Big, false)
+}
+
+/// Pack a big-endian IFF-85 `"LIST"` container from flat `(id, payload)` chunks.
+///
+/// Odd-length chunk payloads are followed by a `0x00` even-alignment pad byte.
+pub fn pack_iff_list(list_type: [u8; 4], chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>> {
+    pack_container(*b"LIST", list_type, chunks, Endian::Big, false)
+}
+
+/// Pack a little-endian `"RIFF"` container from flat `(id, payload)` chunks.
+///
+/// Odd-length chunk payloads are followed by a `0x00` even-alignment pad byte.
+pub fn pack_riff_form(form_type: [u8; 4], chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>> {
+    pack_riff_form_with_size_mode(form_type, chunks, RiffSizeMode::Exclusive)
+}
+
+/// Pack a little-endian `"RIFF"` container using the given [`RiffSizeMode`].
+///
+/// [`RiffSizeMode::Exclusive`] and [`RiffSizeMode::Auto`] emit standard
+/// header-exclusive chunk lengths; [`RiffSizeMode::Inclusive`] includes the
+/// 8-byte `(magic/id, u32 len)` header in both outer and child size fields.
+pub fn pack_riff_form_with_size_mode(
+    form_type: [u8; 4],
+    chunks: &[([u8; 4], &[u8])],
+    mode: RiffSizeMode,
+) -> Result<Vec<u8>> {
+    let inclusive = matches!(mode, RiffSizeMode::Inclusive);
+    pack_container(RIFF_MAGIC, form_type, chunks, Endian::Little, inclusive)
+}
+
+/// Pack a little-endian `"LIST"` chunk from flat `(id, payload)` chunks.
+///
+/// Odd-length chunk payloads are followed by a `0x00` even-alignment pad byte.
+pub fn pack_riff_list(list_type: [u8; 4], chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>> {
+    pack_container(*b"LIST", list_type, chunks, Endian::Little, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +749,48 @@ mod tests {
         assert_eq!(clamped.chunks[0].payload_len, 4);
         assert_eq!(clamped.chunks[1].id, *b"data");
         assert_eq!(clamped.chunks[1].payload_len, 4);
+    }
+
+    #[test]
+    fn pack_iff_and_riff_round_trip_with_odd_padding_and_size_modes() {
+        let chunks: &[([u8; 4], &[u8])] =
+            &[(*b"HDR ", b"abcd"), (*b"ODD ", b"123"), (*b"TAIL", b"xy")];
+
+        let iff = pack_iff_form(*b"TEST", chunks).unwrap();
+        let parsed_iff = parse_iff_form(&iff).unwrap();
+        assert_eq!(parsed_iff.form_type, *b"TEST");
+        assert_eq!(parsed_iff.chunks.len(), 3);
+        assert_eq!(
+            &iff[parsed_iff.chunks[1].payload_offset
+                ..parsed_iff.chunks[1].payload_offset + parsed_iff.chunks[1].payload_len],
+            b"123"
+        );
+        // Odd pad byte is 0x00.
+        assert_eq!(iff[parsed_iff.chunks[1].payload_offset + 3], 0x00);
+
+        let riff = pack_riff_form(*b"WAVE", chunks).unwrap();
+        let parsed_riff = parse_riff_form(&riff).unwrap();
+        assert_eq!(parsed_riff.form_type, *b"WAVE");
+        assert_eq!(parsed_riff.chunks.len(), 3);
+
+        let riff_incl =
+            pack_riff_form_with_size_mode(*b"INCL", chunks, RiffSizeMode::Inclusive).unwrap();
+        let parsed_incl = parse_riff_form_with_options(
+            &riff_incl,
+            RiffParseOptions::new().with_size_mode(RiffSizeMode::Inclusive),
+        )
+        .unwrap();
+        assert_eq!(parsed_incl.form_type, *b"INCL");
+        assert_eq!(parsed_incl.chunks.len(), 3);
+
+        let iff_list = pack_iff_list(*b"INFO", &[(*b"INAM", b"abc")]).unwrap();
+        assert_eq!(&iff_list[..4], b"LIST");
+        assert_eq!(&iff_list[8..12], b"INFO");
+        assert_eq!(iff_list.len(), 12 + 8 + 3 + 1);
+
+        let riff_list = pack_riff_list(*b"INFO", &[(*b"INAM", b"abc")]).unwrap();
+        assert_eq!(&riff_list[..4], b"LIST");
+        assert_eq!(&riff_list[8..12], b"INFO");
+        assert_eq!(u32::from_le_bytes(riff_list[4..8].try_into().unwrap()), 16);
     }
 }

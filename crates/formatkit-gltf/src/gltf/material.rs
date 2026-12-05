@@ -136,6 +136,55 @@ impl GltfBuilder {
         Ok(self.materials.len() - 1)
     }
 
+    /// Add a PBR metallic-roughness material with explicit `baseColorFactor`,
+    /// `metallicFactor`, `roughnessFactor`, optional `baseColorTexture`, optional
+    /// custom name, and [`MaterialOptions`].
+    pub fn add_pbr_material(
+        &mut self,
+        name: Option<&str>,
+        base_color_factor: [f32; 4],
+        metallic_factor: f32,
+        roughness_factor: f32,
+        base_color_texture: Option<usize>,
+        options: MaterialOptions,
+    ) -> Result<usize, GltfError> {
+        validate_material_options(options)?;
+        if base_color_factor.iter().any(|c| !c.is_finite()) {
+            return Err(GltfError::NonFinite("material baseColorFactor"));
+        }
+        if !metallic_factor.is_finite() {
+            return Err(GltfError::NonFinite("material metallicFactor"));
+        }
+        if !roughness_factor.is_finite() {
+            return Err(GltfError::NonFinite("material roughnessFactor"));
+        }
+        if options.unlit {
+            self.uses_unlit = true;
+        }
+        let mut pbr_fields = Vec::new();
+        if let Some(tex) = base_color_texture {
+            pbr_fields.push((
+                "baseColorTexture",
+                Json::Obj(vec![("index", Json::UInt(tex as u64))]),
+            ));
+        }
+        pbr_fields.push((
+            "baseColorFactor",
+            Json::Arr(base_color_factor.into_iter().map(f).collect()),
+        ));
+        pbr_fields.push(("metallicFactor", f(metallic_factor)));
+        pbr_fields.push(("roughnessFactor", f(roughness_factor)));
+
+        let mut fields = Vec::new();
+        if let Some(mat_name) = name {
+            fields.push(("name", Json::Str(mat_name.to_string())));
+        }
+        fields.push(("pbrMetallicRoughness", Json::Obj(pbr_fields)));
+        append_material_options(&mut fields, options);
+        self.materials.push(Json::Obj(fields));
+        Ok(self.materials.len() - 1)
+    }
+
     /// The shared solid (vertex-coloured) material for untextured faces.
     pub fn solid_material(&mut self) -> usize {
         if let Some(i) = self.solid_material {

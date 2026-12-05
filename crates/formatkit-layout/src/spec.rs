@@ -56,6 +56,7 @@ impl IntWidth {
 /// Declarative descriptor for an unsigned integer field (optionally bit-shifted
 /// and bit-masked) inside a record or header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IntFieldSpec {
     /// Byte offset of the field relative to the start of its record or header.
     pub offset: usize,
@@ -80,6 +81,41 @@ impl IntFieldSpec {
             bit_shift: 0,
             bit_mask: u64::MAX,
         }
+    }
+
+    /// Set [`IntFieldSpec::offset`].
+    #[must_use]
+    pub const fn with_offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Set [`IntFieldSpec::width`].
+    #[must_use]
+    pub const fn with_width(mut self, width: IntWidth) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Set [`IntFieldSpec::endian`].
+    #[must_use]
+    pub const fn with_endian(mut self, endian: Endian) -> Self {
+        self.endian = endian;
+        self
+    }
+
+    /// Set [`IntFieldSpec::bit_shift`].
+    #[must_use]
+    pub const fn with_bit_shift(mut self, bit_shift: u8) -> Self {
+        self.bit_shift = bit_shift;
+        self
+    }
+
+    /// Set [`IntFieldSpec::bit_mask`].
+    #[must_use]
+    pub const fn with_bit_mask(mut self, bit_mask: u64) -> Self {
+        self.bit_mask = bit_mask;
+        self
     }
 
     /// Return a copy of this field descriptor with a bit-field right-shift and mask.
@@ -331,6 +367,9 @@ pub enum OffsetBase {
     TableEnd,
     /// Offsets are relative to the exclusive end of the table or offset array plus a fixed byte bias.
     TableEndPlus(u64),
+    /// Offsets are relative to the exclusive end of the table or offset array rounded upward to
+    /// the next multiple of `align` (must be `>= 1`).
+    TableEndAligned(u64),
     /// Offsets are relative to a fixed base byte offset.
     Fixed(u64),
     /// Offsets are relative to the start of the record or array entry containing them.
@@ -341,6 +380,28 @@ pub enum OffsetBase {
 }
 
 impl OffsetBase {
+    /// Validate any static parameter carried by this base coordinate.
+    pub(crate) fn validate(self) -> Result<(), LayoutError> {
+        if let Self::TableEndAligned(0) = self {
+            return Err(LayoutError::InvalidSpec {
+                field: "offset_base",
+                reason: "TableEndAligned alignment must be nonzero",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn aligned_table_end(table_end: u64, align: u64) -> Result<u64, LayoutError> {
+        if align == 0 {
+            return Err(LayoutError::InvalidSpec {
+                field: "offset_base",
+                reason: "TableEndAligned alignment must be nonzero",
+            });
+        }
+        checked_align_up_multiple_u64(table_end, align)
+            .ok_or(LayoutError::Overflow { what: "offset" })
+    }
+
     /// Apply this base coordinate to a scaled offset value.
     pub(crate) fn apply(
         self,
@@ -360,6 +421,9 @@ impl OffsetBase {
             Self::TableEndPlus(bias) => table_end
                 .checked_add(bias)
                 .and_then(|base| base.checked_add(scaled))
+                .ok_or(LayoutError::Overflow { what: "offset" }),
+            Self::TableEndAligned(align) => Self::aligned_table_end(table_end, align)?
+                .checked_add(scaled)
                 .ok_or(LayoutError::Overflow { what: "offset" }),
             Self::Fixed(base) => base
                 .checked_add(scaled)
@@ -401,6 +465,12 @@ impl OffsetBase {
                     .checked_sub(base)
                     .ok_or(LayoutError::InvalidInput { index, reason })?
             }
+            Self::TableEndAligned(align) => {
+                let base = Self::aligned_table_end(table_end, align)?;
+                physical_offset
+                    .checked_sub(base)
+                    .ok_or(LayoutError::InvalidInput { index, reason })?
+            }
             Self::Fixed(base) => physical_offset
                 .checked_sub(base)
                 .ok_or(LayoutError::InvalidInput { index, reason })?,
@@ -437,6 +507,7 @@ impl OffsetBase {
             | Self::TableStart
             | Self::TableEnd
             | Self::TableEndPlus(_)
+            | Self::TableEndAligned(_)
             | Self::Fixed(_)
             | Self::RecordStart => {
                 let base = match self {
@@ -446,6 +517,7 @@ impl OffsetBase {
                     Self::TableEndPlus(bias) => table_end
                         .checked_add(bias)
                         .ok_or(LayoutError::Overflow { what: "offset" })?,
+                    Self::TableEndAligned(align) => Self::aligned_table_end(table_end, align)?,
                     Self::Fixed(b) => b,
                     Self::RecordStart => record_offset as u64,
                     Self::SubtractBase(_) => unreachable!(),
@@ -494,6 +566,7 @@ pub(crate) fn checked_align_up_multiple_u64(value: u64, align: u64) -> Option<u6
 #[doc(alias = "alignment policy")]
 #[doc(alias = "layout writer")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PackPolicy {
     /// Byte alignment applied to payload starts (must be `>= 1`).
     pub data_alignment: usize,

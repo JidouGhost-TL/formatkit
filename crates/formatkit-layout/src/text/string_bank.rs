@@ -103,6 +103,7 @@ pub enum StringBankTermination {
 #[doc(alias = "string pool")]
 #[doc(alias = "aligned strings")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AlignedStringBankSpec {
     /// Byte offset where the first string entry begins.
     pub start_offset: usize,
@@ -205,6 +206,27 @@ impl AlignedStringBankSpec {
     #[must_use]
     pub const fn with_align_final_entry(mut self, align: bool) -> Self {
         self.align_final_entry = align;
+        self
+    }
+
+    /// Set [`AlignedStringBankSpec::start_offset`].
+    #[must_use]
+    pub const fn with_start_offset(mut self, start_offset: usize) -> Self {
+        self.start_offset = start_offset;
+        self
+    }
+
+    /// Set [`AlignedStringBankSpec::layout`].
+    #[must_use]
+    pub const fn with_layout(mut self, layout: StringBankLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    /// Set [`AlignedStringBankSpec::max_entries`].
+    #[must_use]
+    pub const fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
         self
     }
 }

@@ -205,6 +205,7 @@ pub enum NamePoolFormat {
 /// Declarative descriptor for resolving each record's name from an external or
 /// in-carrier string pool via an integer offset field in the record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NamePoolSpec {
     /// Integer field inside each record carrying the byte offset into the string pool.
     pub offset_field: IntFieldSpec,
@@ -234,6 +235,34 @@ impl NamePoolSpec {
             max_len,
             format: NamePoolFormat::NulTerminated,
         }
+    }
+
+    /// Set [`NamePoolSpec::offset_field`].
+    #[must_use]
+    pub const fn with_offset_field(mut self, offset_field: IntFieldSpec) -> Self {
+        self.offset_field = offset_field;
+        self
+    }
+
+    /// Set [`NamePoolSpec::pool_base`].
+    #[must_use]
+    pub const fn with_pool_base(mut self, pool_base: OffsetBase) -> Self {
+        self.pool_base = pool_base;
+        self
+    }
+
+    /// Set [`NamePoolSpec::encoding`].
+    #[must_use]
+    pub const fn with_encoding(mut self, encoding: NameEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    /// Set [`NamePoolSpec::max_len`].
+    #[must_use]
+    pub const fn with_max_len(mut self, max_len: usize) -> Self {
+        self.max_len = max_len;
+        self
     }
 
     /// Set [`NamePoolSpec::format`].
@@ -553,6 +582,7 @@ impl RowFieldPredicate {
 /// assert_eq!((entries[0].offset, entries[0].size), (4096, 512));
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TableParseOptions<'a> {
     /// Override [`FixedRecordTableSpec::termination`] with [`TableTermination::Counted`].
     pub count: Option<usize>,
@@ -651,6 +681,7 @@ impl<'a> TableParseOptions<'a> {
 #[doc(alias = "record table")]
 #[doc(alias = "fixed stride table")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FixedRecordTableSpec {
     /// Fixed byte stride of each record (must be `>= 1`).
     pub stride: usize,
@@ -732,6 +763,48 @@ impl FixedRecordTableSpec {
     #[must_use]
     pub const fn with_name_field(mut self, name_field: NameFieldSpec) -> Self {
         self.name_field = Some(name_field);
+        self
+    }
+
+    /// Set [`FixedRecordTableSpec::stride`].
+    #[must_use]
+    pub const fn with_stride(mut self, stride: usize) -> Self {
+        self.stride = stride;
+        self
+    }
+
+    /// Set [`FixedRecordTableSpec::table_offset`].
+    #[must_use]
+    pub const fn with_table_offset(mut self, table_offset: usize) -> Self {
+        self.table_offset = table_offset;
+        self
+    }
+
+    /// Set [`FixedRecordTableSpec::max_entries`].
+    #[must_use]
+    pub const fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    /// Set [`FixedRecordTableSpec::offset_field`].
+    #[must_use]
+    pub const fn with_offset_field(mut self, offset_field: Option<IntFieldSpec>) -> Self {
+        self.offset_field = offset_field;
+        self
+    }
+
+    /// Set [`FixedRecordTableSpec::size_mode`].
+    #[must_use]
+    pub const fn with_size_mode(mut self, size_mode: SizeMode) -> Self {
+        self.size_mode = size_mode;
+        self
+    }
+
+    /// Set [`FixedRecordTableSpec::termination`].
+    #[must_use]
+    pub const fn with_termination(mut self, termination: TableTermination) -> Self {
+        self.termination = termination;
         self
     }
 
@@ -1070,6 +1143,10 @@ pub(super) fn validate_spec(spec: &FixedRecordTableSpec) -> Result<(), LayoutErr
             });
         }
     }
+    spec.offset_base.validate()?;
+    if let Some(pool) = spec.name_pool {
+        pool.pool_base.validate()?;
+    }
     if let Some(key_field) = spec.key_field {
         validate_field_in_stride(key_field, spec.stride, "key_field")?;
     }
@@ -1140,6 +1217,7 @@ pub(super) fn validate_spec(spec: &FixedRecordTableSpec) -> Result<(), LayoutErr
             }
         }
         SizeMode::Cumulative { start, align } => {
+            start.validate()?;
             if align == 0 {
                 return Err(LayoutError::InvalidSpec {
                     field: "size_mode",
@@ -1208,7 +1286,7 @@ pub(super) fn validate_spec(spec: &FixedRecordTableSpec) -> Result<(), LayoutErr
             }
             if matches!(
                 spec.offset_base,
-                OffsetBase::TableEnd | OffsetBase::TableEndPlus(_)
+                OffsetBase::TableEnd | OffsetBase::TableEndPlus(_) | OffsetBase::TableEndAligned(_)
             ) {
                 return Err(LayoutError::InvalidSpec {
                     field: "offset_base",

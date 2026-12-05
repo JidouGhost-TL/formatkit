@@ -260,6 +260,7 @@ pub enum ChunkAlignmentBase {
 #[doc(alias = "tlv")]
 #[doc(alias = "tag length value")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChunkStreamSpec {
     /// Byte offset where the first chunk header begins.
     pub start_offset: usize,
@@ -326,6 +327,16 @@ pub struct ChunkStreamSpec {
     /// `scaled_size` for [`ChunkSizeMode::PayloadOnly`] or `scaled_size - header_size` for
     /// [`ChunkSizeMode::IncludesHeader`]. Must be `None` when `tag_len == 0`.
     pub tag_size_modes: Option<&'static [(&'static [u8], ChunkSizeMode, i64)]>,
+    /// Optional per-tag `(tag, alignment)` override table (each `alignment >= 1`).
+    ///
+    /// Precedence: a matching `tag_alignments` entry wins over [`ChunkStreamSpec::alignment_field`],
+    /// which wins over the default [`ChunkStreamSpec::alignment`]. Must be `None` when `tag_len == 0`.
+    pub tag_alignments: Option<&'static [(&'static [u8], usize)]>,
+    /// Optional integer field inside each chunk header carrying a per-chunk byte alignment.
+    ///
+    /// When the decoded value is `0`, falls back to [`ChunkStreamSpec::alignment`].
+    /// Precedence: [`ChunkStreamSpec::tag_alignments`] > `alignment_field` > [`ChunkStreamSpec::alignment`].
+    pub alignment_field: Option<IntFieldSpec>,
     /// Maximum number of chunks accepted before returning [`LayoutError::MaxEntriesExceeded`].
     pub max_chunks: usize,
 }
@@ -337,7 +348,8 @@ impl ChunkStreamSpec {
     /// `terminator_tag: None`, `emit_terminator: false`, `allowed_tags: None`,
     /// `stop_on_unknown_tag: false`, `terminate_on_zero_size: false`,
     /// `require_eof_closure: true`, `allow_truncated_final_chunk: false`,
-    /// `exact_chunks: None`, `tag_size_modes: None`).
+    /// `exact_chunks: None`, `tag_size_modes: None`, `tag_alignments: None`,
+    /// `alignment_field: None`).
     #[must_use]
     pub const fn new(
         start_offset: usize,
@@ -366,8 +378,59 @@ impl ChunkStreamSpec {
             allow_truncated_final_chunk: false,
             exact_chunks: None,
             tag_size_modes: None,
+            tag_alignments: None,
+            alignment_field: None,
             max_chunks,
         }
+    }
+
+    /// Set [`ChunkStreamSpec::start_offset`].
+    #[must_use]
+    pub const fn with_start_offset(mut self, start_offset: usize) -> Self {
+        self.start_offset = start_offset;
+        self
+    }
+
+    /// Set [`ChunkStreamSpec::header_size`].
+    #[must_use]
+    pub const fn with_header_size(mut self, header_size: usize) -> Self {
+        self.header_size = header_size;
+        self
+    }
+
+    /// Set [`ChunkStreamSpec::tag_offset`].
+    #[must_use]
+    pub const fn with_tag_offset(mut self, tag_offset: usize) -> Self {
+        self.tag_offset = tag_offset;
+        self
+    }
+
+    /// Set [`ChunkStreamSpec::tag_len`].
+    #[must_use]
+    pub const fn with_tag_len(mut self, tag_len: usize) -> Self {
+        self.tag_len = tag_len;
+        self
+    }
+
+    /// Set [`ChunkStreamSpec::size_field`].
+    #[must_use]
+    pub const fn with_size_field(mut self, size_field: IntFieldSpec) -> Self {
+        self.size_field = size_field;
+        self
+    }
+
+    /// Set [`ChunkStreamSpec::size_mode`].
+    #[must_use]
+    pub const fn with_size_mode(mut self, size_mode: ChunkSizeMode) -> Self {
+        self.size_mode = size_mode;
+        self
+    }
+
+    /// Set [`ChunkStreamSpec::max_chunks`].
+    #[must_use]
+    pub const fn with_max_chunks(mut self, max_chunks: usize) -> Self {
+        self.max_chunks = max_chunks;
+        self
     }
 
     /// Set [`ChunkStreamSpec::tag_offset`] and [`ChunkStreamSpec::tag_len`].
@@ -471,6 +534,23 @@ impl ChunkStreamSpec {
         self.tag_size_modes = Some(modes);
         self
     }
+
+    /// Set [`ChunkStreamSpec::tag_alignments`].
+    #[must_use]
+    pub const fn with_tag_alignments(
+        mut self,
+        alignments: &'static [(&'static [u8], usize)],
+    ) -> Self {
+        self.tag_alignments = Some(alignments);
+        self
+    }
+
+    /// Set [`ChunkStreamSpec::alignment_field`].
+    #[must_use]
+    pub const fn with_alignment_field(mut self, field: IntFieldSpec) -> Self {
+        self.alignment_field = Some(field);
+        self
+    }
 }
 
 /// Zero-allocation borrowed view of one validated chunk decoded from a [`ChunkStreamSpec`].
@@ -486,6 +566,8 @@ pub struct ChunkView<'a> {
     pub payload_size: usize,
     /// Byte length of the fixed trailer following the payload (`0` when no trailer is configured).
     pub trailer_size: usize,
+    /// Byte length of the alignment padding following the payload and trailer (`0` when unpadded).
+    pub pad_size: usize,
 }
 
 impl<'a> ChunkView<'a> {
@@ -528,6 +610,18 @@ impl<'a> ChunkView<'a> {
         data.get(range)
     }
 
+    /// Return the half-open byte range of the alignment padding following this chunk's
+    /// payload and trailer (empty when unpadded).
+    #[must_use]
+    pub const fn pad_range(&self) -> Range<usize> {
+        let start = self
+            .payload_offset
+            .saturating_add(self.payload_size)
+            .saturating_add(self.trailer_size);
+        let end = start.saturating_add(self.pad_size);
+        start..end
+    }
+
     /// Convert this borrowed view into an owned [`ChunkEntry`].
     #[must_use]
     pub fn to_owned_entry(&self) -> ChunkEntry {
@@ -537,6 +631,7 @@ impl<'a> ChunkView<'a> {
             payload_offset: self.payload_offset,
             payload_size: self.payload_size,
             trailer_size: self.trailer_size,
+            pad_size: self.pad_size,
         }
     }
 }
@@ -560,6 +655,8 @@ pub struct ChunkEntry {
     pub payload_size: usize,
     /// Byte length of the fixed trailer following the payload (`0` when no trailer is configured).
     pub trailer_size: usize,
+    /// Byte length of the alignment padding following the payload and trailer (`0` when unpadded).
+    pub pad_size: usize,
 }
 
 impl ChunkEntry {
@@ -600,6 +697,18 @@ impl ChunkEntry {
     pub fn trailer<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
         let range = self.trailer_range()?;
         data.get(range)
+    }
+
+    /// Return the half-open byte range of the alignment padding following this chunk's
+    /// payload and trailer (empty when unpadded).
+    #[must_use]
+    pub const fn pad_range(&self) -> Range<usize> {
+        let start = self
+            .payload_offset
+            .saturating_add(self.payload_size)
+            .saturating_add(self.trailer_size);
+        let end = start.saturating_add(self.pad_size);
+        start..end
     }
 }
 
@@ -737,6 +846,41 @@ fn validate_chunk_stream_spec(spec: &ChunkStreamSpec) -> Result<(), LayoutError>
             }
         }
     }
+    if let Some(alignments) = spec.tag_alignments {
+        if spec.tag_len == 0 {
+            return Err(LayoutError::InvalidSpec {
+                field: "tag_alignments",
+                reason: "tag_alignments requires nonzero tag_len",
+            });
+        }
+        for &(tag, align) in alignments {
+            if tag.len() != spec.tag_len {
+                return Err(LayoutError::InvalidSpec {
+                    field: "tag_alignments",
+                    reason: "every tag_alignments tag length must equal tag_len",
+                });
+            }
+            if align == 0 {
+                return Err(LayoutError::InvalidSpec {
+                    field: "tag_alignments",
+                    reason: "tag_alignments alignment must be nonzero",
+                });
+            }
+        }
+    }
+    if let Some(align_field) = spec.alignment_field {
+        align_field.validate()?;
+        let align_end = align_field.end_offset().ok_or(LayoutError::InvalidSpec {
+            field: "alignment_field",
+            reason: "alignment_field end overflows usize",
+        })?;
+        if align_end > spec.header_size {
+            return Err(LayoutError::InvalidSpec {
+                field: "alignment_field",
+                reason: "alignment_field extends past header_size",
+            });
+        }
+    }
     Ok(())
 }
 
@@ -749,6 +893,29 @@ fn resolve_tag_size_mode(spec: &ChunkStreamSpec, tag: &[u8]) -> (ChunkSizeMode, 
         }
     }
     (spec.size_mode, 0)
+}
+
+fn resolve_chunk_alignment(
+    spec: &ChunkStreamSpec,
+    tag: &[u8],
+    header: &[u8],
+) -> Result<usize, LayoutError> {
+    if let Some(alignments) = spec.tag_alignments {
+        for &(override_tag, align) in alignments {
+            if override_tag == tag {
+                return Ok(align);
+            }
+        }
+    }
+    if let Some(field) = spec.alignment_field {
+        let raw = field.read(header)?;
+        if raw > 0 {
+            return usize::try_from(raw).map_err(|_| LayoutError::Overflow {
+                what: "chunk_alignment",
+            });
+        }
+    }
+    Ok(spec.alignment)
 }
 
 fn align_chunk_end(
@@ -1014,6 +1181,7 @@ impl<'a> Iterator for ChunkStreamIter<'a> {
                     payload_offset,
                     payload_size: clamped_payload_size,
                     trailer_size: 0,
+                    pad_size: 0,
                 }));
             }
             self.finished = true;
@@ -1045,6 +1213,7 @@ impl<'a> Iterator for ChunkStreamIter<'a> {
                     payload_offset,
                     payload_size,
                     trailer_size: 0,
+                    pad_size: 0,
                 }));
             }
             self.finished = true;
@@ -1056,14 +1225,22 @@ impl<'a> Iterator for ChunkStreamIter<'a> {
             }));
         }
 
+        let eff_alignment = match resolve_chunk_alignment(&self.spec, tag_slice, header) {
+            Ok(a) => a,
+            Err(e) => {
+                self.finished = true;
+                return Some(Err(e));
+            }
+        };
+
         let mut truncated_alignment = false;
-        let next_pos = if self.spec.alignment == 1 {
+        let next_pos = if eff_alignment <= 1 {
             after_trailer
         } else {
             let aligned = match align_chunk_end(
                 after_trailer,
                 self.spec.start_offset,
-                self.spec.alignment,
+                eff_alignment,
                 self.spec.alignment_base,
             ) {
                 Some(v) => v,
@@ -1100,6 +1277,7 @@ impl<'a> Iterator for ChunkStreamIter<'a> {
             }));
         }
 
+        let pad_size = next_pos.saturating_sub(after_trailer);
         self.pos = next_pos;
         self.emitted += 1;
         if is_terminator || truncated_alignment || self.spec.exact_chunks == Some(self.emitted) {
@@ -1112,6 +1290,7 @@ impl<'a> Iterator for ChunkStreamIter<'a> {
             payload_offset,
             payload_size,
             trailer_size: self.spec.trailer_size,
+            pad_size,
         }))
     }
 }
@@ -1302,8 +1481,8 @@ pub fn pack_chunk_stream(
                 reason: "chunk payload size underflows tag_size_modes delta",
             });
         }
-        let declared_bytes =
-            u64::try_from(declared_i128).map_err(|_| LayoutError::Overflow { what: "chunk_size" })?;
+        let declared_bytes = u64::try_from(declared_i128)
+            .map_err(|_| LayoutError::Overflow { what: "chunk_size" })?;
         if !declared_bytes.is_multiple_of(spec.size_unit) {
             return Err(LayoutError::InvalidInput {
                 index,
@@ -1334,6 +1513,12 @@ pub fn pack_chunk_stream(
             header_buf[spec.tag_offset..spec.tag_offset + spec.tag_len].copy_from_slice(chunk.tag);
         }
         spec.size_field.write(&mut header_buf, raw_size)?;
+        let eff_alignment = resolve_chunk_alignment(spec, chunk.tag, &header_buf)?;
+        if let Some(align_field) = spec.alignment_field {
+            if chunk.header_template.is_none() {
+                align_field.write(&mut header_buf, eff_alignment as u64)?;
+            }
+        }
 
         let chunk_bytes = spec
             .header_size
@@ -1362,11 +1547,11 @@ pub fn pack_chunk_stream(
 
         let trailing_auto_term = has_terminator && !packed_explicit_terminator;
         let needs_align = index + 1 < chunks.len() || trailing_auto_term || policy.pad_final_entry;
-        if needs_align && spec.alignment > 1 {
+        if needs_align && eff_alignment > 1 {
             let aligned = align_chunk_end(
                 out.len(),
                 spec.start_offset,
-                spec.alignment,
+                eff_alignment,
                 spec.alignment_base,
             )
             .ok_or(LayoutError::Overflow {
@@ -1618,6 +1803,7 @@ mod tests {
             payload_offset: usize::MAX,
             payload_size: 1,
             trailer_size: 4,
+            pad_size: 0,
         };
         assert_eq!(bad.payload_range(), None);
         assert_eq!(bad.trailer_range(), None);
@@ -2341,5 +2527,71 @@ mod tests {
         assert_eq!(parsed[1].payload(&packed), Some(&b"abcd"[..]));
         assert_eq!(parsed[2].payload(&packed), Some(&b"WXYZ"[..]));
         assert_eq!(parsed[3].payload(&packed), Some(&b"hello!"[..]));
+    }
+
+    #[test]
+    fn chunk_stream_pad_range_tag_alignments_and_alignment_field_precedence() {
+        const TAG_ALIGNS: &[(&[u8], usize)] = &[(b"BIG ", 16)];
+        const SPEC: ChunkStreamSpec = ChunkStreamSpec::new(
+            0,
+            12,
+            IntFieldSpec::u32_le(4),
+            ChunkSizeMode::PayloadOnly,
+            16,
+        )
+        .with_tag(0, 4)
+        .with_alignment(4)
+        .with_alignment_field(IntFieldSpec::u32_le(8))
+        .with_tag_alignments(TAG_ALIGNS);
+
+        let mut hdr_align8 = [0u8; 12];
+        hdr_align8[8..12].copy_from_slice(&8u32.to_le_bytes());
+
+        let inputs = [
+            // tag_alignments (16) wins over header alignment_field (8) and default (4).
+            ChunkInput {
+                tag: b"BIG ",
+                payload: b"a",
+                header_template: Some(&hdr_align8),
+                trailer: None,
+            },
+            // alignment_field (8) wins over default (4).
+            ChunkInput {
+                tag: b"MED ",
+                payload: b"bb",
+                header_template: Some(&hdr_align8),
+                trailer: None,
+            },
+            // No template -> falls back to default (4) and writes 4 into alignment_field.
+            ChunkInput {
+                tag: b"DEF ",
+                payload: b"ccc",
+                header_template: None,
+                trailer: None,
+            },
+        ];
+
+        let packed = pack_chunk_stream(
+            &SPEC,
+            &PackPolicy::TIGHT.with_pad_final_entry(true),
+            &[],
+            &inputs,
+        )
+        .unwrap();
+        let parsed = parse_chunk_stream(&packed, &SPEC).unwrap();
+        assert_eq!(parsed.len(), 3);
+        // Chunk 0: header 0..12, payload 12..13, aligned to 16 -> pad 13..16
+        assert_eq!(parsed[0].pad_range(), 13..16);
+        assert_eq!(parsed[1].header_offset, 16);
+        // Chunk 1: header 16..28, payload 28..30, aligned to 8 -> 32, pad 30..32
+        assert_eq!(parsed[1].pad_range(), 30..32);
+        assert_eq!(parsed[2].header_offset, 32);
+        // Chunk 2: header 32..44, payload 44..47, aligned to 4 -> 48, pad 47..48
+        assert_eq!(parsed[2].pad_range(), 47..48);
+        assert_eq!(
+            u32::from_le_bytes(packed[40..44].try_into().unwrap()),
+            4,
+            "pack_chunk_stream writes resolved default alignment when no template is supplied"
+        );
     }
 }

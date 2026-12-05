@@ -17,7 +17,7 @@ default = ["std", "png"]
 std = ["formatkit-core/std", "formatkit-codec?/std", "formatkit-codec?/lzma"]
 png = ["dep:formatkit-codec"]
 # `transform` without `std`, through the pure-Rust `libm`.
-libm = ["dep:libm"]
+libm = ["dep:libm", "formatkit-core/libm"]
 
 [dependencies]
 formatkit-core = { workspace = true, features = ["shift-jis"] }

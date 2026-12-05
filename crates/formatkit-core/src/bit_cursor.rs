@@ -111,34 +111,35 @@ impl<'a> LsbBitCursor<'a> {
         self.read(1).map(|bit| bit != 0)
     }
 
-    /// Read an Elias gamma-coded positive integer (`>= 1`).
+    /// Read an Elias gamma-coded positive integer (`>= 1`) with the given prefix polarity.
     ///
     /// Transactional: returns `None` without changing the cursor if the stream
-    /// is exhausted or the leading zero run is `>= 32` (overflowing `u32`).
-    pub fn read_elias_gamma(&mut self) -> Option<u32> {
+    /// is exhausted or the leading prefix run is `>= 32` (overflowing `u32`).
+    pub fn read_elias_gamma(&mut self, polarity: EliasPolarity) -> Option<u32> {
         let saved = self.clone();
-        let mut zeros = 0u32;
+        let prefix_bit = matches!(polarity, EliasPolarity::OnePrefix);
+        let mut prefix_len = 0u32;
         loop {
             match self.read_bit() {
-                Some(false) => {
-                    zeros += 1;
-                    if zeros >= 32 {
+                Some(bit) if bit == prefix_bit => {
+                    prefix_len += 1;
+                    if prefix_len >= 32 {
                         *self = saved;
                         return None;
                     }
                 }
-                Some(true) => break,
+                Some(_) => break,
                 None => {
                     *self = saved;
                     return None;
                 }
             }
         }
-        let Some(suffix) = self.read(zeros) else {
+        let Some(suffix) = self.read(prefix_len) else {
             *self = saved;
             return None;
         };
-        Some((1u32 << zeros) | suffix)
+        Some((1u32 << prefix_len) | suffix)
     }
 
     /// Number of bits consumed, including explicit alignment skips.
@@ -304,34 +305,35 @@ impl<'a> MsbBitCursor<'a> {
         self.read(1).map(|bit| bit != 0)
     }
 
-    /// Read an Elias gamma-coded positive integer (`>= 1`).
+    /// Read an Elias gamma-coded positive integer (`>= 1`) with the given prefix polarity.
     ///
     /// Transactional: returns `None` without changing the cursor if the stream
-    /// is exhausted or the leading zero run is `>= 32` (overflowing `u32`).
-    pub fn read_elias_gamma(&mut self) -> Option<u32> {
+    /// is exhausted or the leading prefix run is `>= 32` (overflowing `u32`).
+    pub fn read_elias_gamma(&mut self, polarity: EliasPolarity) -> Option<u32> {
         let saved = self.clone();
-        let mut zeros = 0u32;
+        let prefix_bit = matches!(polarity, EliasPolarity::OnePrefix);
+        let mut prefix_len = 0u32;
         loop {
             match self.read_bit() {
-                Some(false) => {
-                    zeros += 1;
-                    if zeros >= 32 {
+                Some(bit) if bit == prefix_bit => {
+                    prefix_len += 1;
+                    if prefix_len >= 32 {
                         *self = saved;
                         return None;
                     }
                 }
-                Some(true) => break,
+                Some(_) => break,
                 None => {
                     *self = saved;
                     return None;
                 }
             }
         }
-        let Some(suffix) = self.read(zeros) else {
+        let Some(suffix) = self.read(prefix_len) else {
             *self = saved;
             return None;
         };
-        Some((1u32 << zeros) | suffix)
+        Some((1u32 << prefix_len) | suffix)
     }
 
     /// Number of bits consumed, including explicit alignment skips.
@@ -459,12 +461,13 @@ impl LsbBitWriter {
         Ok(())
     }
 
-    /// Encode a positive integer (`>= 1`) using Elias gamma coding.
+    /// Encode a positive integer (`>= 1`) using Elias gamma coding with the given prefix polarity.
     ///
-    /// Writes `k = floor(log2(value))` zero bits, a `1` bit, and the `k` low bits
+    /// Writes `k = floor(log2(value))` prefix bits (`0` for [`EliasPolarity::ZeroPrefix`],
+    /// `1` for [`EliasPolarity::OnePrefix`]), a terminating opposite bit, and the `k` low bits
     /// of `value` LSB first. Returns [`crate::Error::InvalidField`] without
     /// mutating the writer when `value == 0`.
-    pub fn write_elias_gamma(&mut self, value: u32) -> crate::Result<()> {
+    pub fn write_elias_gamma(&mut self, value: u32, polarity: EliasPolarity) -> crate::Result<()> {
         if value == 0 {
             return Err(crate::Error::InvalidField {
                 what: "elias gamma value",
@@ -472,8 +475,17 @@ impl LsbBitWriter {
             });
         }
         let k = 31 - value.leading_zeros();
-        self.write_bits(0, k)?;
-        self.write_bit(true);
+        match polarity {
+            EliasPolarity::ZeroPrefix => {
+                self.write_bits(0, k)?;
+                self.write_bit(true);
+            }
+            EliasPolarity::OnePrefix => {
+                let ones = if k == 0 { 0 } else { (1u32 << k) - 1 };
+                self.write_bits(ones, k)?;
+                self.write_bit(false);
+            }
+        }
         if k > 0 {
             self.write_bits(value & ((1u32 << k) - 1), k)?;
         }
@@ -591,12 +603,13 @@ impl MsbBitWriter {
         Ok(())
     }
 
-    /// Encode a positive integer (`>= 1`) using Elias gamma coding.
+    /// Encode a positive integer (`>= 1`) using Elias gamma coding with the given prefix polarity.
     ///
-    /// Writes `k = floor(log2(value))` zero bits, a `1` bit, and the `k` low bits
+    /// Writes `k = floor(log2(value))` prefix bits (`0` for [`EliasPolarity::ZeroPrefix`],
+    /// `1` for [`EliasPolarity::OnePrefix`]), a terminating opposite bit, and the `k` low bits
     /// of `value` MSB first. Returns [`crate::Error::InvalidField`] without
     /// mutating the writer when `value == 0`.
-    pub fn write_elias_gamma(&mut self, value: u32) -> crate::Result<()> {
+    pub fn write_elias_gamma(&mut self, value: u32, polarity: EliasPolarity) -> crate::Result<()> {
         if value == 0 {
             return Err(crate::Error::InvalidField {
                 what: "elias gamma value",
@@ -604,8 +617,17 @@ impl MsbBitWriter {
             });
         }
         let k = 31 - value.leading_zeros();
-        self.write_bits(0, k)?;
-        self.write_bit(true);
+        match polarity {
+            EliasPolarity::ZeroPrefix => {
+                self.write_bits(0, k)?;
+                self.write_bit(true);
+            }
+            EliasPolarity::OnePrefix => {
+                let ones = if k == 0 { 0 } else { (1u32 << k) - 1 };
+                self.write_bits(ones, k)?;
+                self.write_bit(false);
+            }
+        }
         if k > 0 {
             self.write_bits(value & ((1u32 << k) - 1), k)?;
         }
@@ -901,6 +923,16 @@ impl WordBitWidth {
     }
 }
 
+/// Prefix-bit polarity for Elias gamma coding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EliasPolarity {
+    /// Standard Elias gamma: `k` zero bits, a terminating `1` bit, then `k` suffix bits.
+    #[default]
+    ZeroPrefix,
+    /// Inverted-prefix Elias gamma: `k` one bits, a terminating `0` bit, then `k` suffix bits.
+    OnePrefix,
+}
+
 /// Bit extraction/packing order within each loaded word for [`WordBitReader`] and [`WordBitWriter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitOrder {
@@ -1077,34 +1109,35 @@ impl<'a> WordBitReader<'a> {
         self.read(1).map(|bit| bit != 0)
     }
 
-    /// Read an Elias gamma-coded positive integer (`>= 1`).
+    /// Read an Elias gamma-coded positive integer (`>= 1`) with the given prefix polarity.
     ///
     /// Transactional: returns `None` without changing the reader if the stream
-    /// is exhausted or the leading zero run is `>= 32`.
-    pub fn read_elias_gamma(&mut self) -> Option<u32> {
+    /// is exhausted or the leading prefix run is `>= 32`.
+    pub fn read_elias_gamma(&mut self, polarity: EliasPolarity) -> Option<u32> {
         let saved = self.clone();
-        let mut zeros = 0u32;
+        let prefix_bit = matches!(polarity, EliasPolarity::OnePrefix);
+        let mut prefix_len = 0u32;
         loop {
             match self.read_bit() {
-                Some(false) => {
-                    zeros += 1;
-                    if zeros >= 32 {
+                Some(bit) if bit == prefix_bit => {
+                    prefix_len += 1;
+                    if prefix_len >= 32 {
                         *self = saved;
                         return None;
                     }
                 }
-                Some(true) => break,
+                Some(_) => break,
                 None => {
                     *self = saved;
                     return None;
                 }
             }
         }
-        let Some(suffix) = self.read(zeros) else {
+        let Some(suffix) = self.read(prefix_len) else {
             *self = saved;
             return None;
         };
-        Some((1u32 << zeros) | suffix)
+        Some((1u32 << prefix_len) | suffix)
     }
 
     /// Number of bits consumed so far.
@@ -1267,10 +1300,10 @@ impl WordBitWriter {
         let _ = self.write(u32::from(bit), 1);
     }
 
-    /// Encode a positive integer (`>= 1`) using Elias gamma coding.
+    /// Encode a positive integer (`>= 1`) using Elias gamma coding with the given prefix polarity.
     ///
     /// Returns [`crate::Error::InvalidField`] without mutating the writer when `value == 0`.
-    pub fn write_elias_gamma(&mut self, value: u32) -> crate::Result<()> {
+    pub fn write_elias_gamma(&mut self, value: u32, polarity: EliasPolarity) -> crate::Result<()> {
         if value == 0 {
             return Err(crate::Error::InvalidField {
                 what: "elias gamma value",
@@ -1278,8 +1311,17 @@ impl WordBitWriter {
             });
         }
         let k = 31 - value.leading_zeros();
-        self.write(0, k)?;
-        self.write_bit(true);
+        match polarity {
+            EliasPolarity::ZeroPrefix => {
+                self.write(0, k)?;
+                self.write_bit(true);
+            }
+            EliasPolarity::OnePrefix => {
+                let ones = if k == 0 { 0 } else { (1u32 << k) - 1 };
+                self.write(ones, k)?;
+                self.write_bit(false);
+            }
+        }
         if k > 0 {
             self.write(value & ((1u32 << k) - 1), k)?;
         }
@@ -1574,45 +1616,60 @@ mod tests {
             u32::MAX,
         ];
 
-        let mut lw = LsbBitWriter::new();
-        assert!(lw.write_elias_gamma(0).is_err());
-        assert_eq!(lw.bit_len(), 0);
-        for &v in &values {
-            lw.write_elias_gamma(v).unwrap();
-        }
-        let lbytes = lw.finish();
-        let mut lc = LsbBitCursor::new(&lbytes);
-        for &v in &values {
-            assert_eq!(lc.read_elias_gamma(), Some(v));
+        for polarity in [EliasPolarity::ZeroPrefix, EliasPolarity::OnePrefix] {
+            let mut lw = LsbBitWriter::new();
+            assert!(lw.write_elias_gamma(0, polarity).is_err());
+            assert_eq!(lw.bit_len(), 0);
+            for &v in &values {
+                lw.write_elias_gamma(v, polarity).unwrap();
+            }
+            let lbytes = lw.finish();
+            let mut lc = LsbBitCursor::new(&lbytes);
+            for &v in &values {
+                assert_eq!(lc.read_elias_gamma(polarity), Some(v));
+            }
+
+            let mut mw = MsbBitWriter::new();
+            assert!(mw.write_elias_gamma(0, polarity).is_err());
+            assert_eq!(mw.bit_len(), 0);
+            for &v in &values {
+                mw.write_elias_gamma(v, polarity).unwrap();
+            }
+            let mbytes = mw.finish();
+            let mut mc = MsbBitCursor::new(&mbytes);
+            for &v in &values {
+                assert_eq!(mc.read_elias_gamma(polarity), Some(v));
+            }
         }
 
-        let mut mw = MsbBitWriter::new();
-        assert!(mw.write_elias_gamma(0).is_err());
-        assert_eq!(mw.bit_len(), 0);
-        for &v in &values {
-            mw.write_elias_gamma(v).unwrap();
-        }
-        let mbytes = mw.finish();
-        let mut mc = MsbBitCursor::new(&mbytes);
-        for &v in &values {
-            assert_eq!(mc.read_elias_gamma(), Some(v));
-        }
-
-        // 32 leading zero bits overflows u32 and must be transactional.
+        // 32 leading zero bits (ZeroPrefix) or 32 leading one bits (OnePrefix) overflows u32 and must be transactional.
         let zeros = [0u8; 5];
         let mut lc_zero = LsbBitCursor::new(&zeros);
-        assert_eq!(lc_zero.read_elias_gamma(), None);
+        assert_eq!(lc_zero.read_elias_gamma(EliasPolarity::ZeroPrefix), None);
         assert_eq!(lc_zero.position_bits(), 0);
         let mut mc_zero = MsbBitCursor::new(&zeros);
-        assert_eq!(mc_zero.read_elias_gamma(), None);
+        assert_eq!(mc_zero.read_elias_gamma(EliasPolarity::ZeroPrefix), None);
         assert_eq!(mc_zero.position_bits(), 0);
 
+        let ones = [0xFFu8; 5];
+        let mut lc_one = LsbBitCursor::new(&ones);
+        assert_eq!(lc_one.read_elias_gamma(EliasPolarity::OnePrefix), None);
+        assert_eq!(lc_one.position_bits(), 0);
+        let mut mc_one = MsbBitCursor::new(&ones);
+        assert_eq!(mc_one.read_elias_gamma(EliasPolarity::OnePrefix), None);
+        assert_eq!(mc_one.position_bits(), 0);
+
         // Truncated suffix must be transactional.
-        let mut lc_trunc = LsbBitCursor::new(&[0b0000_0100]); // 2 zeros, 1, then only 5 bits? Wait: LSB bit2=1 => k=2, needs 2 suffix bits; test 4 zeros + 1 + 3 bits = 8 bits (needs 4 suffix bits).
-        let _ = lc_trunc.read_elias_gamma();
         let mut lc_short = LsbBitCursor::new(&[0b0001_0000]); // k=4, only 3 bits follow
-        assert_eq!(lc_short.read_elias_gamma(), None);
+        assert_eq!(lc_short.read_elias_gamma(EliasPolarity::ZeroPrefix), None);
         assert_eq!(lc_short.position_bits(), 0);
+        let mut lc_short_one = LsbBitCursor::new(&[0b1110_1111]); // k=4 ones, 0, only 3 bits follow
+        assert_eq!(
+            lc_short_one.read_elias_gamma(EliasPolarity::OnePrefix),
+            None
+        );
+        assert_eq!(lc_short_one.position_bits(), 0);
+        assert_eq!(EliasPolarity::default(), EliasPolarity::ZeroPrefix);
     }
 
     #[test]
@@ -1683,8 +1740,8 @@ mod tests {
                     w.write_bit(true);
                     w.write(0b10110, 5).unwrap();
                     w.write(0xDEAD_BEEF, 32).unwrap();
-                    w.write_elias_gamma(1).unwrap();
-                    w.write_elias_gamma(42).unwrap();
+                    w.write_elias_gamma(1, EliasPolarity::ZeroPrefix).unwrap();
+                    w.write_elias_gamma(42, EliasPolarity::OnePrefix).unwrap();
                     w.write(0x123, 9).unwrap();
                     let mut bytes = w.finish();
                     assert_eq!(bytes.len() % width.bytes(), 0);
@@ -1698,8 +1755,8 @@ mod tests {
                     assert_eq!(r.read_bit(), Some(true));
                     assert_eq!(r.read_checked(5).unwrap(), 0b10110);
                     assert_eq!(r.read_checked(32).unwrap(), 0xDEAD_BEEF);
-                    assert_eq!(r.read_elias_gamma(), Some(1));
-                    assert_eq!(r.read_elias_gamma(), Some(42));
+                    assert_eq!(r.read_elias_gamma(EliasPolarity::ZeroPrefix), Some(1));
+                    assert_eq!(r.read_elias_gamma(EliasPolarity::OnePrefix), Some(42));
                     assert_eq!(r.read_checked(9).unwrap(), 0x123);
                     assert_eq!(r.byte_extent() % width.bytes(), 0);
                     assert_eq!(r.byte_extent(), complete_len);

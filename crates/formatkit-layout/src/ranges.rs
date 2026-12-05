@@ -6,6 +6,8 @@ use core::ops::Range;
 
 use formatkit_core::SourceRange;
 
+use crate::spec::LayoutError;
+
 /// Round a wide extent up to a power-of-two boundary.
 ///
 /// Returns `None` when `alignment` is zero or is not a power of two, or when
@@ -22,128 +24,24 @@ pub fn checked_align_up_u64(value: u64, alignment: u64) -> Option<u64> {
         .map(|rounded| rounded & !(alignment - 1))
 }
 
-/// Why a contiguous child range could not be represented or bounded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChildRunError {
-    /// `first + count` overflowed `usize`.
-    Overflow,
-    /// The exclusive end was greater than the supplied item count.
-    OutOfBounds,
-}
-
-/// Why ordered member starts could not be converted into successor ranges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuccessorRangesError {
-    /// A start is at or beyond the exclusive terminal boundary.
-    OutsideTerminal {
-        /// Index of the invalid start.
-        index: usize,
-        /// Invalid start value.
-        start: u64,
-        /// Exclusive terminal boundary supplied by the owner.
-        terminal: u64,
-    },
-    /// A start is not strictly greater than the preceding start.
-    NonIncreasing {
-        /// Index of the latter start.
-        index: usize,
-        /// Preceding start value.
-        previous: u64,
-        /// Latter start value.
-        start: u64,
-    },
-}
-
-/// Why nondecreasing starts could not be converted into successor ranges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NondecreasingSuccessorRangesError {
-    /// A start lies beyond the exclusive terminal boundary. A start exactly at
-    /// the terminal is accepted and produces an empty range.
-    OutsideTerminal {
-        /// Index of the invalid start.
-        index: usize,
-        /// Invalid start value.
-        start: u64,
-        /// Exclusive terminal boundary supplied by the owner.
-        terminal: u64,
-    },
-    /// A start is less than the preceding start.
-    Decreasing {
-        /// Index of the latter start.
-        index: usize,
-        /// Preceding start value.
-        previous: u64,
-        /// Latter start value.
-        start: u64,
-    },
-}
-
-/// Why a caller-ordered extent view failed a policy-neutral relationship
-/// audit. Indices are the original owner indices supplied with the extents,
-/// not positions in the physical-order view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OrderedExtentError {
-    /// Computing the half-open end overflowed `u64`.
-    EndOverflow {
-        /// Original index of the invalid extent.
-        index: usize,
-        /// Extent start.
-        start: u64,
-        /// Extent length.
-        length: u64,
-    },
-    /// An extent begins before the preceding extent ends.
-    Overlap {
-        /// Original index of the preceding extent.
-        previous_index: usize,
-        /// Checked exclusive end of the preceding extent.
-        previous_end: u64,
-        /// Original index of the overlapping extent.
-        index: usize,
-        /// Start of the overlapping extent.
-        start: u64,
-    },
-    /// A contiguous run did not begin or continue at its required position.
-    Discontiguous {
-        /// Original index of the extent that broke the run.
-        index: usize,
-        /// Required start for this extent.
-        expected: u64,
-        /// Actual start for this extent.
-        start: u64,
-    },
-    /// An exact tiling ended at a different terminal boundary.
-    TerminalMismatch {
-        /// Required exclusive terminal boundary.
-        expected: u64,
-        /// Actual checked end of the run.
-        actual: u64,
-    },
-}
-
 /// Audit caller-ordered extents for checked ends and pairwise non-overlap.
 ///
 /// The caller chooses and, when necessary, constructs physical order. Empty
 /// extents and gaps are accepted. The result is the final checked end, or
 /// `None` for an empty view.
-pub fn audit_ordered_non_overlapping<I>(extents: I) -> Result<Option<u64>, OrderedExtentError>
+pub fn audit_ordered_non_overlapping<I>(extents: I) -> Result<Option<u64>, LayoutError>
 where
     I: IntoIterator<Item = (usize, SourceRange)>,
 {
     let mut previous = None;
     for (index, extent) in extents {
-        let end =
-            extent
-                .start
-                .checked_add(extent.length)
-                .ok_or(OrderedExtentError::EndOverflow {
-                    index,
-                    start: extent.start,
-                    length: extent.length,
-                })?;
+        let end = extent
+            .start
+            .checked_add(extent.length)
+            .ok_or(LayoutError::Overflow { what: "extent_end" })?;
         if let Some((previous_index, previous_end)) = previous {
             if extent.start < previous_end {
-                return Err(OrderedExtentError::Overlap {
+                return Err(LayoutError::Overlap {
                     previous_index,
                     previous_end,
                     index,
@@ -158,23 +56,18 @@ where
 
 /// Audit a caller-ordered, gapless extent run beginning at `origin` and return
 /// its checked exclusive end. An empty run ends at its origin.
-pub fn audit_ordered_contiguous_run<I>(extents: I, origin: u64) -> Result<u64, OrderedExtentError>
+pub fn audit_ordered_contiguous_run<I>(extents: I, origin: u64) -> Result<u64, LayoutError>
 where
     I: IntoIterator<Item = (usize, SourceRange)>,
 {
     let mut cursor = origin;
     for (index, extent) in extents {
-        let end =
-            extent
-                .start
-                .checked_add(extent.length)
-                .ok_or(OrderedExtentError::EndOverflow {
-                    index,
-                    start: extent.start,
-                    length: extent.length,
-                })?;
+        let end = extent
+            .start
+            .checked_add(extent.length)
+            .ok_or(LayoutError::Overflow { what: "extent_end" })?;
         if extent.start != cursor {
-            return Err(OrderedExtentError::Discontiguous {
+            return Err(LayoutError::Discontiguous {
                 index,
                 expected: cursor,
                 start: extent.start,
@@ -186,17 +79,13 @@ where
 }
 
 /// Audit an exact caller-ordered tiling of `[origin, terminal)`.
-pub fn audit_exact_tiling<I>(
-    extents: I,
-    origin: u64,
-    terminal: u64,
-) -> Result<(), OrderedExtentError>
+pub fn audit_exact_tiling<I>(extents: I, origin: u64, terminal: u64) -> Result<(), LayoutError>
 where
     I: IntoIterator<Item = (usize, SourceRange)>,
 {
     let actual = audit_ordered_contiguous_run(extents, origin)?;
     if actual != terminal {
-        return Err(OrderedExtentError::TerminalMismatch {
+        return Err(LayoutError::TerminalMismatch {
             expected: terminal,
             actual,
         });
@@ -212,20 +101,21 @@ where
 pub fn strict_successor_ranges(
     starts: &[u64],
     terminal: u64,
-) -> Result<Vec<SourceRange>, SuccessorRangesError> {
+) -> Result<Vec<SourceRange>, LayoutError> {
     for (index, &start) in starts.iter().enumerate() {
         if start >= terminal {
-            return Err(SuccessorRangesError::OutsideTerminal {
+            return Err(LayoutError::OutOfBounds {
                 index,
-                start,
-                terminal,
+                offset: start,
+                size: 0,
+                data_len: terminal,
             });
         }
         if index > 0 && start <= starts[index - 1] {
-            return Err(SuccessorRangesError::NonIncreasing {
+            return Err(LayoutError::NonMonotonic {
                 index,
                 previous: starts[index - 1],
-                start,
+                current: start,
             });
         }
     }
@@ -249,20 +139,21 @@ pub fn strict_successor_ranges(
 pub fn nondecreasing_successor_ranges(
     starts: &[u64],
     terminal: u64,
-) -> Result<Vec<SourceRange>, NondecreasingSuccessorRangesError> {
+) -> Result<Vec<SourceRange>, LayoutError> {
     for (index, &start) in starts.iter().enumerate() {
         if start > terminal {
-            return Err(NondecreasingSuccessorRangesError::OutsideTerminal {
+            return Err(LayoutError::OutOfBounds {
                 index,
-                start,
-                terminal,
+                offset: start,
+                size: 0,
+                data_len: terminal,
             });
         }
         if index > 0 && start < starts[index - 1] {
-            return Err(NondecreasingSuccessorRangesError::Decreasing {
+            return Err(LayoutError::NonMonotonic {
                 index,
                 previous: starts[index - 1],
-                start,
+                current: start,
             });
         }
     }
@@ -280,10 +171,17 @@ pub fn nondecreasing_successor_ranges(
 ///
 /// An empty range at `total` is valid. Callers retain count conversion, graph
 /// validation, traversal, and owner-specific diagnostics.
-pub fn child_run(first: usize, count: usize, total: usize) -> Result<Range<usize>, ChildRunError> {
-    let end = first.checked_add(count).ok_or(ChildRunError::Overflow)?;
+pub fn child_run(first: usize, count: usize, total: usize) -> Result<Range<usize>, LayoutError> {
+    let end = first
+        .checked_add(count)
+        .ok_or(LayoutError::Overflow { what: "child_run" })?;
     if end > total {
-        return Err(ChildRunError::OutOfBounds);
+        return Err(LayoutError::OutOfBounds {
+            index: 0,
+            offset: first as u64,
+            size: count as u64,
+            data_len: total as u64,
+        });
     }
     Ok(first..end)
 }
@@ -323,10 +221,18 @@ mod tests {
     fn child_runs_distinguish_overflow_from_bounds() {
         assert_eq!(child_run(2, 3, 5), Ok(2..5));
         assert_eq!(child_run(5, 0, 5), Ok(5..5));
-        assert_eq!(child_run(4, 2, 5), Err(ChildRunError::OutOfBounds));
+        assert_eq!(
+            child_run(4, 2, 5),
+            Err(LayoutError::OutOfBounds {
+                index: 0,
+                offset: 4,
+                size: 2,
+                data_len: 5,
+            })
+        );
         assert_eq!(
             child_run(usize::MAX, 1, usize::MAX),
-            Err(ChildRunError::Overflow)
+            Err(LayoutError::Overflow { what: "child_run" })
         );
     }
 
@@ -343,18 +249,19 @@ mod tests {
         assert_eq!(strict_successor_ranges(&[], 0), Ok(Vec::new()));
         assert_eq!(
             strict_successor_ranges(&[8, 8], 16),
-            Err(SuccessorRangesError::NonIncreasing {
+            Err(LayoutError::NonMonotonic {
                 index: 1,
                 previous: 8,
-                start: 8,
+                current: 8,
             })
         );
         assert_eq!(
             strict_successor_ranges(&[8, 16], 16),
-            Err(SuccessorRangesError::OutsideTerminal {
+            Err(LayoutError::OutOfBounds {
                 index: 1,
-                start: 16,
-                terminal: 16,
+                offset: 16,
+                size: 0,
+                data_len: 16,
             })
         );
     }
@@ -373,18 +280,19 @@ mod tests {
         assert_eq!(nondecreasing_successor_ranges(&[], 0), Ok(Vec::new()));
         assert_eq!(
             nondecreasing_successor_ranges(&[8, 7], 16),
-            Err(NondecreasingSuccessorRangesError::Decreasing {
+            Err(LayoutError::NonMonotonic {
                 index: 1,
                 previous: 8,
-                start: 7,
+                current: 7,
             })
         );
         assert_eq!(
             nondecreasing_successor_ranges(&[17], 16),
-            Err(NondecreasingSuccessorRangesError::OutsideTerminal {
+            Err(LayoutError::OutOfBounds {
                 index: 0,
-                start: 17,
-                terminal: 16,
+                offset: 17,
+                size: 0,
+                data_len: 16,
             })
         );
     }
@@ -399,7 +307,7 @@ mod tests {
         assert_eq!(audit_ordered_non_overlapping(gapped), Ok(Some(17)));
         assert_eq!(
             audit_ordered_contiguous_run(gapped, 10),
-            Err(OrderedExtentError::Discontiguous {
+            Err(LayoutError::Discontiguous {
                 index: 2,
                 expected: 12,
                 start: 14,
@@ -409,7 +317,7 @@ mod tests {
         let overlapping = [(11, SourceRange::new(4, 5)), (3, SourceRange::new(8, 1))];
         assert_eq!(
             audit_ordered_non_overlapping(overlapping),
-            Err(OrderedExtentError::Overlap {
+            Err(LayoutError::Overlap {
                 previous_index: 11,
                 previous_end: 9,
                 index: 3,
@@ -418,11 +326,7 @@ mod tests {
         );
         assert_eq!(
             audit_ordered_non_overlapping([(5, SourceRange::new(u64::MAX, 1))]),
-            Err(OrderedExtentError::EndOverflow {
-                index: 5,
-                start: u64::MAX,
-                length: 1,
-            })
+            Err(LayoutError::Overflow { what: "extent_end" })
         );
     }
 
@@ -434,7 +338,7 @@ mod tests {
         assert_eq!(audit_exact_tiling([], 7, 7), Ok(()));
         assert_eq!(
             audit_exact_tiling(exact, 8, 14),
-            Err(OrderedExtentError::TerminalMismatch {
+            Err(LayoutError::TerminalMismatch {
                 expected: 14,
                 actual: 13,
             })
@@ -446,9 +350,14 @@ mod tests {
         fn child_ranges_match_wide_arithmetic(first: usize, count: usize, total: usize) {
             let end = first as u128 + count as u128;
             let expected = if end > usize::MAX as u128 {
-                Err(ChildRunError::Overflow)
+                Err(LayoutError::Overflow { what: "child_run" })
             } else if end > total as u128 {
-                Err(ChildRunError::OutOfBounds)
+                Err(LayoutError::OutOfBounds {
+                    index: 0,
+                    offset: first as u64,
+                    size: count as u64,
+                    data_len: total as u64,
+                })
             } else {
                 Ok(first..end as usize)
             };

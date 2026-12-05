@@ -1,5 +1,7 @@
 //! Deterministic `RangeSource` instrumentation shared by owner tests.
 
+#![allow(deprecated)]
+
 use crate::prelude::*;
 
 use alloc::sync::Arc;

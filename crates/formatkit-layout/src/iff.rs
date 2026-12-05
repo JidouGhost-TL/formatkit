@@ -7,7 +7,7 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{Endian, Error, Result};
+use formatkit_core::{Endian, Error, Result, SourceRange};
 
 /// Four-byte magic identifying a standard big-endian IFF-85 `FORM` container.
 pub const IFF_FORM_MAGIC: [u8; 4] = *b"FORM";
@@ -24,6 +24,14 @@ pub struct IffChunk {
     pub payload_offset: usize,
     /// Declared payload length in bytes (excluding any odd-length pad byte).
     pub payload_len: usize,
+}
+
+impl IffChunk {
+    /// Project this chunk's payload extent as a [`SourceRange`].
+    #[must_use]
+    pub const fn span(&self) -> SourceRange {
+        SourceRange::new(self.payload_offset as u64, self.payload_len as u64)
+    }
 }
 
 /// Parsed outer header and child chunk index of an IFF-85 `FORM` container.

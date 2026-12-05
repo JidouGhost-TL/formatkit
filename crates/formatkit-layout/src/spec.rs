@@ -886,6 +886,58 @@ pub enum LayoutError {
         /// Human-readable reason the input was rejected.
         reason: &'static str,
     },
+    /// A replacement or payload length differed from its required extent.
+    SizeMismatch {
+        /// Zero-based entry or edit index.
+        index: usize,
+        /// Expected byte length.
+        expected: u64,
+        /// Actual supplied byte length.
+        actual: u64,
+    },
+    /// An extent overlapped a preceding extent.
+    Overlap {
+        /// Original index of the preceding extent.
+        previous_index: usize,
+        /// Checked exclusive end of the preceding extent.
+        previous_end: u64,
+        /// Original index of the overlapping extent.
+        index: usize,
+        /// Start of the overlapping extent.
+        start: u64,
+    },
+    /// A contiguous run did not begin or continue at its required position.
+    Discontiguous {
+        /// Original index of the extent that broke the run.
+        index: usize,
+        /// Required start offset for this extent.
+        expected: u64,
+        /// Actual start offset.
+        start: u64,
+    },
+    /// A tiled or terminal layout ended at a different boundary than required.
+    TerminalMismatch {
+        /// Required exclusive terminal boundary.
+        expected: u64,
+        /// Actual end or terminal boundary.
+        actual: u64,
+    },
+    /// A value violated a required byte alignment.
+    Unaligned {
+        /// Zero-based entry index.
+        index: usize,
+        /// Unaligned value.
+        value: u64,
+        /// Required alignment in bytes.
+        alignment: u64,
+    },
+    /// A required positive value was zero.
+    ZeroValue {
+        /// Zero-based entry index.
+        index: usize,
+        /// Label identifying the zero field.
+        what: &'static str,
+    },
     /// An underlying [`formatkit_core::Error`].
     Core(CoreError),
 }
@@ -972,6 +1024,45 @@ impl fmt::Display for LayoutError {
             Self::InvalidInput { index, reason } => {
                 write!(f, "invalid writer input at index {index}: {reason}")
             }
+            Self::SizeMismatch {
+                index,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "size mismatch at index {index}: expected {expected} bytes, got {actual}"
+            ),
+            Self::Overlap {
+                previous_index,
+                previous_end,
+                index,
+                start,
+            } => write!(
+                f,
+                "extent {index} starting at {start} overlaps extent {previous_index} ending at {previous_end}"
+            ),
+            Self::Discontiguous {
+                index,
+                expected,
+                start,
+            } => write!(
+                f,
+                "discontiguous extent {index}: expected start {expected}, got {start}"
+            ),
+            Self::TerminalMismatch { expected, actual } => {
+                write!(f, "terminal boundary mismatch: expected {expected}, got {actual}")
+            }
+            Self::Unaligned {
+                index,
+                value,
+                alignment,
+            } => write!(
+                f,
+                "unaligned value {value} at index {index}: must be a multiple of {alignment}"
+            ),
+            Self::ZeroValue { index, what } => {
+                write!(f, "{what} at index {index} must be nonzero")
+            }
             Self::Core(err) => fmt::Display::fmt(err, f),
         }
     }
@@ -999,6 +1090,39 @@ impl From<CoreError> for LayoutError {
                 available,
             },
             other => Self::Core(other),
+        }
+    }
+}
+
+impl From<LayoutError> for CoreError {
+    fn from(error: LayoutError) -> Self {
+        match error {
+            LayoutError::Core(err) => err,
+            LayoutError::Truncated {
+                offset,
+                needed,
+                available,
+            } => Self::Truncated {
+                offset,
+                needed,
+                available,
+            },
+            LayoutError::TrailingBytes { remaining, .. } => Self::Trailing(remaining),
+            LayoutError::MaxEntriesExceeded { max } => Self::ResourceLimit {
+                resource: "layout entries",
+                requested: (max as u64).saturating_add(1),
+                limit: max as u64,
+            },
+            LayoutError::AllocationFailed { requested } => Self::ResourceLimit {
+                resource: "layout allocation",
+                requested: requested as u64,
+                limit: 0,
+            },
+            LayoutError::ValueOutOfRange { value, .. } => Self::InvalidField {
+                what: "layout integer",
+                value,
+            },
+            other => Self::Malformed(other.to_string()),
         }
     }
 }

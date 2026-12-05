@@ -2,23 +2,27 @@
 //! writer, strict GLB container reader/writer, and transform helpers.
 //!
 //! [`gltf::GltfBuilder`] accumulates a glTF 2.0 document and its binary buffer
-//! from neutral geometry ([`gltf::Prim`]: positions, normals, optional
-//! UVs/colours/skinning, indices), PBR and `KHR_materials_unlit` materials,
-//! embedded PNG or external images, samplers, skins, morph targets, a node
-//! tree, and animation channels, then serializes either a single self-contained
-//! `.glb` ([`GltfBuilder::try_finish_glb`] / [`GltfBuilder::finish_glb`]) or a
-//! split `.gltf` + `.bin` + textures bundle ([`GltfBuilder::finish_split`]).
+//! through a checked, handle-typed declarative API ([`Mesh`], [`MeshPrimitive`],
+//! [`Material`], [`Sampler`], [`Node`], [`Skin`], [`Animation`]), then
+//! serializes either a single self-contained `.glb`
+//! ([`GltfBuilder::try_finish_glb`]) or a split `.gltf` + `.bin` + textures
+//! bundle ([`GltfBuilder::finish_split`]) with zero dead image bytes in `.bin`.
 //!
 //! [`glb::read_glb`] and [`glb::write_glb`] provide strict, checked GLB 2.0
 //! container framing without external JSON dependencies.
 //!
 //! # Example
 //! ```
-//! use formatkit_gltf::{read_glb, GltfBuilder};
+//! use formatkit_gltf::{read_glb, GltfBuilder, Node};
 //!
 //! let mut builder = GltfBuilder::new();
-//! let root = builder.add_node(Some("root".into()), None, None);
-//! let glb = builder.try_finish_glb(vec![root]).unwrap();
+//! let root = builder
+//!     .add_node(Node {
+//!         name: Some("root".into()),
+//!         ..Node::default()
+//!     })
+//!     .unwrap();
+//! let glb = builder.try_finish_glb(&[root]).unwrap();
 //! let (json, _bin) = read_glb(&glb).unwrap();
 //! assert!(core::str::from_utf8(json).unwrap().contains("\"version\":\"2.0\""));
 //! ```
@@ -40,44 +44,6 @@ mod prelude {
     pub(crate) use alloc::{format, vec};
 }
 
-/// Hash collections with `std`; ordered `alloc` collections without it, so the
-/// crate needs no hashing dependency. Iteration order is never relied upon.
-#[allow(unused_imports)]
-mod collections {
-    #[cfg(not(feature = "std"))]
-    pub(crate) use alloc::collections::{
-        btree_map as hash_map, BTreeMap as HashMap, BTreeSet as HashSet,
-    };
-    #[cfg(feature = "std")]
-    pub(crate) use std::collections::{hash_map, HashMap, HashSet};
-
-    /// `HashMap::with_capacity`, or an empty ordered map without `std`.
-    #[cfg(feature = "std")]
-    #[allow(dead_code)]
-    pub(crate) fn map_with_capacity<K, V>(capacity: usize) -> HashMap<K, V> {
-        HashMap::with_capacity(capacity)
-    }
-
-    #[cfg(not(feature = "std"))]
-    #[allow(dead_code)]
-    pub(crate) fn map_with_capacity<K, V>(_capacity: usize) -> HashMap<K, V> {
-        HashMap::new()
-    }
-
-    /// `HashSet::with_capacity`, or an empty ordered set without `std`.
-    #[cfg(feature = "std")]
-    #[allow(dead_code)]
-    pub(crate) fn set_with_capacity<T>(capacity: usize) -> HashSet<T> {
-        HashSet::with_capacity(capacity)
-    }
-
-    #[cfg(not(feature = "std"))]
-    #[allow(dead_code)]
-    pub(crate) fn set_with_capacity<T>(_capacity: usize) -> HashSet<T> {
-        HashSet::new()
-    }
-}
-
 /// Strict GLB 2.0 binary container reader and writer.
 pub mod glb;
 /// glTF 2.0 scene, mesh, material, skin, and animation document builder.
@@ -93,8 +59,10 @@ pub mod transform;
 
 pub use glb::{read_glb, write_glb};
 pub use gltf::{
-    AlphaMode, GltfBuilder, GltfError, GltfSplitOutput, MaterialOptions, MorphTarget, Prim,
-    PrimExtras,
+    AlphaMode, Animation, AnimationChannel, AnimationTarget, GltfBuilder, GltfError,
+    GltfSplitOutput, ImageId, Interpolation, MagFilter, Material, MaterialId, Mesh, MeshId,
+    MeshPrimitive, MinFilter, MorphTarget, Node, NodeId, NodeTransform, PrimitiveMode, Sampler,
+    SamplerId, Skin, SkinId, TextureId, TimesId, VertexColors, WrapMode,
 };
 pub use topology::{quad_list, triangle_fan, triangle_strip};
 #[cfg(any(feature = "std", feature = "libm"))]

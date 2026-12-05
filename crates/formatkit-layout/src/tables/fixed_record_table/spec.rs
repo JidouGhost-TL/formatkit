@@ -108,7 +108,7 @@ impl NameFieldSpec {
         self.offset.checked_add(self.len)
     }
 
-    pub(super) fn decode_borrowed(self, record: &[u8], index: usize) -> Result<&[u8], LayoutError> {
+    pub(crate) fn decode_borrowed(self, record: &[u8], index: usize) -> Result<&[u8], LayoutError> {
         let end = self
             .end_offset()
             .ok_or(LayoutError::Overflow { what: "name_end" })?;
@@ -121,7 +121,7 @@ impl NameFieldSpec {
         apply_name_encoding(&slice[..nul_pos], self.encoding, index)
     }
 
-    pub(super) fn encode(
+    pub(crate) fn encode(
         self,
         record: &mut [u8],
         name: &[u8],
@@ -151,9 +151,9 @@ impl NameFieldSpec {
 /// ```
 /// use formatkit_core::Endian;
 /// use formatkit_layout::{
-///     pack_fixed_record_table, parse_fixed_record_table, FixedRecordInput, FixedRecordTableSpec,
-///     IntFieldSpec, IntWidth, NameEncoding, NamePoolFormat, NamePoolSpec, OffsetBase, PackPolicy,
-///     SizeMode, TableTermination,
+///     pack_fixed_record_table, FixedRecordInput, FixedRecordTableSpec, IntFieldSpec, IntWidth,
+///     NameEncoding, NamePoolFormat, NamePoolSpec, OffsetBase, PackPolicy, SizeMode,
+///     TableTermination,
 /// };
 ///
 /// const SPEC: FixedRecordTableSpec = FixedRecordTableSpec::new(
@@ -184,7 +184,7 @@ impl NameFieldSpec {
 ///     record_template: None,
 /// }];
 /// let packed = pack_fixed_record_table(&SPEC, &PackPolicy::TIGHT, &[], &inputs).unwrap();
-/// let entries = parse_fixed_record_table(&packed, &SPEC).unwrap();
+/// let entries = SPEC.parse(&packed).unwrap();
 /// assert_eq!(entries[0].name_str(), Some("alpha"));
 /// assert_eq!(entries[0].payload(&packed), Some(&b"DATA"[..]));
 /// ```
@@ -477,8 +477,7 @@ pub enum TableTermination {
 /// # Example
 /// ```
 /// use formatkit_layout::{
-///     parse_fixed_record_table, FixedRecordTableSpec, IntFieldSpec, RowFieldPredicate, SizeMode,
-///     TableTermination,
+///     FixedRecordTableSpec, IntFieldSpec, RowFieldPredicate, SizeMode, TableTermination,
 /// };
 ///
 /// const SPEC: FixedRecordTableSpec = FixedRecordTableSpec::new(
@@ -503,7 +502,7 @@ pub enum TableTermination {
 /// data.extend_from_slice(&3u32.to_le_bytes());
 /// data.extend_from_slice(b"XYZ");
 ///
-/// let entries = parse_fixed_record_table(&data, &SPEC).unwrap();
+/// let entries = SPEC.parse(&data).unwrap();
 /// assert_eq!(entries.len(), 1);
 /// assert_eq!(entries[0].index, 1);
 /// assert_eq!(entries[0].payload(&data), Some(&b"XYZ"[..]));
@@ -650,8 +649,7 @@ impl<'a> TableParseOptions<'a> {
 /// # Example
 /// ```
 /// use formatkit_layout::{
-///     parse_fixed_record_table, FixedRecordTableSpec, IntFieldSpec, NameEncoding, NameFieldSpec,
-///     SizeMode, TableTermination,
+///     FixedRecordTableSpec, IntFieldSpec, NameEncoding, NameFieldSpec, SizeMode, TableTermination,
 /// };
 ///
 /// const SPEC: FixedRecordTableSpec = FixedRecordTableSpec::new(
@@ -670,7 +668,7 @@ impl<'a> TableParseOptions<'a> {
 /// data.extend_from_slice(&4u32.to_le_bytes());
 /// data.extend_from_slice(b"BODY");
 ///
-/// let entries = parse_fixed_record_table(&data, &SPEC).unwrap();
+/// let entries = SPEC.parse(&data).unwrap();
 /// assert_eq!(entries.len(), 1);
 /// assert_eq!(entries[0].name_str(), Some("item0"));
 /// assert_eq!(entries[0].offset, 16);
@@ -965,6 +963,12 @@ pub struct FixedRecordEntry {
 }
 
 impl FixedRecordEntry {
+    /// Project this entry's payload extent as a [`formatkit_core::SourceRange`].
+    #[must_use]
+    pub const fn span(&self) -> formatkit_core::SourceRange {
+        formatkit_core::SourceRange::new(self.offset, self.size)
+    }
+
     /// Return the checked exclusive end offset of this entry's payload.
     #[must_use]
     pub const fn end(&self) -> Option<u64> {

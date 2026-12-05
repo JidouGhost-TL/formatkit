@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use super::*;
 use crate::{WorkLimits, WorkResource};
 use alloc::collections::VecDeque;

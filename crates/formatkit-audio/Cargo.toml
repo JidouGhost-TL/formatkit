@@ -1,0 +1,22 @@
+[package]
+name = "formatkit-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Platform-neutral audio containers and codecs: RIFF/WAVE, IMA ADPCM, SMF, and SoundFont 2"
+keywords = ["audio", "wav", "adpcm", "midi", "soundfont"]
+categories = ["multimedia::audio", "encoding", "parsing"]
+
+[features]
+default = ["std", "wav", "ima-adpcm", "smf", "sf2"]
+std = ["formatkit-core/std"]
+wav = []
+ima-adpcm = []
+smf = []
+sf2 = []
+
+[dependencies]
+formatkit-core = { workspace = true }

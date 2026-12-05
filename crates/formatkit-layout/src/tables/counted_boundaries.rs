@@ -9,47 +9,11 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{Error, SourceRange};
+use formatkit_core::SourceRange;
+
+use crate::spec::LayoutError;
 
 const WORD_BYTES: usize = 4;
-
-/// Failure while validating a counted terminal-boundary table.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CountedBoundaryError {
-    /// Computing `member_count + 1` overflowed the host index width.
-    BoundaryCountOverflow,
-    /// Computing the complete count-plus-boundaries extent overflowed.
-    DirectoryExtentOverflow,
-    /// A checked primitive read failed.
-    Core(Error),
-    /// Reserving storage for the validated boundary words failed.
-    AllocationFailed {
-        /// Number of boundary words requested.
-        requested: usize,
-    },
-    /// A boundary was unaligned or beyond the resident carrier.
-    InvalidBoundary {
-        /// Zero-based position in the boundary list.
-        index: usize,
-        /// Exact decoded little-endian boundary word.
-        value: u32,
-    },
-    /// The first boundary, directory gap, or terminal EOF closure was invalid.
-    InvalidDirectoryClosure,
-    /// A boundary did not strictly exceed its predecessor.
-    NotStrictlyIncreasing {
-        /// Zero-based position of the later boundary word.
-        index: usize,
-        /// Exact decoded little-endian boundary word.
-        value: u32,
-    },
-}
-
-impl From<Error> for CountedBoundaryError {
-    fn from(error: Error) -> Self {
-        Self::Core(error)
-    }
-}
 
 /// A little-endian count-plus-terminal-boundaries resident layout.
 ///
@@ -79,21 +43,27 @@ impl CountedBoundaryTable {
         self,
         carrier: &[u8],
         member_count: usize,
-    ) -> Result<ValidatedCountedBoundaries, CountedBoundaryError> {
+    ) -> Result<ValidatedCountedBoundaries, LayoutError> {
         let validated = self.decode_metadata(carrier, member_count, carrier.len() as u64)?;
         let gap = validated.directory_gap();
-        let start = usize::try_from(gap.start)
-            .map_err(|_| CountedBoundaryError::InvalidDirectoryClosure)?;
-        let end = usize::try_from(
-            gap.end()
-                .map_err(|_| CountedBoundaryError::InvalidDirectoryClosure)?,
-        )
-        .map_err(|_| CountedBoundaryError::InvalidDirectoryClosure)?;
+        let start = usize::try_from(gap.start).map_err(|_| LayoutError::TerminalMismatch {
+            expected: validated.directory_bytes,
+            actual: gap.start,
+        })?;
+        let end = usize::try_from(gap.end().map_err(|_| LayoutError::Overflow {
+            what: "directory_gap_end",
+        })?)
+        .map_err(|_| LayoutError::Overflow {
+            what: "directory_gap_end",
+        })?;
         if carrier
             .get(start..end)
             .is_none_or(|bytes| bytes.iter().any(|&byte| byte != 0))
         {
-            return Err(CountedBoundaryError::InvalidDirectoryClosure);
+            return Err(LayoutError::TerminalMismatch {
+                expected: carrier.len() as u64,
+                actual: validated.first_boundary(),
+            });
         }
         require_strict_increase(&validated)?;
         Ok(validated)
@@ -110,7 +80,7 @@ impl CountedBoundaryTable {
         metadata: &[u8],
         member_count: usize,
         source_len: u64,
-    ) -> Result<ValidatedCountedBoundaries, CountedBoundaryError> {
+    ) -> Result<ValidatedCountedBoundaries, LayoutError> {
         let validated = self.decode_metadata(metadata, member_count, source_len)?;
         require_strict_increase(&validated)?;
         Ok(validated)
@@ -121,35 +91,61 @@ impl CountedBoundaryTable {
         metadata: &[u8],
         member_count: usize,
         source_len: u64,
-    ) -> Result<ValidatedCountedBoundaries, CountedBoundaryError> {
-        let boundary_count = member_count
-            .checked_add(1)
-            .ok_or(CountedBoundaryError::BoundaryCountOverflow)?;
-        let boundary_bytes = boundary_count
-            .checked_mul(WORD_BYTES)
-            .ok_or(CountedBoundaryError::DirectoryExtentOverflow)?;
-        let directory_bytes = WORD_BYTES
-            .checked_add(boundary_bytes)
-            .ok_or(CountedBoundaryError::DirectoryExtentOverflow)?;
+    ) -> Result<ValidatedCountedBoundaries, LayoutError> {
+        let boundary_count = member_count.checked_add(1).ok_or(LayoutError::Overflow {
+            what: "boundary_count",
+        })?;
+        let boundary_bytes =
+            boundary_count
+                .checked_mul(WORD_BYTES)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
+        let directory_bytes =
+            WORD_BYTES
+                .checked_add(boundary_bytes)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
         formatkit_core::bytes_at(metadata, WORD_BYTES, boundary_bytes)?;
 
         let mut boundaries = Vec::new();
         boundaries.try_reserve_exact(boundary_count).map_err(|_| {
-            CountedBoundaryError::AllocationFailed {
+            LayoutError::AllocationFailed {
                 requested: boundary_count,
             }
         })?;
         for index in 0..boundary_count {
             let value = formatkit_core::u32_at(metadata, WORD_BYTES + index * WORD_BYTES)?;
-            if !value.is_multiple_of(self.alignment) || value as u64 > source_len {
-                return Err(CountedBoundaryError::InvalidBoundary { index, value });
+            if !value.is_multiple_of(self.alignment) {
+                return Err(LayoutError::Unaligned {
+                    index,
+                    value: u64::from(value),
+                    alignment: u64::from(self.alignment),
+                });
+            }
+            if u64::from(value) > source_len {
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset: u64::from(value),
+                    size: 0,
+                    data_len: source_len,
+                });
             }
             boundaries.push(u64::from(value));
         }
 
-        if boundaries[0] < directory_bytes as u64 || boundaries.last().copied() != Some(source_len)
-        {
-            return Err(CountedBoundaryError::InvalidDirectoryClosure);
+        if boundaries[0] < directory_bytes as u64 {
+            return Err(LayoutError::TerminalMismatch {
+                expected: directory_bytes as u64,
+                actual: boundaries[0],
+            });
+        }
+        if boundaries.last().copied() != Some(source_len) {
+            return Err(LayoutError::TerminalMismatch {
+                expected: source_len,
+                actual: boundaries.last().copied().unwrap_or(0),
+            });
         }
         Ok(ValidatedCountedBoundaries {
             directory_bytes: directory_bytes as u64,
@@ -158,14 +154,13 @@ impl CountedBoundaryTable {
     }
 }
 
-fn require_strict_increase(
-    validated: &ValidatedCountedBoundaries,
-) -> Result<(), CountedBoundaryError> {
+fn require_strict_increase(validated: &ValidatedCountedBoundaries) -> Result<(), LayoutError> {
     for (prior_index, pair) in validated.boundaries.windows(2).enumerate() {
         if pair[1] <= pair[0] {
-            return Err(CountedBoundaryError::NotStrictlyIncreasing {
+            return Err(LayoutError::NonMonotonic {
                 index: prior_index + 1,
-                value: pair[1] as u32,
+                previous: pair[0],
+                current: pair[1],
             });
         }
     }
@@ -257,25 +252,26 @@ mod tests {
 
         let mut dirty = carrier(1, &[16, 32], 32);
         dirty[12] = 1;
-        assert_eq!(
+        assert!(matches!(
             TABLE.validate(&dirty, 1),
-            Err(CountedBoundaryError::InvalidDirectoryClosure)
-        );
+            Err(LayoutError::TerminalMismatch { .. })
+        ));
     }
 
     #[test]
     fn resident_gap_diagnostic_precedes_strict_order_but_staged_order_stays_strict() {
         let mut bytes = carrier(2, &[32, 32, 48], 48);
         bytes[16] = 1;
-        assert_eq!(
+        assert!(matches!(
             TABLE.validate(&bytes, 2),
-            Err(CountedBoundaryError::InvalidDirectoryClosure)
-        );
+            Err(LayoutError::TerminalMismatch { .. })
+        ));
         assert_eq!(
             TABLE.validate_metadata(&bytes[..16], 2, 48),
-            Err(CountedBoundaryError::NotStrictlyIncreasing {
+            Err(LayoutError::NonMonotonic {
                 index: 1,
-                value: 32,
+                previous: 32,
+                current: 32,
             })
         );
     }
@@ -287,52 +283,54 @@ mod tests {
         let parsed = TABLE.validate_metadata(&bytes[..12], 1, 32).unwrap();
         assert_eq!(parsed.boundaries(), &[16, 32]);
         assert_eq!(parsed.directory_gap(), SourceRange::new(12, 4));
-        assert_eq!(
+        assert!(matches!(
             TABLE.validate(&bytes, 1),
-            Err(CountedBoundaryError::InvalidDirectoryClosure)
-        );
+            Err(LayoutError::TerminalMismatch { .. })
+        ));
 
         assert_eq!(
             TABLE.validate_metadata(&bytes[..11], 1, 32),
-            Err(CountedBoundaryError::Core(Error::Truncated {
+            Err(LayoutError::Truncated {
                 offset: 4,
                 needed: 8,
                 available: 7,
-            }))
+            })
         );
-        assert_eq!(
+        assert!(matches!(
             TABLE.validate_metadata(&bytes[..12], 1, 48),
-            Err(CountedBoundaryError::InvalidDirectoryClosure)
-        );
+            Err(LayoutError::TerminalMismatch { .. })
+        ));
     }
 
     #[test]
     fn alignment_order_terminal_and_availability_are_distinct() {
         assert_eq!(
             TABLE.validate(&carrier(1, &[12, 32], 32), 1),
-            Err(CountedBoundaryError::InvalidBoundary {
+            Err(LayoutError::Unaligned {
                 index: 0,
-                value: 12
+                value: 12,
+                alignment: 16,
             })
         );
         assert_eq!(
             TABLE.validate(&carrier(2, &[16, 16, 32], 32), 2),
-            Err(CountedBoundaryError::NotStrictlyIncreasing {
+            Err(LayoutError::NonMonotonic {
                 index: 1,
-                value: 16
+                previous: 16,
+                current: 16,
             })
         );
-        assert_eq!(
+        assert!(matches!(
             TABLE.validate(&carrier(1, &[16, 16], 32), 1),
-            Err(CountedBoundaryError::InvalidDirectoryClosure)
-        );
+            Err(LayoutError::TerminalMismatch { .. })
+        ));
         assert_eq!(
             TABLE.validate(&[1, 0, 0, 0, 16], 1),
-            Err(CountedBoundaryError::Core(Error::Truncated {
+            Err(LayoutError::Truncated {
                 offset: 4,
                 needed: 8,
                 available: 1
-            }))
+            })
         );
     }
 
@@ -341,17 +339,18 @@ mod tests {
         let bytes = carrier(1, &[16, 24], 32);
         assert_eq!(
             TABLE.validate(&bytes, 1),
-            Err(CountedBoundaryError::InvalidBoundary {
+            Err(LayoutError::Unaligned {
                 index: 1,
-                value: 24
+                value: 24,
+                alignment: 16,
             })
         );
 
         let byte_aligned = CountedBoundaryTable::new(1);
-        assert_eq!(
+        assert!(matches!(
             byte_aligned.validate(&bytes, 1),
-            Err(CountedBoundaryError::InvalidDirectoryClosure)
-        );
+            Err(LayoutError::TerminalMismatch { .. })
+        ));
     }
 
     #[test]
@@ -364,40 +363,72 @@ mod tests {
         carrier: &[u8],
         member_count: usize,
         alignment: u32,
-    ) -> Result<(u64, Vec<u64>, Vec<SourceRange>), CountedBoundaryError> {
-        let boundary_count = member_count
-            .checked_add(1)
-            .ok_or(CountedBoundaryError::BoundaryCountOverflow)?;
-        let boundary_bytes = boundary_count
-            .checked_mul(WORD_BYTES)
-            .ok_or(CountedBoundaryError::DirectoryExtentOverflow)?;
-        let directory_bytes = WORD_BYTES
-            .checked_add(boundary_bytes)
-            .ok_or(CountedBoundaryError::DirectoryExtentOverflow)?;
+    ) -> Result<(u64, Vec<u64>, Vec<SourceRange>), LayoutError> {
+        let boundary_count = member_count.checked_add(1).ok_or(LayoutError::Overflow {
+            what: "boundary_count",
+        })?;
+        let boundary_bytes =
+            boundary_count
+                .checked_mul(WORD_BYTES)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
+        let directory_bytes =
+            WORD_BYTES
+                .checked_add(boundary_bytes)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
         let table = formatkit_core::bytes_at(carrier, WORD_BYTES, boundary_bytes)?;
 
         let mut boundaries = Vec::with_capacity(boundary_count);
         for (index, word) in table.chunks_exact(WORD_BYTES).enumerate() {
             let value = u32::from_le_bytes(word.try_into().unwrap());
-            if !value.is_multiple_of(alignment) || value as u64 > carrier.len() as u64 {
-                return Err(CountedBoundaryError::InvalidBoundary { index, value });
+            if !value.is_multiple_of(alignment) {
+                return Err(LayoutError::Unaligned {
+                    index,
+                    value: u64::from(value),
+                    alignment: u64::from(alignment),
+                });
+            }
+            if u64::from(value) > carrier.len() as u64 {
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset: u64::from(value),
+                    size: 0,
+                    data_len: carrier.len() as u64,
+                });
             }
             boundaries.push(u64::from(value));
         }
         let first_boundary = boundaries[0] as usize;
-        if first_boundary < directory_bytes
-            || boundaries.last().copied() != Some(carrier.len() as u64)
-            || carrier[directory_bytes..first_boundary]
-                .iter()
-                .any(|&byte| byte != 0)
+        if first_boundary < directory_bytes {
+            return Err(LayoutError::TerminalMismatch {
+                expected: directory_bytes as u64,
+                actual: boundaries[0],
+            });
+        }
+        if boundaries.last().copied() != Some(carrier.len() as u64) {
+            return Err(LayoutError::TerminalMismatch {
+                expected: carrier.len() as u64,
+                actual: boundaries.last().copied().unwrap_or(0),
+            });
+        }
+        if carrier[directory_bytes..first_boundary]
+            .iter()
+            .any(|&byte| byte != 0)
         {
-            return Err(CountedBoundaryError::InvalidDirectoryClosure);
+            return Err(LayoutError::TerminalMismatch {
+                expected: carrier.len() as u64,
+                actual: boundaries[0],
+            });
         }
         for (prior_index, pair) in boundaries.windows(2).enumerate() {
             if pair[1] <= pair[0] {
-                return Err(CountedBoundaryError::NotStrictlyIncreasing {
+                return Err(LayoutError::NonMonotonic {
                     index: prior_index + 1,
-                    value: pair[1] as u32,
+                    previous: pair[0],
+                    current: pair[1],
                 });
             }
         }

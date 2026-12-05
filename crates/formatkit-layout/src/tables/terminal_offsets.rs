@@ -6,40 +6,9 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{Error, SourceRange};
+use formatkit_core::SourceRange;
 
-/// Failure while decoding the terminal-offset-table language.
-#[derive(Debug, PartialEq, Eq)]
-pub enum TerminalOffsetError {
-    /// A checked primitive read failed.
-    Core(Error),
-    /// The first word was not a bounded complete table byte length.
-    InvalidTableLength,
-    /// The resident table slice does not contain its complete declaration.
-    TableUnavailable {
-        /// Offset at which the missing suffix would begin.
-        offset: usize,
-        /// Number of additional bytes required.
-        needed: usize,
-        /// Number of bytes available after `offset`.
-        available: usize,
-    },
-    /// An offset was unaligned, descending, before the table, or after EOF.
-    InvalidOffset {
-        /// Zero-based position of the invalid offset word.
-        index: usize,
-    },
-    /// The first offset did not equal the declared table byte length.
-    FirstOffsetMismatch,
-    /// The final offset did not equal carrier EOF.
-    TerminalOffsetMismatch,
-}
-
-impl From<Error> for TerminalOffsetError {
-    fn from(error: Error) -> Self {
-        Self::Core(error)
-    }
-}
+use crate::spec::LayoutError;
 
 /// A little-endian terminal-offset table with an owner-supplied slot ceiling.
 ///
@@ -75,17 +44,17 @@ impl TerminalOffsetTable {
     }
 
     /// Validate and return the encoded table byte length relative to a carrier.
-    pub fn declared_table_bytes(
-        self,
-        prefix: &[u8],
-        source_len: u64,
-    ) -> Result<u64, TerminalOffsetError> {
+    pub fn declared_table_bytes(self, prefix: &[u8], source_len: u64) -> Result<u64, LayoutError> {
         let table_bytes = u64::from(formatkit_core::u32_at(prefix, 0)?);
         if !(8..=u64::from(self.max_table_bytes)).contains(&table_bytes)
             || !table_bytes.is_multiple_of(4)
             || table_bytes > source_len
         {
-            return Err(TerminalOffsetError::InvalidTableLength);
+            return Err(LayoutError::InvalidTableEnd {
+                first_offset: table_bytes,
+                table_offset: 0,
+                stride: 4,
+            });
         }
         Ok(table_bytes)
     }
@@ -95,11 +64,11 @@ impl TerminalOffsetTable {
         self,
         table: &[u8],
         source_len: u64,
-    ) -> Result<ValidatedTerminalOffsets, TerminalOffsetError> {
+    ) -> Result<ValidatedTerminalOffsets, LayoutError> {
         let table_bytes = self.declared_table_bytes(table, source_len)?;
         let table_len = table_bytes as usize;
         if table.len() < table_len {
-            return Err(TerminalOffsetError::TableUnavailable {
+            return Err(LayoutError::Truncated {
                 offset: table.len(),
                 needed: table_len - table.len(),
                 available: 0,
@@ -111,18 +80,36 @@ impl TerminalOffsetTable {
         let mut previous = table_bytes;
         for index in 1..word_count {
             let offset = u64::from(formatkit_core::u32_at(table, index * 4)?);
-            if !offset.is_multiple_of(4)
-                || offset < table_bytes
-                || offset > source_len
-                || offset < previous
-            {
-                return Err(TerminalOffsetError::InvalidOffset { index });
+            if !offset.is_multiple_of(4) {
+                return Err(LayoutError::Unaligned {
+                    index,
+                    value: offset,
+                    alignment: 4,
+                });
+            }
+            if offset < table_bytes || offset > source_len {
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset,
+                    size: 0,
+                    data_len: source_len,
+                });
+            }
+            if offset < previous {
+                return Err(LayoutError::NonMonotonic {
+                    index,
+                    previous,
+                    current: offset,
+                });
             }
             ranges.push(SourceRange::new(previous, offset - previous));
             previous = offset;
         }
         if previous != source_len {
-            return Err(TerminalOffsetError::TerminalOffsetMismatch);
+            return Err(LayoutError::TerminalMismatch {
+                expected: source_len,
+                actual: previous,
+            });
         }
         Ok(ValidatedTerminalOffsets {
             table_bytes,
@@ -171,20 +158,21 @@ mod tests {
             .collect()
     }
 
-    fn frozen(
-        table: &[u8],
-        source_len: u64,
-    ) -> Result<(u64, Vec<SourceRange>), TerminalOffsetError> {
+    fn frozen(table: &[u8], source_len: u64) -> Result<(u64, Vec<SourceRange>), LayoutError> {
         let table_bytes = u64::from(formatkit_core::u32_at(table, 0)?);
         if !(8..=20).contains(&table_bytes)
             || !table_bytes.is_multiple_of(4)
             || table_bytes > source_len
         {
-            return Err(TerminalOffsetError::InvalidTableLength);
+            return Err(LayoutError::InvalidTableEnd {
+                first_offset: table_bytes,
+                table_offset: 0,
+                stride: 4,
+            });
         }
         let table_len = table_bytes as usize;
         if table.len() < table_len {
-            return Err(TerminalOffsetError::TableUnavailable {
+            return Err(LayoutError::Truncated {
                 offset: table.len(),
                 needed: table_len - table.len(),
                 available: 0,
@@ -194,20 +182,37 @@ mod tests {
         let mut offsets = Vec::with_capacity(word_count);
         for index in 0..word_count {
             let offset = u64::from(formatkit_core::u32_at(table, index * 4)?);
-            if !offset.is_multiple_of(4)
-                || offset < table_bytes
-                || offset > source_len
-                || offsets.last().is_some_and(|&prior| offset < prior)
-            {
-                return Err(TerminalOffsetError::InvalidOffset { index });
+            if !offset.is_multiple_of(4) {
+                return Err(LayoutError::Unaligned {
+                    index,
+                    value: offset,
+                    alignment: 4,
+                });
+            }
+            if offset < table_bytes || offset > source_len {
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset,
+                    size: 0,
+                    data_len: source_len,
+                });
+            }
+            if let Some(&prior) = offsets.last() {
+                if offset < prior {
+                    return Err(LayoutError::NonMonotonic {
+                        index,
+                        previous: prior,
+                        current: offset,
+                    });
+                }
             }
             offsets.push(offset);
         }
-        if offsets[0] != table_bytes {
-            return Err(TerminalOffsetError::FirstOffsetMismatch);
-        }
         if offsets[word_count - 1] != source_len {
-            return Err(TerminalOffsetError::TerminalOffsetMismatch);
+            return Err(LayoutError::TerminalMismatch {
+                expected: source_len,
+                actual: offsets[word_count - 1],
+            });
         }
         Ok((
             table_bytes,
@@ -243,15 +248,27 @@ mod tests {
     fn distinct_closure_rules_remain_distinct() {
         assert_eq!(
             TABLE.validate(&words(&[8, 12]), 16),
-            Err(TerminalOffsetError::TerminalOffsetMismatch)
+            Err(LayoutError::TerminalMismatch {
+                expected: 16,
+                actual: 12,
+            })
         );
         assert_eq!(
             TABLE.validate(&words(&[8, 20]), 16),
-            Err(TerminalOffsetError::InvalidOffset { index: 1 })
+            Err(LayoutError::OutOfBounds {
+                index: 1,
+                offset: 20,
+                size: 0,
+                data_len: 16,
+            })
         );
         assert_eq!(
             TABLE.validate(&words(&[12, 16, 12]), 16),
-            Err(TerminalOffsetError::InvalidOffset { index: 2 })
+            Err(LayoutError::NonMonotonic {
+                index: 2,
+                previous: 16,
+                current: 12,
+            })
         );
     }
 
@@ -259,17 +276,17 @@ mod tests {
     fn table_declaration_and_resident_availability_are_distinct() {
         assert!(matches!(
             TABLE.declared_table_bytes(&[], 20),
-            Err(TerminalOffsetError::Core(Error::Truncated { .. }))
+            Err(LayoutError::Truncated { .. })
         ));
         for value in [0, 4, 9, 24] {
-            assert_eq!(
+            assert!(matches!(
                 TABLE.declared_table_bytes(&words(&[value]), 24),
-                Err(TerminalOffsetError::InvalidTableLength)
-            );
+                Err(LayoutError::InvalidTableEnd { .. })
+            ));
         }
         assert_eq!(
             TABLE.validate(&words(&[12, 16]), 20),
-            Err(TerminalOffsetError::TableUnavailable {
+            Err(LayoutError::Truncated {
                 offset: 8,
                 needed: 4,
                 available: 0,

@@ -7,6 +7,8 @@
 //! Setup is measured separately from reads. Allocation instrumentation is
 //! process-global; this executable deliberately performs single-threaded work.
 
+#![allow(deprecated)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};

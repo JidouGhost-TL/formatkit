@@ -1,13 +1,11 @@
-//! A small glTF 2.0 document builder that emits a binary `.glb` container or
-//! split `.gltf` + `.bin` + texture files.
+//! A checked, handle-typed declarative glTF 2.0 document builder that emits a
+//! binary `.glb` container or split `.gltf` + `.bin` + texture files.
 //!
-//! The builder accumulates one binary buffer (accessor data plus optional
-//! embedded image payloads) and the JSON arrays that index into it — buffer
-//! views, accessors, meshes, materials, textures, images, samplers, skins,
-//! nodes, and animations. [`GltfBuilder::try_finish_glb`] (and its infallible
-//! convenience wrapper [`GltfBuilder::finish_glb`]) wraps the JSON and the
-//! buffer into the two-chunk GLB layout; [`GltfBuilder::finish_split`] emits
-//! external `.bin` and image files.
+//! The builder incrementally appends accessor payloads into one binary buffer
+//! (avoiding duplicate vertex/animation arrays in memory) while staging
+//! embedded image payloads separately so [`GltfBuilder::finish_split`] writes
+//! zero dead image bytes into `.bin` and [`GltfBuilder::try_finish_glb`]
+//! embeds them cleanly into the GLB binary chunk.
 //!
 //! All accessor data is 4-byte-scalar (`f32` / `u32`, or packed `u16x4`) and
 //! every buffer view starts at a 4-byte-aligned buffer offset, so accessor
@@ -22,10 +20,12 @@ mod mesh;
 mod scene;
 mod serialize;
 
-pub use animation::push_animation_channel;
+pub use animation::{Animation, AnimationChannel, AnimationTarget, Interpolation};
+pub use material::{AlphaMode, MagFilter, Material, MinFilter, Sampler, WrapMode};
+pub use mesh::{Mesh, MeshPrimitive, MorphTarget, PrimitiveMode, VertexColors};
+pub use scene::{Node, NodeTransform, Skin};
 pub use serialize::GltfSplitOutput;
 
-use crate::collections::HashMap;
 use crate::json::Json;
 use core::fmt;
 
@@ -43,91 +43,61 @@ const IDENTITY_MATRIX: [f32; 16] = [
 const ARRAY_BUFFER: u64 = 34962;
 const ELEMENT_ARRAY_BUFFER: u64 = 34963;
 
-/// One mesh primitive to emit: a material plus per-vertex attribute arrays and
-/// a triangle index list. `normals` may be empty if omitted; `uvs`, `colors`,
-/// `joints`, and `weights` are optional.
-pub struct Prim {
-    /// Material index in [`GltfBuilder`].
-    pub material: usize,
-    /// Per-vertex 3D positions (`POSITION`).
-    pub positions: Vec<[f32; 3]>,
-    /// Per-vertex normals (`NORMAL`); omitted when empty.
-    pub normals: Vec<[f32; 3]>,
-    /// Optional per-vertex UV coordinates (`TEXCOORD_0`).
-    pub uvs: Option<Vec<[f32; 2]>>,
-    /// Optional per-vertex RGBA colors (`COLOR_0`).
-    pub colors: Option<Vec<[f32; 4]>>,
-    /// Skin joint indices per vertex (`JOINTS_0`), 4 per vertex.
-    pub joints: Option<Vec<[u16; 4]>>,
-    /// Skin weights per vertex (`WEIGHTS_0`), aligned with `joints`.
-    pub weights: Option<Vec<[f32; 4]>>,
-    /// Triangle vertex indices (`mode = 4`, `TRIANGLES`).
-    pub indices: Vec<u32>,
+macro_rules! define_id {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub(crate) usize);
+
+        impl $name {
+            /// Return the zero-based glTF array index for this handle.
+            #[inline]
+            #[must_use]
+            pub const fn index(self) -> usize {
+                self.0
+            }
+        }
+    };
 }
 
-/// Additional glTF attributes passed via [`GltfBuilder::add_mesh_with_extras`].
-#[derive(Debug, Default)]
-pub struct PrimExtras {
-    /// Skin joint indices five through eight (`JOINTS_1`).
-    pub joints_1: Option<Vec<[u16; 4]>>,
-    /// Skin weights five through eight (`WEIGHTS_1`).
-    pub weights_1: Option<Vec<[f32; 4]>>,
-    /// Per-primitive morph targets. Values are deltas, as required by glTF.
-    pub morph_targets: Vec<MorphTarget>,
-}
+define_id!(MeshId, "Typed handle to a mesh in [`GltfBuilder`].");
+define_id!(MaterialId, "Typed handle to a material in [`GltfBuilder`].");
+define_id!(NodeId, "Typed handle to a scene node in [`GltfBuilder`].");
+define_id!(TextureId, "Typed handle to a texture in [`GltfBuilder`].");
+define_id!(ImageId, "Typed handle to an image in [`GltfBuilder`].");
+define_id!(
+    SamplerId,
+    "Typed handle to a texture sampler in [`GltfBuilder`]."
+);
+define_id!(SkinId, "Typed handle to a skin in [`GltfBuilder`].");
 
-/// One glTF morph target. At least one of `positions` or `normals` must be
-/// present, and each present array must match the primitive's vertex count.
-#[derive(Debug, Default)]
-pub struct MorphTarget {
-    /// Per-vertex position deltas (`POSITION`).
-    pub positions: Option<Vec<[f32; 3]>>,
-    /// Per-vertex normal deltas (`NORMAL`).
-    pub normals: Option<Vec<[f32; 3]>>,
-}
-
-/// The alpha behavior of a glTF material.
+/// Typed handle to a keyframe-times accessor (`SCALAR` float) in [`GltfBuilder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AlphaMode {
-    /// Fully opaque (`"OPAQUE"`).
-    Opaque,
-    /// Alpha-tested cutout (`"MASK"`), using [`MaterialOptions::alpha_cutoff`].
-    Mask,
-    /// Alpha-blended translucency (`"BLEND"`).
-    Blend,
+pub struct TimesId {
+    pub(crate) accessor: usize,
+    pub(crate) count: usize,
 }
 
-impl AlphaMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Opaque => "OPAQUE",
-            Self::Mask => "MASK",
-            Self::Blend => "BLEND",
-        }
+impl TimesId {
+    /// Return the underlying glTF accessor index.
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.accessor
     }
-}
 
-/// Render state which has a direct glTF material representation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MaterialOptions {
-    /// Disable back-face culling when true.
-    pub double_sided: bool,
-    /// Alpha mode (`OPAQUE`, `MASK`, or `BLEND`).
-    pub alpha_mode: AlphaMode,
-    /// Alpha threshold for [`AlphaMode::Mask`]. Ignored for other modes.
-    pub alpha_cutoff: f32,
-    /// Emit `KHR_materials_unlit` on this material when true.
-    pub unlit: bool,
-}
+    /// Return the number of keyframes in this times accessor.
+    #[inline]
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.count
+    }
 
-impl Default for MaterialOptions {
-    fn default() -> Self {
-        Self {
-            double_sided: false,
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            unlit: false,
-        }
+    /// Always `false` because glTF animation input accessors are non-empty.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.count == 0
     }
 }
 
@@ -163,19 +133,26 @@ pub enum GltfError {
         /// Target count of the mismatched primitive.
         actual: usize,
     },
-    /// A triangle index referenced a vertex past the end of `positions`.
+    /// A primitive index referenced a vertex past the end of `positions`.
     IndexOutOfBounds {
         /// Offending index value.
         index: u32,
         /// Number of vertices in the primitive.
         vertex_count: usize,
     },
-    /// An animation channel targeted a node index that does not exist.
-    NodeOutOfBounds(usize),
+    /// A handle referenced an entity that does not exist in this builder.
+    InvalidHandle {
+        /// Entity kind (e.g. `"node"`, `"material"`, `"mesh"`).
+        kind: &'static str,
+        /// Out-of-range index.
+        index: usize,
+    },
     /// An animation channel targeted a node that uses a non-identity `matrix`.
     AnimatedNodeHasMatrix(usize),
     /// A rotation quaternion was not unit length.
     NonUnitQuaternion,
+    /// Adding a parent-child edge would create a cycle in the node hierarchy.
+    CyclicHierarchy,
     /// Encoding an embedded image (e.g. PNG) failed.
     ImageEncode(String),
 }
@@ -192,7 +169,7 @@ impl fmt::Display for GltfError {
                 actual,
             } => write!(
                 out,
-                "{attribute} has {actual} values but the primitive has {expected} vertices"
+                "{attribute} has {actual} values but expected {expected}"
             ),
             Self::MissingPairedAttribute(name) => {
                 write!(out, "{name} must be provided with its paired attribute")
@@ -212,11 +189,14 @@ impl fmt::Display for GltfError {
                 out,
                 "index {index} is outside the primitive's {vertex_count} vertices"
             ),
-            Self::NodeOutOfBounds(node) => write!(out, "animation node {node} does not exist"),
+            Self::InvalidHandle { kind, index } => {
+                write!(out, "{kind} handle index {index} does not exist")
+            }
             Self::AnimatedNodeHasMatrix(node) => {
                 write!(out, "animation node {node} has a non-TRS matrix transform")
             }
             Self::NonUnitQuaternion => write!(out, "rotation contains a non-unit quaternion"),
+            Self::CyclicHierarchy => write!(out, "node hierarchy contains a cycle"),
             Self::ImageEncode(msg) => write!(out, "image encoding failed: {msg}"),
         }
     }
@@ -224,39 +204,18 @@ impl fmt::Display for GltfError {
 
 impl core::error::Error for GltfError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrsPath {
-    Translation,
-    Rotation,
-    Scale,
-}
-
-impl TrsPath {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Translation => "translation",
-            Self::Rotation => "rotation",
-            Self::Scale => "scale",
-        }
-    }
-}
-
 struct NodeData {
     name: Option<String>,
-    matrix: Option<[f32; 16]>,
-    translation: Option<[f32; 3]>,
-    rotation: Option<[f32; 4]>,
-    scale: Option<[f32; 3]>,
-    mesh: Option<usize>,
-    skin: Option<usize>,
-    children: Vec<usize>,
+    transform: NodeTransform,
+    mesh: Option<MeshId>,
+    skin: Option<SkinId>,
+    children: Vec<NodeId>,
 }
 
 enum ImageRecord {
     Embedded {
-        offset: usize,
-        len: usize,
         mime_type: String,
+        bytes: Vec<u8>,
     },
     External {
         uri: String,
@@ -272,9 +231,10 @@ pub struct GltfBuilder {
     buffer: Vec<u8>,
     buffer_views: Vec<Json>,
     accessors: Vec<Json>,
+    times_accessors: Vec<(usize, usize)>,
     meshes: Vec<Json>,
+    mesh_morph_targets: Vec<usize>,
     materials: Vec<Json>,
-    images: Vec<Json>,
     image_records: Vec<ImageRecord>,
     textures: Vec<Json>,
     samplers: Vec<Json>,
@@ -282,33 +242,6 @@ pub struct GltfBuilder {
     animations: Vec<Json>,
     skins: Vec<Json>,
     uses_unlit: bool,
-    solid_material: Option<usize>,
-    #[cfg(feature = "png")]
-    texture_material: HashMap<(u16, u16), usize>,
-    configured_solid_material: HashMap<MaterialKey, usize>,
-    #[cfg(feature = "png")]
-    configured_texture_material: HashMap<(u16, u16, MaterialKey), usize>,
-    #[cfg(feature = "png")]
-    sampler: Option<usize>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct MaterialKey {
-    double_sided: bool,
-    alpha_mode: AlphaMode,
-    alpha_cutoff_bits: u32,
-    unlit: bool,
-}
-
-impl From<MaterialOptions> for MaterialKey {
-    fn from(options: MaterialOptions) -> Self {
-        Self {
-            double_sided: options.double_sided,
-            alpha_mode: options.alpha_mode,
-            alpha_cutoff_bits: options.alpha_cutoff.to_bits(),
-            unlit: options.unlit,
-        }
-    }
 }
 
 impl GltfBuilder {

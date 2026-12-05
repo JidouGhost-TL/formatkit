@@ -4,6 +4,8 @@
 //! module owns only role resolution, source verification, bounded index I/O,
 //! and construction of the content-backed namespace.
 
+#![allow(deprecated)]
+
 use crate::prelude::*;
 
 use formatkit_core::NamespaceEntry as Entry;

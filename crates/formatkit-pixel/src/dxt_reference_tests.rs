@@ -84,12 +84,12 @@ fn dxt_color_interpolants_never_leave_the_endpoint_range() {
 /// picture.
 #[test]
 fn rgb565_reads_red_from_the_high_bits() {
-    assert_eq!(rgb565_to_rgba(0xf800), [255, 0, 0, 255]);
-    assert_eq!(rgb565_to_rgba(0x07e0), [0, 255, 0, 255]);
-    assert_eq!(rgb565_to_rgba(0x001f), [0, 0, 255, 255]);
-    // The other helper is the mirror image; if these ever agree, one of them
+    assert_eq!(Pixel16Format::Rgb565.decode(0xf800), [255, 0, 0, 255]);
+    assert_eq!(Pixel16Format::Rgb565.decode(0x07e0), [0, 255, 0, 255]);
+    assert_eq!(Pixel16Format::Rgb565.decode(0x001f), [0, 0, 255, 255]);
+    // Bgr565 is the mirror image; if these ever agree, one of them
     // has changed channel order.
-    assert_eq!(crate::rgba5650_to_rgba(0xf800), [0, 0, 255, 255]);
+    assert_eq!(Pixel16Format::Bgr565.decode(0xf800), [0, 0, 255, 255]);
 }
 
 /// Channel expansion is bit replication at every width, and full scale

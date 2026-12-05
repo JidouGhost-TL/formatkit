@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 mod detection;
 mod fixtures;
 mod namespace;

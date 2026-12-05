@@ -18,7 +18,7 @@
 //! caller.
 //!
 //! ```
-//! use formatkit_codec::smf::{write_smf, SmfDivision, SmfEvent, SmfFormat, SmfTrack, SmfWriteOptions};
+//! use formatkit_audio::smf::{write_smf, SmfDivision, SmfEvent, SmfFormat, SmfTrack, SmfWriteOptions};
 //!
 //! let mut track = SmfTrack::new();
 //! track.push(0, SmfEvent::track_name("lead"));
@@ -686,7 +686,29 @@ pub struct SmfFile {
     pub tracks: Vec<SmfTrack>,
 }
 
-/// Parse a complete Standard MIDI File into its header and decoded tracks.
+/// Explicit resource limits for [`read_smf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmfLimits {
+    /// Maximum number of `MTrk` tracks permitted.
+    pub max_tracks: usize,
+    /// Maximum number of events permitted in a single track.
+    pub max_events_per_track: usize,
+    /// Maximum cumulative number of events permitted across all tracks.
+    pub max_total_events: usize,
+}
+
+impl Default for SmfLimits {
+    fn default() -> Self {
+        Self {
+            max_tracks: 1_024,
+            max_events_per_track: 1_000_000,
+            max_total_events: 4_000_000,
+        }
+    }
+}
+
+/// Parse a complete Standard MIDI File into its header and decoded tracks
+/// under explicit [`SmfLimits`].
 ///
 /// Enforces strict SMF 1.0 framing:
 /// - `MThd` chunk with length `>= 6`, valid format (`0..=2`), valid division,
@@ -697,7 +719,7 @@ pub struct SmfFile {
 ///   meta and SysEx events, 7-bit channel data bytes, fixed lengths for
 ///   standard meta events, and an End of Track (`FF 2F 00`) terminating every
 ///   track with no trailing bytes.
-pub fn read_smf(bytes: &[u8]) -> Result<SmfFile> {
+pub fn read_smf(bytes: &[u8], limits: &SmfLimits) -> Result<SmfFile> {
     if bytes.len() < 14 {
         return Err(Error::Truncated {
             offset: 0,
@@ -756,11 +778,19 @@ pub fn read_smf(bytes: &[u8]) -> Result<SmfFile> {
             value: u64::from(declared_tracks),
         });
     }
+    if usize::from(declared_tracks) > limits.max_tracks {
+        return Err(Error::ResourceLimit {
+            resource: "SMF track count",
+            requested: u64::from(declared_tracks),
+            limit: limits.max_tracks as u64,
+        });
+    }
     let raw_division = u16::from_be_bytes([bytes[12], bytes[13]]);
     let division = SmfDivision::from_word(raw_division)?;
 
     let mut tracks =
         Vec::with_capacity(usize::from(declared_tracks).min((bytes.len() - chunks_start) / 8));
+    let mut total_events = 0usize;
     let mut pos = chunks_start;
     while pos < bytes.len() {
         if bytes.len() - pos < 8 {
@@ -783,9 +813,18 @@ pub fn read_smf(bytes: &[u8]) -> Result<SmfFile> {
             });
         }
         if tag == b"MTrk" {
+            if tracks.len() >= limits.max_tracks {
+                return Err(Error::ResourceLimit {
+                    resource: "SMF track count",
+                    requested: (tracks.len() + 1) as u64,
+                    limit: limits.max_tracks as u64,
+                });
+            }
             tracks.push(parse_track(
                 &bytes[payload_start..payload_end],
                 payload_start,
+                limits,
+                &mut total_events,
             )?);
         }
         pos = payload_end;
@@ -826,7 +865,12 @@ fn check_data_bytes(slice: &[u8], offset: usize) -> Result<()> {
     Ok(())
 }
 
-fn parse_track(body: &[u8], base_offset: usize) -> Result<SmfTrack> {
+fn parse_track(
+    body: &[u8],
+    base_offset: usize,
+    limits: &SmfLimits,
+    total_events: &mut usize,
+) -> Result<SmfTrack> {
     let mut track = SmfTrack::new();
     let mut pos = 0usize;
     let mut tick = 0u64;
@@ -1075,6 +1119,21 @@ fn parse_track(body: &[u8], base_offset: usize) -> Result<SmfTrack> {
             }
         };
 
+        if track.events.len() >= limits.max_events_per_track {
+            return Err(Error::ResourceLimit {
+                resource: "SMF events per track",
+                requested: (track.events.len() + 1) as u64,
+                limit: limits.max_events_per_track as u64,
+            });
+        }
+        if *total_events >= limits.max_total_events {
+            return Err(Error::ResourceLimit {
+                resource: "SMF total events",
+                requested: (*total_events + 1) as u64,
+                limit: limits.max_total_events as u64,
+            });
+        }
+        *total_events += 1;
         track.push(tick, event);
     }
 
@@ -1497,7 +1556,7 @@ mod tests {
             },
         )
         .unwrap();
-        let parsed = read_smf(&bytes).unwrap();
+        let parsed = read_smf(&bytes, &SmfLimits::default()).unwrap();
         assert_eq!(parsed.format, SmfFormat::MultiTrack);
         assert_eq!(parsed.division, SmfDivision::TicksPerQuarter(480));
         assert_eq!(parsed.tracks, vec![conductor, channel.clone()]);
@@ -1514,10 +1573,81 @@ mod tests {
             &SmfWriteOptions::default(),
         )
         .unwrap();
-        let parsed0 = read_smf(&bytes0).unwrap();
+        let parsed0 = read_smf(&bytes0, &SmfLimits::default()).unwrap();
         assert_eq!(parsed0.format, SmfFormat::SingleTrack);
         assert_eq!(parsed0.division, div);
         assert_eq!(parsed0.tracks, vec![channel]);
+    }
+
+    #[test]
+    fn read_smf_enforces_limits() {
+        let mut t1 = SmfTrack::new();
+        t1.push(0, SmfEvent::tempo_bpm(120).unwrap());
+        t1.push(
+            0,
+            SmfEvent::NoteOn {
+                channel: 0,
+                key: 60,
+                velocity: 100,
+            },
+        );
+        let mut t2 = SmfTrack::new();
+        t2.push(
+            0,
+            SmfEvent::NoteOn {
+                channel: 1,
+                key: 64,
+                velocity: 90,
+            },
+        );
+        let bytes = write_smf(
+            SmfFormat::MultiTrack,
+            SmfDivision::TicksPerQuarter(480),
+            &[t1, t2],
+            &SmfWriteOptions::default(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            read_smf(
+                &bytes,
+                &SmfLimits {
+                    max_tracks: 1,
+                    ..SmfLimits::default()
+                }
+            ),
+            Err(Error::ResourceLimit {
+                resource: "SMF track count",
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_smf(
+                &bytes,
+                &SmfLimits {
+                    max_events_per_track: 1,
+                    ..SmfLimits::default()
+                }
+            ),
+            Err(Error::ResourceLimit {
+                resource: "SMF events per track",
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_smf(
+                &bytes,
+                &SmfLimits {
+                    max_total_events: 2,
+                    ..SmfLimits::default()
+                }
+            ),
+            Err(Error::ResourceLimit {
+                resource: "SMF total events",
+                ..
+            })
+        ));
+        assert!(read_smf(&bytes, &SmfLimits::default()).is_ok());
     }
 
     #[test]
@@ -1539,20 +1669,21 @@ mod tests {
             &SmfWriteOptions::default(),
         )
         .unwrap();
+        let limits = SmfLimits::default();
 
         // Truncated header / bad magic.
         assert!(matches!(
-            read_smf(&valid[..10]),
+            read_smf(&valid[..10], &limits),
             Err(Error::Truncated { .. })
         ));
         assert!(matches!(
-            read_smf(b"NOPE\0\0\0\x06\0\0\0\x01\0\x30"),
+            read_smf(b"NOPE\0\0\0\x06\0\0\0\x01\0\x30", &limits),
             Err(Error::BadMagic { .. })
         ));
 
         // Truncated track.
         assert!(matches!(
-            read_smf(&valid[..valid.len() - 2]),
+            read_smf(&valid[..valid.len() - 2], &limits),
             Err(Error::Truncated { .. })
         ));
 
@@ -1560,7 +1691,7 @@ mod tests {
         let mut no_eot = valid[..valid.len() - 4].to_vec();
         let new_len = (no_eot.len() - 22) as u32;
         no_eot[18..22].copy_from_slice(&new_len.to_be_bytes());
-        assert!(read_smf(&no_eot).is_err());
+        assert!(read_smf(&no_eot, &limits).is_err());
 
         // Running status after meta event (no active channel status).
         let mut bad_rs = valid.clone();
@@ -1568,13 +1699,13 @@ mod tests {
         bad_rs.remove(note_pos);
         let rs_len = (bad_rs.len() - 22) as u32;
         bad_rs[18..22].copy_from_slice(&rs_len.to_be_bytes());
-        assert!(read_smf(&bad_rs).is_err());
+        assert!(read_smf(&bad_rs, &limits).is_err());
 
         // High bit set in channel data byte.
         let mut bad_data = valid.clone();
         let note_pos = bad_data.iter().position(|&b| b == 0x90).unwrap();
         bad_data[note_pos + 1] = 0x80;
-        assert!(read_smf(&bad_data).is_err());
+        assert!(read_smf(&bad_data, &limits).is_err());
 
         // Trailing bytes after End of Track inside declared track length.
         let mut trailing_in_track = valid.clone();
@@ -1582,7 +1713,7 @@ mod tests {
         let tr_len = (trailing_in_track.len() - 22) as u32;
         trailing_in_track[18..22].copy_from_slice(&tr_len.to_be_bytes());
         assert!(matches!(
-            read_smf(&trailing_in_track),
+            read_smf(&trailing_in_track, &limits),
             Err(Error::Trailing(_))
         ));
     }

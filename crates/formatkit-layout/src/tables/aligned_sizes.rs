@@ -6,22 +6,8 @@
 //! padding contents, metadata overlap, final-tail policy, and diagnostics.
 
 use crate::checked_align_up_u64;
+use crate::spec::LayoutError;
 use formatkit_core::SourceRange;
-
-/// Failure while deriving an aligned size chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlignedSizeError {
-    /// Adding one decoded size overflowed the source coordinate.
-    LogicalEndOverflow {
-        /// Zero-based position of the size whose logical end overflowed.
-        index: usize,
-    },
-    /// Aligning a logical end to obtain the following start overflowed.
-    NextStartOverflow {
-        /// Zero-based position of the size preceding the failed start.
-        index: usize,
-    },
-}
 
 /// The placement relationship for a sequence of decoded member sizes.
 ///
@@ -66,7 +52,7 @@ impl AlignedSizeChain {
     /// Empty and zero-size sequences are representable. This method does not
     /// compare any derived range with a carrier length and does not require the
     /// final logical end or its aligned successor to equal anything.
-    pub fn derive<'a>(self, sizes: &'a [u64]) -> Result<DerivedAlignedSizes<'a>, AlignedSizeError> {
+    pub fn derive<'a>(self, sizes: &'a [u64]) -> Result<DerivedAlignedSizes<'a>, LayoutError> {
         let mut cursor = self.cursor();
         for &size in sizes {
             cursor.push(size)?;
@@ -95,16 +81,19 @@ pub struct AlignedSizeCursor {
 
 impl AlignedSizeCursor {
     /// Derive one logical extent and advance the chain.
-    pub fn push(&mut self, size: u64) -> Result<AlignedSizeExtent, AlignedSizeError> {
+    pub fn push(&mut self, size: u64) -> Result<AlignedSizeExtent, LayoutError> {
         let index = self.next_index;
         let start = match self.previous_end {
-            Some(previous_end) => checked_align_up_u64(previous_end, self.alignment)
-                .ok_or(AlignedSizeError::NextStartOverflow { index: index - 1 })?,
+            Some(previous_end) => {
+                checked_align_up_u64(previous_end, self.alignment).ok_or(LayoutError::Overflow {
+                    what: "aligned_next_start",
+                })?
+            }
             None => self.first_offset,
         };
-        let end = start
-            .checked_add(size)
-            .ok_or(AlignedSizeError::LogicalEndOverflow { index })?;
+        let end = start.checked_add(size).ok_or(LayoutError::Overflow {
+            what: "aligned_logical_end",
+        })?;
         self.previous_end = Some(end);
         self.next_index += 1;
         Ok(AlignedSizeExtent {
@@ -212,11 +201,15 @@ mod tests {
 
         assert_eq!(
             AlignedSizeChain::new(0, 8).derive(&[u64::MAX, 0]),
-            Err(AlignedSizeError::NextStartOverflow { index: 0 })
+            Err(LayoutError::Overflow {
+                what: "aligned_next_start"
+            })
         );
         assert_eq!(
             AlignedSizeChain::new(u64::MAX, 1).derive(&[1]),
-            Err(AlignedSizeError::LogicalEndOverflow { index: 0 })
+            Err(LayoutError::Overflow {
+                what: "aligned_logical_end"
+            })
         );
     }
 

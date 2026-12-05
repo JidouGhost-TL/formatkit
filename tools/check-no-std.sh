@@ -21,21 +21,24 @@ cd "$(dirname "$0")/.."
 TARGET=${NO_STD_TARGET:-thumbv7em-none-eabi}
 
 # crate -> space-separated feature sets ("" = no optional features). Features that
-# enable `std` (`formatkit-codec/lzma`, `formatkit/corpus`) are left out.
+# enable `std` (`formatkit-codec/lzma`, `formatkit/lzma`, `formatkit/corpus`) are left out.
 declare -A SETS=(
     [formatkit-core]='"" shift-jis libm shift-jis,libm'
     [formatkit-layout]='""'
     [formatkit-catalog]='""'
     [formatkit-runtime]='""'
     [formatkit-pixel]='""'
-    [formatkit-codec]='"" dds'
+    [formatkit-codec]='"" deflate'
+    [formatkit-image]='"" png png,deflate gif pcx tga dds png,gif,pcx,tga,dds,deflate'
+    [formatkit-audio]='"" wav ima-adpcm smf sf2 wav,ima-adpcm,smf,sf2'
     [formatkit-archive]='""'
     [formatkit-patch]='""'
     [formatkit-gltf]='"" png libm png,libm'
-    [formatkit]='"" archive pixel codec patch gltf archive,pixel,codec,patch,gltf'
+    [formatkit]='"" shift-jis archive pixel codec image audio patch gltf image,dds,deflate shift-jis,archive,pixel,codec,image,audio,dds,deflate,patch,gltf'
 )
 ORDER=(formatkit-core formatkit-layout formatkit-catalog formatkit-runtime formatkit-pixel
-    formatkit-codec formatkit-archive formatkit-patch formatkit-gltf formatkit)
+    formatkit-codec formatkit-image formatkit-audio formatkit-archive formatkit-patch
+    formatkit-gltf formatkit)
 
 if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
     echo "error: $TARGET is not installed (rustup target add $TARGET)" >&2

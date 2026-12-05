@@ -31,3 +31,39 @@ pub mod ups;
 #[doc(alias = "varint")]
 #[doc(alias = "leb128")]
 pub mod vli;
+
+/// Supported binary patch formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PatchFormat {
+    /// International Patching System (`PATCH` header).
+    Ips,
+    /// Beat Patching System (`BPS1` header).
+    Bps,
+    /// Universal Patching System (`UPS1` header).
+    Ups,
+}
+
+impl PatchFormat {
+    /// Detect the binary patch format from the leading magic bytes of `bytes`.
+    ///
+    /// # Examples
+    /// ```
+    /// use formatkit_patch::PatchFormat;
+    ///
+    /// assert_eq!(PatchFormat::detect(b"PATCHEOF"), Some(PatchFormat::Ips));
+    /// assert_eq!(PatchFormat::detect(b"BPS1...."), Some(PatchFormat::Bps));
+    /// assert_eq!(PatchFormat::detect(b"UPS1...."), Some(PatchFormat::Ups));
+    /// assert_eq!(PatchFormat::detect(b"NOPE"), None);
+    /// ```
+    pub fn detect(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"PATCH") {
+            Some(Self::Ips)
+        } else if bytes.starts_with(bps::BPS_MAGIC) {
+            Some(Self::Bps)
+        } else if bytes.starts_with(ups::UPS_MAGIC) {
+            Some(Self::Ups)
+        } else {
+            None
+        }
+    }
+}

@@ -24,7 +24,7 @@
 //! originals; callers needing byte-identical output keep the source bytes.
 //!
 //! ```
-//! use formatkit_codec::ima_adpcm::{
+//! use formatkit_audio::ima_adpcm::{
 //!     decode_ima_adpcm_block, encode_ima_adpcm_block, ImaAdpcmState, ImaHeaderSample,
 //!     ImaNibbleOrder,
 //! };

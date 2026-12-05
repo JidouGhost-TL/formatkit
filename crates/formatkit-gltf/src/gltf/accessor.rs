@@ -1,7 +1,7 @@
 use crate::prelude::*;
 
 use super::{
-    f, GltfBuilder, GltfError, ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, FLOAT, UNSIGNED_INT,
+    f, GltfBuilder, GltfError, TimesId, ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, FLOAT, UNSIGNED_INT,
     UNSIGNED_SHORT,
 };
 use crate::json::Json;
@@ -109,6 +109,15 @@ impl GltfBuilder {
         self.add_accessor(view, FLOAT, data.len(), "VEC4", None)
     }
 
+    pub(super) fn add_scalar_f32(&mut self, data: &[f32]) -> usize {
+        let view = self.add_view_with(data.len() * 4, None, |buf| {
+            for &v in data {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
+        self.add_accessor(view, FLOAT, data.len(), "SCALAR", None)
+    }
+
     pub(super) fn add_indices(&mut self, data: &[u32]) -> usize {
         let view = self.add_view_with(data.len() * 4, Some(ELEMENT_ARRAY_BUFFER), |buf| {
             for &i in data {
@@ -118,45 +127,35 @@ impl GltfBuilder {
         self.add_accessor(view, UNSIGNED_INT, data.len(), "SCALAR", None)
     }
 
-    /// A `SCALAR` float accessor with `min`/`max` — the shape an animation
-    /// sampler input (keyframe times) requires.
-    pub fn add_scalar_times(&mut self, times: &[f32]) -> usize {
-        self.try_add_scalar_times(times)
-            .expect("animation times must be finite, non-empty, and increasing")
-    }
-
-    /// Checked form of [`GltfBuilder::add_scalar_times`]. Values are copied as
-    /// their original `f32` bit patterns; no frame-rate conversion or endpoint
-    /// rounding is applied.
-    pub fn try_add_scalar_times(&mut self, times: &[f32]) -> Result<usize, GltfError> {
+    /// Append a checked `SCALAR` float keyframe-times accessor (`min`/`max`
+    /// populated as required by glTF 2.0) and return its [`TimesId`] handle.
+    ///
+    /// Multiple animation channels can share the same [`TimesId`] without
+    /// duplicating keyframe timestamps in the binary buffer.
+    pub fn add_animation_times(&mut self, times: &[f32]) -> Result<TimesId, GltfError> {
         super::animation::validate_times(times)?;
         let view = self.add_view_with(times.len() * 4, None, |buf| {
             for &t in times {
                 buf.extend_from_slice(&t.to_le_bytes());
             }
         });
-        let min = times.iter().cloned().fold(f32::INFINITY, f32::min);
-        let max = times.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        Ok(self.add_accessor(
+        let min = times.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = times.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let accessor = self.add_accessor(
             view,
             FLOAT,
             times.len(),
             "SCALAR",
             Some((vec![min], vec![max])),
-        ))
+        );
+        self.times_accessors.push((accessor, times.len()));
+        Ok(TimesId {
+            accessor,
+            count: times.len(),
+        })
     }
 
-    /// A `VEC3` float accessor for animation sampler output (translation/scale).
-    pub fn add_anim_vec3(&mut self, data: &[[f32; 3]]) -> usize {
-        self.add_vec3(data, None)
-    }
-
-    /// A `VEC4` float accessor for animation sampler output (rotation quats).
-    pub fn add_anim_vec4(&mut self, data: &[[f32; 4]]) -> usize {
-        self.add_vec4(data, None)
-    }
-
-    /// An unsigned-short `VEC4` accessor (`JOINTS_0` skin joint indices).
+    /// An unsigned-short `VEC4` accessor (`JOINTS_0` / `JOINTS_1` skin joint indices).
     pub(super) fn add_u16x4(&mut self, data: &[[u16; 4]]) -> usize {
         let view = self.add_view_with(data.len() * 8, Some(ARRAY_BUFFER), |buf| {
             for v in data {

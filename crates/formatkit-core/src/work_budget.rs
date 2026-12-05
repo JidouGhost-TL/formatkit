@@ -19,6 +19,8 @@
 //! dishonest code, uninstrumented side effects, or a transient swap restored
 //! before a checked call returns.
 
+#![allow(deprecated)]
+
 use crate::prelude::*;
 
 use crate::atomic_u64::AtomicU64;

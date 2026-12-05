@@ -57,8 +57,8 @@ fn plan_offset(
 /// # Example
 /// ```
 /// use formatkit_layout::{
-///     pack_fixed_record_table, parse_fixed_record_table_counted, FixedRecordInput,
-///     FixedRecordTableSpec, IntFieldSpec, PackPolicy, SizeMode, TableTermination,
+///     pack_fixed_record_table, FixedRecordInput, FixedRecordTableSpec, IntFieldSpec, PackPolicy,
+///     SizeMode, TableParseOptions, TableTermination,
 /// };
 ///
 /// const SPEC: FixedRecordTableSpec = FixedRecordTableSpec::new(
@@ -76,7 +76,9 @@ fn plan_offset(
 /// ];
 /// let policy = PackPolicy::TIGHT.with_data_alignment(8);
 /// let packed = pack_fixed_record_table(&SPEC, &policy, &[], &inputs).unwrap();
-/// let entries = parse_fixed_record_table_counted(&packed, &SPEC, inputs.len()).unwrap();
+/// let entries = SPEC
+///     .parse_with(&packed, TableParseOptions::new().with_count(inputs.len()))
+///     .unwrap();
 /// assert_eq!(entries[0].offset, 16);
 /// assert_eq!(entries[1].offset, 24);
 /// assert_eq!(entries[1].payload(&packed), Some(&b"WXYZ"[..]));

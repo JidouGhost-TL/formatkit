@@ -1,6 +1,8 @@
-//! 2D RGBA8888 blitting and bounded grid atlas composition.
+//! 2D RGBA8888 views, cropping, blitting, and bounded grid atlas composition.
 
 use crate::prelude::*;
+
+use formatkit_core::Image;
 
 use crate::PackError;
 
@@ -13,62 +15,225 @@ fn checked_rgba_len(width: u32, height: u32) -> Result<usize, PackError> {
         })
 }
 
-/// Blit an RGBA8888 source rectangle into an RGBA8888 destination buffer.
+/// Validated read-only view over tightly packed row-major RGBA8888 pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbaView<'a> {
+    pixels: &'a [u8],
+    width: u32,
+    height: u32,
+}
+
+impl<'a> RgbaView<'a> {
+    /// Construct a validated view over `pixels` of size `width × height` (`width * height * 4` bytes).
+    pub fn new(pixels: &'a [u8], width: u32, height: u32) -> Result<Self, PackError> {
+        let expected = checked_rgba_len(width, height)?;
+        if pixels.len() != expected {
+            return Err(PackError::LengthMismatch {
+                expected,
+                actual: pixels.len(),
+            });
+        }
+        Ok(Self {
+            pixels,
+            width,
+            height,
+        })
+    }
+
+    /// Construct a validated view borrowing `image`.
+    pub fn from_image(image: &'a Image) -> Result<Self, PackError> {
+        Self::new(&image.rgba, image.width, image.height)
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Underlying RGBA8888 pixel slice.
+    #[must_use]
+    pub const fn pixels(&self) -> &'a [u8] {
+        self.pixels
+    }
+}
+
+impl<'a> TryFrom<&'a Image> for RgbaView<'a> {
+    type Error = PackError;
+
+    fn try_from(image: &'a Image) -> Result<Self, Self::Error> {
+        Self::from_image(image)
+    }
+}
+
+/// Validated mutable view over tightly packed row-major RGBA8888 pixels.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RgbaViewMut<'a> {
+    pixels: &'a mut [u8],
+    width: u32,
+    height: u32,
+}
+
+impl<'a> RgbaViewMut<'a> {
+    /// Construct a validated mutable view over `pixels` of size `width × height`
+    /// (`width * height * 4` bytes).
+    pub fn new(pixels: &'a mut [u8], width: u32, height: u32) -> Result<Self, PackError> {
+        let expected = checked_rgba_len(width, height)?;
+        if pixels.len() != expected {
+            return Err(PackError::LengthMismatch {
+                expected,
+                actual: pixels.len(),
+            });
+        }
+        Ok(Self {
+            pixels,
+            width,
+            height,
+        })
+    }
+
+    /// Construct a validated mutable view borrowing `image`.
+    pub fn from_image(image: &'a mut Image) -> Result<Self, PackError> {
+        Self::new(&mut image.rgba, image.width, image.height)
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Borrow the underlying RGBA8888 pixel slice.
+    #[must_use]
+    pub fn pixels(&self) -> &[u8] {
+        self.pixels
+    }
+
+    /// Mutably borrow the underlying RGBA8888 pixel slice.
+    #[must_use]
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        self.pixels
+    }
+
+    /// Reborrow as a read-only [`RgbaView`].
+    #[must_use]
+    pub fn as_view(&self) -> RgbaView<'_> {
+        RgbaView {
+            pixels: self.pixels,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+impl<'a> TryFrom<&'a mut Image> for RgbaViewMut<'a> {
+    type Error = PackError;
+
+    fn try_from(image: &'a mut Image) -> Result<Self, Self::Error> {
+        Self::from_image(image)
+    }
+}
+
+/// Axis-aligned 2D pixel rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Rect {
+    /// Left coordinate in pixels.
+    pub x: u32,
+    /// Top coordinate in pixels.
+    pub y: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+impl Rect {
+    /// Construct a rectangle at `(x, y)` with size `width × height`.
+    #[must_use]
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Drawing options for [`blit_rgba`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlitOptions {
+    /// Mirror horizontally.
+    pub h_flip: bool,
+    /// Mirror vertically.
+    pub v_flip: bool,
+    /// Nearest-neighbor integer scale factor (must be `>= 1`).
+    pub scale: u32,
+    /// Skip source pixels whose alpha channel is `0`.
+    pub transparent_zero_alpha: bool,
+}
+
+impl Default for BlitOptions {
+    fn default() -> Self {
+        Self {
+            h_flip: false,
+            v_flip: false,
+            scale: 1,
+            transparent_zero_alpha: false,
+        }
+    }
+}
+
+/// Blit an RGBA8888 source view into an RGBA8888 destination view at `(dst_x, dst_y)`.
 ///
 /// Supports horizontal and vertical flipping, integer nearest-neighbor scaling
-/// (`scale >= 1`), and optional alpha-zero transparency skipping
-/// (`transparent_zero_alpha`). Pixels landing outside `(dst_w, dst_h)` are
-/// clipped without error.
-#[allow(clippy::too_many_arguments)]
+/// (`options.scale >= 1`), and optional alpha-zero transparency skipping
+/// (`options.transparent_zero_alpha`). Pixels landing outside `dst` are clipped
+/// without error.
 pub fn blit_rgba(
-    dst: &mut [u8],
-    dst_w: u32,
-    dst_h: u32,
+    dst: &mut RgbaViewMut<'_>,
     dst_x: u32,
     dst_y: u32,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    h_flip: bool,
-    v_flip: bool,
-    scale: u32,
-    transparent_zero_alpha: bool,
+    src: RgbaView<'_>,
+    options: BlitOptions,
 ) -> Result<(), PackError> {
-    if scale == 0 {
+    if options.scale == 0 {
         return Err(PackError::InvalidLayout {
             reason: "scale must be at least 1",
         });
     }
-    let expected_dst = checked_rgba_len(dst_w, dst_h)?;
-    if dst.len() != expected_dst {
-        return Err(PackError::LengthMismatch {
-            expected: expected_dst,
-            actual: dst.len(),
-        });
-    }
-    let expected_src = checked_rgba_len(src_w, src_h)?;
-    if src.len() != expected_src {
-        return Err(PackError::LengthMismatch {
-            expected: expected_src,
-            actual: src.len(),
-        });
-    }
 
+    let dst_w = dst.width;
+    let dst_h = dst.height;
+    let src_w = src.width;
+    let src_h = src.height;
     let dst_w_u64 = u64::from(dst_w);
     let dst_h_u64 = u64::from(dst_h);
-    let scale_u64 = u64::from(scale);
+    let scale_u64 = u64::from(options.scale);
 
     for sy in 0..src_h {
-        let src_row = if v_flip { src_h - 1 - sy } else { sy };
+        let src_row = if options.v_flip { src_h - 1 - sy } else { sy };
         let base_y = u64::from(dst_y) + u64::from(sy) * scale_u64;
         if base_y >= dst_h_u64 {
             continue;
         }
         for sx in 0..src_w {
-            let src_col = if h_flip { src_w - 1 - sx } else { sx };
+            let src_col = if options.h_flip { src_w - 1 - sx } else { sx };
             let src_off = ((src_row as usize) * (src_w as usize) + (src_col as usize)) * 4;
-            let px = &src[src_off..src_off + 4];
-            if transparent_zero_alpha && px[3] == 0 {
+            let px = &src.pixels[src_off..src_off + 4];
+            if options.transparent_zero_alpha && px[3] == 0 {
                 continue;
             }
             let base_x = u64::from(dst_x) + u64::from(sx) * scale_u64;
@@ -87,7 +252,7 @@ pub fn blit_rgba(
                         break;
                     }
                     let dst_off = (row_base + (tx as usize)) * 4;
-                    dst[dst_off..dst_off + 4].copy_from_slice(px);
+                    dst.pixels[dst_off..dst_off + 4].copy_from_slice(px);
                 }
             }
         }
@@ -96,50 +261,43 @@ pub fn blit_rgba(
     Ok(())
 }
 
-/// Crop an axis-aligned RGBA8888 sub-rectangle `(x, y, w, h)` from `src`
-/// (`src_w` × `src_h`) into `dst` (`w` × `h`).
+/// Crop an axis-aligned RGBA8888 sub-rectangle `rect` from `src` into `dst`.
 ///
-/// Validates buffer lengths and requires `x + w <= src_w` and `y + h <= src_h`
-/// without overflow before copying.
-#[allow(clippy::too_many_arguments)]
+/// Requires `rect.x + rect.width <= src.width()`, `rect.y + rect.height <= src.height()`,
+/// and `dst.width() == rect.width && dst.height() == rect.height`.
 pub fn crop_rgba(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    dst: &mut [u8],
+    src: RgbaView<'_>,
+    rect: Rect,
+    dst: &mut RgbaViewMut<'_>,
 ) -> Result<(), PackError> {
-    let expected_src = checked_rgba_len(src_w, src_h)?;
-    if src.len() != expected_src {
+    if dst.width != rect.width || dst.height != rect.height {
+        let expected = checked_rgba_len(rect.width, rect.height)?;
         return Err(PackError::LengthMismatch {
-            expected: expected_src,
-            actual: src.len(),
+            expected,
+            actual: dst.pixels.len(),
         });
     }
-    let expected_dst = checked_rgba_len(w, h)?;
-    if dst.len() != expected_dst {
-        return Err(PackError::LengthMismatch {
-            expected: expected_dst,
-            actual: dst.len(),
-        });
-    }
-    if x.checked_add(w).is_none_or(|end| end > src_w)
-        || y.checked_add(h).is_none_or(|end| end > src_h)
+    if rect
+        .x
+        .checked_add(rect.width)
+        .is_none_or(|end| end > src.width)
+        || rect
+            .y
+            .checked_add(rect.height)
+            .is_none_or(|end| end > src.height)
     {
         return Err(PackError::InvalidLayout {
             reason: "crop rectangle exceeds source bounds",
         });
     }
 
-    let row_bytes = (w as usize) * 4;
-    let src_stride = (src_w as usize) * 4;
-    for row in 0..(h as usize) {
-        let src_off = ((y as usize) + row) * src_stride + (x as usize) * 4;
+    let row_bytes = (rect.width as usize) * 4;
+    let src_stride = (src.width as usize) * 4;
+    for row in 0..(rect.height as usize) {
+        let src_off = ((rect.y as usize) + row) * src_stride + (rect.x as usize) * 4;
         let dst_off = row * row_bytes;
-        dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        dst.pixels[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&src.pixels[src_off..src_off + row_bytes]);
     }
     Ok(())
 }
@@ -165,17 +323,17 @@ pub struct GridAtlasLayout {
 }
 
 /// Compose `count` cells rendered by `render_cell` into a single RGBA8888 grid
-/// atlas, returning `(width, height, rgba)`.
+/// atlas [`Image`].
 ///
 /// `render_cell` receives the zero-based cell index and a zero-initialized
 /// RGBA8888 buffer of length `cell_width * cell_height * 4`. When `count == 0`,
-/// returns `(0, 0, Vec::new())`.
+/// returns an empty `0 × 0` [`Image`].
 pub fn compose_grid_atlas(
     count: usize,
     layout: &GridAtlasLayout,
     bg: [u8; 4],
     mut render_cell: impl FnMut(usize, &mut [u8]) -> Result<(), PackError>,
-) -> Result<(u32, u32, Vec<u8>), PackError> {
+) -> Result<Image, PackError> {
     if layout.cell_width == 0 || layout.cell_height == 0 || layout.columns == 0 || layout.scale == 0
     {
         return Err(PackError::InvalidLayout {
@@ -183,7 +341,7 @@ pub fn compose_grid_atlas(
         });
     }
     if count == 0 {
-        return Ok((0, 0, Vec::new()));
+        return Ok(Image::new(0, 0, Vec::new()));
     }
 
     let scaled_w = layout
@@ -247,6 +405,11 @@ pub fn compose_grid_atlas(
 
     let mut cell_buf = vec![0u8; cell_bytes];
     let columns_usize = layout.columns as usize;
+    let blit_opts = BlitOptions {
+        scale: layout.scale,
+        ..BlitOptions::default()
+    };
+    let mut dst_view = RgbaViewMut::new(&mut canvas, width, height)?;
     for idx in 0..count {
         cell_buf.fill(0);
         render_cell(idx, &mut cell_buf)?;
@@ -254,23 +417,11 @@ pub fn compose_grid_atlas(
         let row = (idx / columns_usize) as u32;
         let dst_x = layout.padding + col * stride_x;
         let dst_y = layout.padding + row * stride_y;
-        blit_rgba(
-            &mut canvas,
-            width,
-            height,
-            dst_x,
-            dst_y,
-            &cell_buf,
-            layout.cell_width,
-            layout.cell_height,
-            false,
-            false,
-            layout.scale,
-            false,
-        )?;
+        let src_view = RgbaView::new(&cell_buf, layout.cell_width, layout.cell_height)?;
+        blit_rgba(&mut dst_view, dst_x, dst_y, src_view, blit_opts)?;
     }
 
-    Ok((width, height, canvas))
+    Ok(Image::new(width, height, canvas))
 }
 
 #[cfg(test)]
@@ -290,6 +441,7 @@ mod tests {
         for px in [r, t, g, b] {
             src.extend_from_slice(&px);
         }
+        let src_view = RgbaView::new(&src, 2, 2).unwrap();
 
         // h_flip + v_flip reverses to:
         // [B, G]
@@ -299,8 +451,21 @@ mod tests {
         for _ in 0..16 {
             dst.extend_from_slice(&bg);
         }
+        let mut dst_view = RgbaViewMut::new(&mut dst, 4, 4).unwrap();
 
-        blit_rgba(&mut dst, 4, 4, 0, 0, &src, 2, 2, true, true, 2, true).unwrap();
+        blit_rgba(
+            &mut dst_view,
+            0,
+            0,
+            src_view,
+            BlitOptions {
+                h_flip: true,
+                v_flip: true,
+                scale: 2,
+                transparent_zero_alpha: true,
+            },
+        )
+        .unwrap();
 
         let pixel = |x: usize, y: usize| -> [u8; 4] {
             let off = (y * 4 + x) * 4;
@@ -318,9 +483,20 @@ mod tests {
         assert_eq!(pixel(3, 3), r);
 
         // Clipping at destination edge does not panic or error.
-        let mut small = vec![0u8; 2 * 2 * 4];
-        blit_rgba(&mut small, 2, 2, 1, 1, &src, 2, 2, false, false, 2, false).unwrap();
-        assert_eq!(&small[12..16], &r);
+        let mut small = Image::new(2, 2, vec![0u8; 2 * 2 * 4]);
+        let mut small_view = RgbaViewMut::from_image(&mut small).unwrap();
+        blit_rgba(
+            &mut small_view,
+            1,
+            1,
+            src_view,
+            BlitOptions {
+                scale: 2,
+                ..BlitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&small.rgba[12..16], &r);
     }
 
     #[test]
@@ -334,7 +510,7 @@ mod tests {
             max_bytes: 1024,
         };
         let bg = [5, 6, 7, 255];
-        let (w, h, rgba) = compose_grid_atlas(3, &layout, bg, |idx, buf| {
+        let atlas = compose_grid_atlas(3, &layout, bg, |idx, buf| {
             let c = [(idx as u8 + 1) * 40, 0, 0, 255];
             buf[0..4].copy_from_slice(&c);
             buf[4..8].copy_from_slice(&[0, (idx as u8 + 1) * 50, 0, 255]);
@@ -343,12 +519,12 @@ mod tests {
         .unwrap();
 
         // cols=2, rows=2, scaled cell = 4x2, padding=1 -> w = 2*(4+1)+1 = 11, h = 2*(2+1)+1 = 7.
-        assert_eq!((w, h), (11, 7));
-        assert_eq!(rgba.len(), 11 * 7 * 4);
+        assert_eq!((atlas.width, atlas.height), (11, 7));
+        assert_eq!(atlas.rgba.len(), 11 * 7 * 4);
 
         let pixel = |x: usize, y: usize| -> [u8; 4] {
             let off = (y * 11 + x) * 4;
-            rgba[off..off + 4].try_into().unwrap()
+            atlas.rgba[off..off + 4].try_into().unwrap()
         };
         // Border pixel is background.
         assert_eq!(pixel(0, 0), bg);
@@ -364,21 +540,21 @@ mod tests {
 
         // Enforce max_bytes before allocating.
         let tight = GridAtlasLayout {
-            max_bytes: rgba.len() - 1,
+            max_bytes: atlas.rgba.len() - 1,
             ..layout
         };
         assert_eq!(
             compose_grid_atlas(3, &tight, bg, |_, _| Ok(())),
             Err(PackError::LimitExceeded {
-                requested: rgba.len(),
-                limit: rgba.len() - 1,
+                requested: atlas.rgba.len(),
+                limit: atlas.rgba.len() - 1,
             })
         );
 
         // Count 0 returns empty atlas.
         assert_eq!(
             compose_grid_atlas(0, &layout, bg, |_, _| Ok(())),
-            Ok((0, 0, Vec::new()))
+            Ok(Image::new(0, 0, Vec::new()))
         );
     }
 
@@ -386,25 +562,23 @@ mod tests {
     fn rejects_invalid_layout_and_length_mismatches() {
         let mut dst = [0u8; 16];
         let src = [0u8; 4];
+        let src_view = RgbaView::new(&src, 1, 1).unwrap();
+        let mut dst_view = RgbaViewMut::new(&mut dst, 2, 2).unwrap();
         assert!(matches!(
-            blit_rgba(&mut dst, 2, 2, 0, 0, &src, 1, 1, false, false, 0, false),
+            blit_rgba(
+                &mut dst_view,
+                0,
+                0,
+                src_view,
+                BlitOptions {
+                    scale: 0,
+                    ..BlitOptions::default()
+                }
+            ),
             Err(PackError::InvalidLayout { .. })
         ));
         assert_eq!(
-            blit_rgba(
-                &mut dst[..12],
-                2,
-                2,
-                0,
-                0,
-                &src,
-                1,
-                1,
-                false,
-                false,
-                1,
-                false
-            ),
+            RgbaViewMut::new(&mut dst[..12], 2, 2),
             Err(PackError::LengthMismatch {
                 expected: 16,
                 actual: 12,
@@ -421,8 +595,10 @@ mod tests {
                 src.extend_from_slice(&[x, y, x + y, 255]);
             }
         }
+        let src_view = RgbaView::new(&src, 3, 3).unwrap();
         let mut dst = vec![0u8; 2 * 2 * 4];
-        crop_rgba(&src, 3, 3, 1, 1, 2, 2, &mut dst).unwrap();
+        let mut dst_view = RgbaViewMut::new(&mut dst, 2, 2).unwrap();
+        crop_rgba(src_view, Rect::new(1, 1, 2, 2), &mut dst_view).unwrap();
         assert_eq!(
             dst,
             vec![
@@ -432,17 +608,22 @@ mod tests {
         );
 
         // Out-of-bounds crop rejected.
+        let mut dst_view = RgbaViewMut::new(&mut dst, 2, 2).unwrap();
         assert!(matches!(
-            crop_rgba(&src, 3, 3, 2, 0, 2, 2, &mut dst),
+            crop_rgba(src_view, Rect::new(2, 0, 2, 2), &mut dst_view),
             Err(PackError::InvalidLayout { .. })
         ));
+        let mut px = [0u8; 4];
+        let mut px_view = RgbaViewMut::new(&mut px, 1, 1).unwrap();
         assert!(matches!(
-            crop_rgba(&src, 3, 3, u32::MAX, 0, 1, 1, &mut [0u8; 4]),
+            crop_rgba(src_view, Rect::new(u32::MAX, 0, 1, 1), &mut px_view),
             Err(PackError::InvalidLayout { .. })
         ));
-        // Destination length mismatch rejected.
+        // Destination dimension mismatch rejected.
+        let mut small = [0u8; 8];
+        let mut small_view = RgbaViewMut::new(&mut small, 2, 1).unwrap();
         assert_eq!(
-            crop_rgba(&src, 3, 3, 0, 0, 2, 2, &mut [0u8; 8]),
+            crop_rgba(src_view, Rect::new(0, 0, 2, 2), &mut small_view),
             Err(PackError::LengthMismatch {
                 expected: 16,
                 actual: 8,

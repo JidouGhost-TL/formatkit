@@ -84,9 +84,11 @@ pub enum HostPath {}
 pub mod catalog;
 pub use catalog::*;
 mod compatibility;
+#[allow(deprecated)]
 pub use compatibility::{CompatibilityRecognitionContribution, CompatibilityRecognitionRule};
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod compatibility_tests;
 #[cfg(test)]
 mod synthetic;

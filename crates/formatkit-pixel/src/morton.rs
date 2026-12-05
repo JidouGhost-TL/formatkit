@@ -189,16 +189,23 @@ fn build_spread_tables(tile_size: usize, order: MortonAxisOrder) -> (Vec<usize>,
     (sx, sy)
 }
 
-/// Convert a Morton-swizzled surface into row-major linear pixel order.
-pub fn unswizzle_morton(
+/// Convert a Morton-swizzled surface into row-major linear pixel order in `out`.
+pub fn unswizzle_morton_into(
     src: &[u8],
     width: u32,
     height: u32,
     bytes_per_pixel: usize,
     order: MortonAxisOrder,
-) -> Result<Vec<u8>, PackError> {
+    out: &mut [u8],
+) -> Result<(), PackError> {
     let (tile_size_u32, _, expected) =
         validate_buffer_len(src.len(), width, height, bytes_per_pixel)?;
+    if out.len() != expected {
+        return Err(PackError::LengthMismatch {
+            expected,
+            actual: out.len(),
+        });
+    }
     let tile_size = tile_size_u32 as usize;
     let tile_mask = tile_size - 1;
     let tile_shift = tile_size.trailing_zeros();
@@ -206,7 +213,6 @@ pub fn unswizzle_morton(
     let tiles_per_row = (width as usize) >> tile_shift;
     let (sx, sy) = build_spread_tables(tile_size, order);
 
-    let mut dst = vec![0u8; expected];
     let w = width as usize;
     let h = height as usize;
 
@@ -215,11 +221,11 @@ pub fn unswizzle_morton(
             for y in 0..h {
                 let tile_row_base = (y >> tile_shift) * tiles_per_row;
                 let y_morton = sy[y & tile_mask];
-                let dst_row = &mut dst[y * w..(y + 1) * w];
-                for (x, out) in dst_row.iter_mut().enumerate() {
+                let dst_row = &mut out[y * w..(y + 1) * w];
+                for (x, dst_px) in dst_row.iter_mut().enumerate() {
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = tile_idx * tile_area + (y_morton | sx[x & tile_mask]);
-                    *out = src[m];
+                    *dst_px = src[m];
                 }
             }
         }
@@ -232,8 +238,8 @@ pub fn unswizzle_morton(
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = (tile_idx * tile_area + (y_morton | sx[x & tile_mask])) * 2;
                     let d = row_off + x * 2;
-                    dst[d] = src[m];
-                    dst[d + 1] = src[m + 1];
+                    out[d] = src[m];
+                    out[d + 1] = src[m + 1];
                 }
             }
         }
@@ -246,7 +252,7 @@ pub fn unswizzle_morton(
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = (tile_idx * tile_area + (y_morton | sx[x & tile_mask])) * 4;
                     let d = row_off + x * 4;
-                    dst[d..d + 4].copy_from_slice(&src[m..m + 4]);
+                    out[d..d + 4].copy_from_slice(&src[m..m + 4]);
                 }
             }
         }
@@ -259,24 +265,45 @@ pub fn unswizzle_morton(
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = (tile_idx * tile_area + (y_morton | sx[x & tile_mask])) * bpp;
                     let d = row_off + x * bpp;
-                    dst[d..d + bpp].copy_from_slice(&src[m..m + bpp]);
+                    out[d..d + bpp].copy_from_slice(&src[m..m + bpp]);
                 }
             }
         }
     }
-    Ok(dst)
+    Ok(())
 }
 
-/// Convert a row-major linear surface into Morton-swizzled pixel order.
-pub fn swizzle_morton(
+/// Convert a Morton-swizzled surface into row-major linear pixel order.
+pub fn unswizzle_morton(
     src: &[u8],
     width: u32,
     height: u32,
     bytes_per_pixel: usize,
     order: MortonAxisOrder,
 ) -> Result<Vec<u8>, PackError> {
+    let (_, _, expected) = validate_buffer_len(src.len(), width, height, bytes_per_pixel)?;
+    let mut dst = vec![0u8; expected];
+    unswizzle_morton_into(src, width, height, bytes_per_pixel, order, &mut dst)?;
+    Ok(dst)
+}
+
+/// Convert a row-major linear surface into Morton-swizzled pixel order in `out`.
+pub fn swizzle_morton_into(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    order: MortonAxisOrder,
+    out: &mut [u8],
+) -> Result<(), PackError> {
     let (tile_size_u32, _, expected) =
         validate_buffer_len(src.len(), width, height, bytes_per_pixel)?;
+    if out.len() != expected {
+        return Err(PackError::LengthMismatch {
+            expected,
+            actual: out.len(),
+        });
+    }
     let tile_size = tile_size_u32 as usize;
     let tile_mask = tile_size - 1;
     let tile_shift = tile_size.trailing_zeros();
@@ -284,7 +311,6 @@ pub fn swizzle_morton(
     let tiles_per_row = (width as usize) >> tile_shift;
     let (sx, sy) = build_spread_tables(tile_size, order);
 
-    let mut dst = vec![0u8; expected];
     let w = width as usize;
     let h = height as usize;
 
@@ -297,7 +323,7 @@ pub fn swizzle_morton(
                 for (x, &px) in src_row.iter().enumerate() {
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = tile_idx * tile_area + (y_morton | sx[x & tile_mask]);
-                    dst[m] = px;
+                    out[m] = px;
                 }
             }
         }
@@ -310,8 +336,8 @@ pub fn swizzle_morton(
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = (tile_idx * tile_area + (y_morton | sx[x & tile_mask])) * 2;
                     let s = row_off + x * 2;
-                    dst[m] = src[s];
-                    dst[m + 1] = src[s + 1];
+                    out[m] = src[s];
+                    out[m + 1] = src[s + 1];
                 }
             }
         }
@@ -324,7 +350,7 @@ pub fn swizzle_morton(
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = (tile_idx * tile_area + (y_morton | sx[x & tile_mask])) * 4;
                     let s = row_off + x * 4;
-                    dst[m..m + 4].copy_from_slice(&src[s..s + 4]);
+                    out[m..m + 4].copy_from_slice(&src[s..s + 4]);
                 }
             }
         }
@@ -337,11 +363,25 @@ pub fn swizzle_morton(
                     let tile_idx = tile_row_base + (x >> tile_shift);
                     let m = (tile_idx * tile_area + (y_morton | sx[x & tile_mask])) * bpp;
                     let s = row_off + x * bpp;
-                    dst[m..m + bpp].copy_from_slice(&src[s..s + bpp]);
+                    out[m..m + bpp].copy_from_slice(&src[s..s + bpp]);
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Convert a row-major linear surface into Morton-swizzled pixel order.
+pub fn swizzle_morton(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    order: MortonAxisOrder,
+) -> Result<Vec<u8>, PackError> {
+    let (_, _, expected) = validate_buffer_len(src.len(), width, height, bytes_per_pixel)?;
+    let mut dst = vec![0u8; expected];
+    swizzle_morton_into(src, width, height, bytes_per_pixel, order, &mut dst)?;
     Ok(dst)
 }
 

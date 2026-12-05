@@ -19,9 +19,6 @@ use crate::vli::{decode_vli, encode_vli};
 /// Magic header bytes for the UPS1 format.
 pub const UPS_MAGIC: &[u8; 4] = b"UPS1";
 
-/// Default upper bound on target output size in bytes (64 MiB).
-pub const DEFAULT_MAX_OUTPUT_SIZE: usize = 64 * 1024 * 1024;
-
 const MIN_PATCH_LEN: usize = 18;
 const TRAILER_LEN: usize = 12;
 
@@ -152,19 +149,14 @@ impl UpsPatch {
         })
     }
 
-    /// Apply this patch to `source` using [`DEFAULT_MAX_OUTPUT_SIZE`].
-    pub fn apply(&self, source: &[u8]) -> Result<Vec<u8>> {
-        self.apply_with_limit(source, DEFAULT_MAX_OUTPUT_SIZE)
-    }
-
-    /// Apply this patch to `source`, enforcing `max_output_size` before allocating
+    /// Apply this patch to `source`, enforcing `max_output` before allocating
     /// and validating both source and target CRC-32 checksums.
-    pub fn apply_with_limit(&self, source: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
-        if self.target_size > max_output_size {
+    pub fn apply(&self, source: &[u8], max_output: usize) -> Result<Vec<u8>> {
+        if self.target_size > max_output {
             return Err(Error::ResourceLimit {
                 resource: "UPS output bytes",
                 requested: self.target_size as u64,
-                limit: max_output_size as u64,
+                limit: max_output as u64,
             });
         }
 
@@ -298,7 +290,9 @@ mod tests {
         assert_eq!(patch.target_size, target.len());
         assert!(patch.chunks.is_empty());
 
-        let applied = patch.apply(source).expect("apply identical patch");
+        let applied = patch
+            .apply(source, target.len())
+            .expect("apply identical patch");
         assert_eq!(applied, target);
     }
 
@@ -315,7 +309,7 @@ mod tests {
 
         let patch_bytes = UpsPatch::create(&source, &target);
         let patch = UpsPatch::parse(&patch_bytes).expect("parse patch");
-        let applied = patch.apply(&source).expect("apply patch");
+        let applied = patch.apply(&source, target.len()).expect("apply patch");
         assert_eq!(applied, target);
     }
 
@@ -329,14 +323,19 @@ mod tests {
         let patch = UpsPatch::parse(&patch_bytes).expect("parse expansion patch");
         assert_eq!(patch.source_size, 512);
         assert_eq!(patch.target_size, 1024);
-        assert_eq!(patch.apply(&source).expect("apply expansion"), target);
+        assert_eq!(
+            patch.apply(&source, target.len()).expect("apply expansion"),
+            target
+        );
 
         let shrink_bytes = UpsPatch::create(&target, &source);
         let shrink_patch = UpsPatch::parse(&shrink_bytes).expect("parse shrinking patch");
         assert_eq!(shrink_patch.source_size, 1024);
         assert_eq!(shrink_patch.target_size, 512);
         assert_eq!(
-            shrink_patch.apply(&target).expect("apply shrinking"),
+            shrink_patch
+                .apply(&target, source.len())
+                .expect("apply shrinking"),
             source
         );
     }
@@ -374,7 +373,7 @@ mod tests {
 
         // Output limit exceeded
         assert!(matches!(
-            patch.apply_with_limit(source, target.len() - 1),
+            patch.apply(source, target.len() - 1),
             Err(Error::ResourceLimit {
                 resource: "UPS output bytes",
                 ..
@@ -383,18 +382,21 @@ mod tests {
 
         // Wrong source CRC
         assert!(matches!(
-            patch.apply(b"OriginalImageDiff"),
+            patch.apply(b"OriginalImageDiff", target.len()),
             Err(Error::Malformed(_))
         ));
 
         // Wrong source size
-        assert!(matches!(patch.apply(b"Short"), Err(Error::Malformed(_))));
+        assert!(matches!(
+            patch.apply(b"Short", target.len()),
+            Err(Error::Malformed(_))
+        ));
 
         // Wrong target CRC
         let mut bad_target_crc = patch.clone();
         bad_target_crc.target_crc32 ^= 1;
         assert!(matches!(
-            bad_target_crc.apply(source),
+            bad_target_crc.apply(source, target.len()),
             Err(Error::Malformed(_))
         ));
 

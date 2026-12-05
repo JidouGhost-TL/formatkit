@@ -4,7 +4,9 @@
 //! and contextual child policy. This module only validates sizes and derives
 //! consecutive source-relative extents that close exactly at EOF.
 
-use formatkit_core::{Error, SourceRange};
+use formatkit_core::SourceRange;
+
+use crate::spec::LayoutError;
 
 const SIZE_BYTES: usize = 4;
 
@@ -15,45 +17,6 @@ pub enum SizeAlignment {
     Any,
     /// Require each size to be divisible by the nonzero supplied unit.
     MultipleOf(u32),
-}
-
-/// Failure while validating a positive-size list and its derived extents.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PositiveSizeError {
-    /// A checked primitive read failed.
-    Core(Error),
-    /// `count * 4` overflowed `usize`.
-    TableExtentOverflow,
-    /// A stored size was zero.
-    Zero {
-        /// Zero-based position of the invalid size word.
-        index: usize,
-    },
-    /// A stored size violated the configured divisibility requirement.
-    Unaligned {
-        /// Zero-based position of the invalid size word.
-        index: usize,
-        /// Decoded size that violated the configured alignment.
-        size: u32,
-    },
-    /// Adding a stored size overflowed the wide source coordinate.
-    EndOverflow {
-        /// Zero-based position of the size whose end overflowed.
-        index: usize,
-    },
-    /// A derived extent ended after `source_len`.
-    BeyondEof {
-        /// Zero-based position of the extent that crossed EOF.
-        index: usize,
-    },
-    /// The final derived extent ended before `source_len`.
-    DoesNotClose,
-}
-
-impl From<Error> for PositiveSizeError {
-    fn from(error: Error) -> Self {
-        Self::Core(error)
-    }
 }
 
 /// A strict little-endian list of positive `u32` sizes.
@@ -84,31 +47,49 @@ impl PositiveSizeList {
         count: usize,
         first_offset: u64,
         source_len: u64,
-    ) -> core::result::Result<ValidatedPositiveSizes<'a>, PositiveSizeError> {
-        let table_bytes = count
-            .checked_mul(SIZE_BYTES)
-            .ok_or(PositiveSizeError::TableExtentOverflow)?;
+    ) -> core::result::Result<ValidatedPositiveSizes<'a>, LayoutError> {
+        let table_bytes = count.checked_mul(SIZE_BYTES).ok_or(LayoutError::Overflow {
+            what: "positive_size_table_bytes",
+        })?;
         let table = formatkit_core::bytes_at(table, 0, table_bytes)?;
         let mut cursor = first_offset;
         for (index, raw) in table.chunks_exact(SIZE_BYTES).enumerate() {
             let size = formatkit_core::u32_at(raw, 0)?;
             if size == 0 {
-                return Err(PositiveSizeError::Zero { index });
+                return Err(LayoutError::ZeroValue {
+                    index,
+                    what: "positive_size",
+                });
             }
             if let SizeAlignment::MultipleOf(unit) = self.alignment {
                 if !size.is_multiple_of(unit) {
-                    return Err(PositiveSizeError::Unaligned { index, size });
+                    return Err(LayoutError::Unaligned {
+                        index,
+                        value: u64::from(size),
+                        alignment: u64::from(unit),
+                    });
                 }
             }
+            let start = cursor;
             cursor = cursor
                 .checked_add(u64::from(size))
-                .ok_or(PositiveSizeError::EndOverflow { index })?;
+                .ok_or(LayoutError::Overflow {
+                    what: "positive_size_end",
+                })?;
             if cursor > source_len {
-                return Err(PositiveSizeError::BeyondEof { index });
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset: start,
+                    size: u64::from(size),
+                    data_len: source_len,
+                });
             }
         }
         if cursor != source_len {
-            return Err(PositiveSizeError::DoesNotClose);
+            return Err(LayoutError::TerminalMismatch {
+                expected: source_len,
+                actual: cursor,
+            });
         }
         Ok(ValidatedPositiveSizes {
             table,
@@ -189,7 +170,11 @@ mod tests {
         );
         assert_eq!(
             PositiveSizeList::new(SizeAlignment::MultipleOf(4)).validate(&table, 2, 12, 20),
-            Err(PositiveSizeError::Unaligned { index: 0, size: 3 })
+            Err(LayoutError::Unaligned {
+                index: 0,
+                value: 3,
+                alignment: 4,
+            })
         );
     }
 
@@ -198,23 +183,36 @@ mod tests {
         let layout = PositiveSizeList::new(SizeAlignment::Any);
         assert_eq!(
             layout.validate(&words(&[0]), 1, 8, 8),
-            Err(PositiveSizeError::Zero { index: 0 })
+            Err(LayoutError::ZeroValue {
+                index: 0,
+                what: "positive_size",
+            })
         );
         assert_eq!(
             layout.validate(&words(&[5]), 1, 8, 12),
-            Err(PositiveSizeError::BeyondEof { index: 0 })
+            Err(LayoutError::OutOfBounds {
+                index: 0,
+                offset: 8,
+                size: 5,
+                data_len: 12,
+            })
         );
         assert_eq!(
             layout.validate(&words(&[1]), 1, u64::MAX, u64::MAX),
-            Err(PositiveSizeError::EndOverflow { index: 0 })
+            Err(LayoutError::Overflow {
+                what: "positive_size_end",
+            })
         );
         assert_eq!(
             layout.validate(&words(&[3]), 1, 8, 12),
-            Err(PositiveSizeError::DoesNotClose)
+            Err(LayoutError::TerminalMismatch {
+                expected: 12,
+                actual: 11,
+            })
         );
         assert!(matches!(
             layout.validate(&[1, 2, 3], 1, 8, 9),
-            Err(PositiveSizeError::Core(Error::Truncated { .. }))
+            Err(LayoutError::Truncated { .. })
         ));
     }
 
@@ -230,32 +228,43 @@ mod tests {
         first_offset: u64,
         source_len: u64,
         alignment: SizeAlignment,
-    ) -> core::result::Result<Vec<PositiveSizeExtent>, PositiveSizeError> {
-        let table_bytes = count
-            .checked_mul(SIZE_BYTES)
-            .ok_or(PositiveSizeError::TableExtentOverflow)?;
+    ) -> core::result::Result<Vec<PositiveSizeExtent>, LayoutError> {
+        let table_bytes = count.checked_mul(SIZE_BYTES).ok_or(LayoutError::Overflow {
+            what: "positive_size_table_bytes",
+        })?;
         let table = formatkit_core::bytes_at(table, 0, table_bytes)?;
         let mut cursor = first_offset;
         let mut extents = Vec::new();
         for (index, raw) in table.chunks_exact(SIZE_BYTES).enumerate() {
             let raw_size = formatkit_core::u32_at(raw, 0)?;
             if raw_size == 0 {
-                return Err(PositiveSizeError::Zero { index });
+                return Err(LayoutError::ZeroValue {
+                    index,
+                    what: "positive_size",
+                });
             }
             if let SizeAlignment::MultipleOf(unit) = alignment {
                 if !raw_size.is_multiple_of(unit) {
-                    return Err(PositiveSizeError::Unaligned {
+                    return Err(LayoutError::Unaligned {
                         index,
-                        size: raw_size,
+                        value: u64::from(raw_size),
+                        alignment: u64::from(unit),
                     });
                 }
             }
             let start = cursor;
             cursor = cursor
                 .checked_add(u64::from(raw_size))
-                .ok_or(PositiveSizeError::EndOverflow { index })?;
+                .ok_or(LayoutError::Overflow {
+                    what: "positive_size_end",
+                })?;
             if cursor > source_len {
-                return Err(PositiveSizeError::BeyondEof { index });
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset: start,
+                    size: u64::from(raw_size),
+                    data_len: source_len,
+                });
             }
             extents.push(PositiveSizeExtent {
                 index,
@@ -264,7 +273,10 @@ mod tests {
             });
         }
         if cursor != source_len {
-            return Err(PositiveSizeError::DoesNotClose);
+            return Err(LayoutError::TerminalMismatch {
+                expected: source_len,
+                actual: cursor,
+            });
         }
         Ok(extents)
     }

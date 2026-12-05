@@ -19,9 +19,7 @@ use crate::spec::{
 /// # Example
 /// ```
 /// use formatkit_core::Endian;
-/// use formatkit_layout::{
-///     parse_counted_offset_array, CountedOffsetArraySpec, IntWidth, OffsetOrderPolicy,
-/// };
+/// use formatkit_layout::{CountedOffsetArraySpec, IntWidth, OffsetOrderPolicy};
 ///
 /// const SPEC: CountedOffsetArraySpec =
 ///     CountedOffsetArraySpec::new(0, 3, IntWidth::U32, Endian::Little, 16)
@@ -34,7 +32,7 @@ use crate::spec::{
 /// data.extend_from_slice(&20u32.to_le_bytes());
 /// data.extend_from_slice(b"BBBBAAAAcccc");
 ///
-/// let spans = parse_counted_offset_array(&data, &SPEC).unwrap();
+/// let spans = SPEC.parse(&data).unwrap();
 /// assert_eq!(spans[0].slice(&data), Some(&b"AAAA"[..]));
 /// assert_eq!(spans[1].slice(&data), Some(&b"BBBB"[..]));
 /// assert_eq!(spans[2].slice(&data), Some(&b"cccc"[..]));
@@ -56,9 +54,7 @@ pub enum OffsetOrderPolicy {
 /// # Example
 /// ```
 /// use formatkit_core::Endian;
-/// use formatkit_layout::{
-///     parse_counted_offset_array, CountedOffsetArraySpec, IntWidth,
-/// };
+/// use formatkit_layout::{CountedOffsetArraySpec, IntWidth};
 ///
 /// const SPEC: CountedOffsetArraySpec =
 ///     CountedOffsetArraySpec::new(0, 2, IntWidth::U32, Endian::Little, 64)
@@ -71,7 +67,7 @@ pub enum OffsetOrderPolicy {
 /// data.extend_from_slice(&22u32.to_le_bytes());
 /// data.extend_from_slice(b"ABCD123456");
 ///
-/// let spans = parse_counted_offset_array(&data, &SPEC).unwrap();
+/// let spans = SPEC.parse(&data).unwrap();
 /// assert_eq!(spans.len(), 2);
 /// assert_eq!(spans[0].offset, 12);
 /// assert_eq!(spans[0].size, 4);
@@ -270,6 +266,39 @@ impl CountedOffsetArraySpec {
         self
     }
 
+    /// Parse a counted offset array from `data` with default options.
+    pub fn parse(&self, data: &[u8]) -> Result<Vec<OffsetSpan>, LayoutError> {
+        self.parse_with(data, crate::tables::TableParseOptions::new())
+    }
+
+    /// Parse a counted offset array from `data` using runtime [`crate::tables::TableParseOptions`].
+    pub fn parse_with(
+        &self,
+        data: &[u8],
+        opts: crate::tables::TableParseOptions<'_>,
+    ) -> Result<Vec<OffsetSpan>, LayoutError> {
+        let mut effective = *self;
+        if let Some(offset) = opts.table_offset {
+            effective.array_offset = offset;
+        }
+        if let Some(max) = opts.max_entries {
+            effective.max_entries = effective.max_entries.min(max);
+        }
+        let count = opts.count.unwrap_or(effective.count);
+        let carrier_len = opts.carrier_len.unwrap_or(data.len() as u64);
+        parse_counted_offset_array_inner(data, &effective, count, carrier_len)
+    }
+
+    /// Serialize `payloads` into a binary carrier conforming to `self` and `policy`.
+    pub fn pack(
+        &self,
+        policy: &PackPolicy,
+        header_prefix: &[u8],
+        payloads: &[&[u8]],
+    ) -> Result<Vec<u8>, LayoutError> {
+        pack_counted_offset_array(self, policy, header_prefix, payloads)
+    }
+
     #[inline]
     const fn entry_field(&self, offset: usize) -> IntFieldSpec {
         IntFieldSpec::new(offset, self.entry_width, self.endian)
@@ -289,6 +318,12 @@ pub struct OffsetSpan {
 }
 
 impl OffsetSpan {
+    /// Project this span as a [`formatkit_core::SourceRange`].
+    #[must_use]
+    pub const fn span(self) -> formatkit_core::SourceRange {
+        formatkit_core::SourceRange::new(self.offset, self.size)
+    }
+
     /// Return the checked exclusive end offset of this span.
     #[must_use]
     pub const fn end(self) -> Option<u64> {
@@ -316,37 +351,7 @@ fn validate_array_spec(spec: &CountedOffsetArraySpec) -> Result<(), LayoutError>
     Ok(())
 }
 
-/// Parse a counted offset array according to `spec` and derive checked `(offset, size)` spans.
-pub fn parse_counted_offset_array(
-    data: &[u8],
-    spec: &CountedOffsetArraySpec,
-) -> Result<Vec<OffsetSpan>, LayoutError> {
-    parse_counted_offset_array_with_count_metadata(data, spec, spec.count, data.len() as u64)
-}
-
-/// Parse a counted offset array using a runtime `count`, without copying a
-/// `const` [`CountedOffsetArraySpec`] to patch [`CountedOffsetArraySpec::count`].
-pub fn parse_counted_offset_array_with_count(
-    data: &[u8],
-    spec: &CountedOffsetArraySpec,
-    count: usize,
-) -> Result<Vec<OffsetSpan>, LayoutError> {
-    parse_counted_offset_array_with_count_metadata(data, spec, count, data.len() as u64)
-}
-
-/// Parse staged offset-array bytes `table_data` against an external `carrier_len`
-/// without loading the entire carrier into memory.
-pub fn parse_counted_offset_array_metadata(
-    table_data: &[u8],
-    spec: &CountedOffsetArraySpec,
-    carrier_len: u64,
-) -> Result<Vec<OffsetSpan>, LayoutError> {
-    parse_counted_offset_array_with_count_metadata(table_data, spec, spec.count, carrier_len)
-}
-
-/// Parse staged offset-array bytes `table_data` using a runtime `count` and an
-/// external `carrier_len`.
-pub fn parse_counted_offset_array_with_count_metadata(
+fn parse_counted_offset_array_inner(
     table_data: &[u8],
     spec: &CountedOffsetArraySpec,
     count: usize,
@@ -710,8 +715,7 @@ pub fn parse_counted_offset_array_with_count_metadata(
 /// ```
 /// use formatkit_core::Endian;
 /// use formatkit_layout::{
-///     pack_counted_offset_array, parse_counted_offset_array_with_count, CountedOffsetArraySpec,
-///     IntWidth, PackPolicy,
+///     CountedOffsetArraySpec, IntWidth, PackPolicy, TableParseOptions,
 /// };
 ///
 /// const SPEC: CountedOffsetArraySpec =
@@ -721,8 +725,10 @@ pub fn parse_counted_offset_array_with_count_metadata(
 ///
 /// let payloads: &[&[u8]] = &[b"one", b"two!"];
 /// let policy = PackPolicy::TIGHT.with_data_alignment(4);
-/// let packed = pack_counted_offset_array(&SPEC, &policy, &[], payloads).unwrap();
-/// let spans = parse_counted_offset_array_with_count(&packed, &SPEC, payloads.len()).unwrap();
+/// let packed = SPEC.pack(&policy, &[], payloads).unwrap();
+/// let spans = SPEC
+///     .parse_with(&packed, TableParseOptions::new().with_count(payloads.len()))
+///     .unwrap();
 /// assert_eq!(spans.len(), 2);
 /// assert_eq!(spans[0].offset, 12);
 /// assert_eq!(spans[1].slice(&packed), Some(&b"two!"[..]));
@@ -893,6 +899,30 @@ pub fn pack_counted_offset_array(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tables::TableParseOptions;
+
+    fn parse_counted_offset_array(
+        data: &[u8],
+        spec: &CountedOffsetArraySpec,
+    ) -> Result<Vec<OffsetSpan>, LayoutError> {
+        spec.parse(data)
+    }
+
+    fn parse_counted_offset_array_with_count(
+        data: &[u8],
+        spec: &CountedOffsetArraySpec,
+        count: usize,
+    ) -> Result<Vec<OffsetSpan>, LayoutError> {
+        spec.parse_with(data, TableParseOptions::new().with_count(count))
+    }
+
+    fn parse_counted_offset_array_metadata(
+        data: &[u8],
+        spec: &CountedOffsetArraySpec,
+        carrier_len: u64,
+    ) -> Result<Vec<OffsetSpan>, LayoutError> {
+        spec.parse_with(data, TableParseOptions::new().with_carrier_len(carrier_len))
+    }
 
     #[test]
     fn parses_u32_le_with_eof_sentinel_and_count_adjust() {

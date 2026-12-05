@@ -6,21 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Bounded compression (LZSS, LZ77, DEFLATE, LZMA, RNC, Huffman, RLE, delta), audio/MIDI and image codecs"
-keywords = ["compression", "lzss", "codec", "png", "dds"]
-categories = ["compression", "encoding", "graphics"]
+description = "Bounded compression codecs (LZSS, LZ77, DEFLATE, LZMA, RNC, Huffman, RLE, BPE, LZO1X, delta, bit-unpack)"
+keywords = ["compression", "lzss", "codec", "deflate", "rle"]
+categories = ["compression", "encoding"]
 
 [features]
-default = ["std", "dds", "lzma"]
+default = ["std", "deflate", "lzma"]
 # Host services (`std::io`, files, process-wide caches). Without it the crate
 # is `no_std` + `alloc`.
-std = ["formatkit-core/std", "formatkit-pixel?/std"]
-dds = ["dep:formatkit-pixel"]
+std = ["formatkit-core/std"]
+# DEFLATE / zlib / gzip compression via `miniz_oxide` (`no_std` + `alloc`).
+deflate = ["dep:miniz_oxide"]
 # `.lzma`/LZMA-alone decoding through `lzma-rs`, which needs `std::io`.
 lzma = ["std", "dep:lzma-rs"]
 
 [dependencies]
-formatkit-core = { workspace = true, features = ["shift-jis"] }
-formatkit-pixel = { workspace = true, optional = true }
+formatkit-core = { workspace = true }
 lzma-rs = { version = "0.3", optional = true }
-miniz_oxide = "0.8"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }

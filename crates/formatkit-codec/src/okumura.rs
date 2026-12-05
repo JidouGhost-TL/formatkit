@@ -9,14 +9,7 @@ const RING: usize = 4096;
 const MAX_MATCH: usize = 18;
 const THRESHOLD: usize = 2; // min match = THRESHOLD + 1 = 3
 
-/// Flag-byte bit order: which bit of the flag byte a variant consumes first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BitOrder {
-    /// Bit 0 (0x01) first — Okumura's original `LZSS.C`.
-    LsbFirst,
-    /// Bit 7 (0x80) first.
-    MsbFirst,
-}
+pub use formatkit_core::BitOrder;
 
 /// Configuration for Okumura 4096-byte ring-buffer LZSS decoding.
 ///
@@ -101,6 +94,66 @@ pub enum OkumuraDecodeError {
     },
 }
 
+impl core::fmt::Display for OkumuraDecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::OutputLimit { requested, limit } => {
+                write!(
+                    f,
+                    "Okumura LZSS output {requested} bytes exceeds limit {limit}"
+                )
+            }
+            Self::Truncated { offset } => {
+                write!(f, "Okumura LZSS stream truncated at offset {offset}")
+            }
+            Self::TokenOvershoot {
+                produced,
+                token_len,
+                expected,
+            } => write!(
+                f,
+                "Okumura LZSS token of {token_len} bytes at offset {produced} overshoots expected {expected} bytes"
+            ),
+            Self::InvalidInitialCursor { initial_cursor } => {
+                write!(
+                    f,
+                    "Okumura LZSS initial_cursor {initial_cursor} is outside 4096-byte ring"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for OkumuraDecodeError {}
+
+impl From<OkumuraDecodeError> for formatkit_core::Error {
+    fn from(err: OkumuraDecodeError) -> Self {
+        match err {
+            OkumuraDecodeError::OutputLimit { requested, limit } => Self::ResourceLimit {
+                resource: "Okumura LZSS output bytes",
+                requested: requested as u64,
+                limit: limit as u64,
+            },
+            OkumuraDecodeError::Truncated { offset } => Self::Truncated {
+                offset,
+                needed: 1,
+                available: 0,
+            },
+            OkumuraDecodeError::TokenOvershoot {
+                produced,
+                token_len,
+                expected,
+            } => Self::Malformed(format!(
+                "Okumura LZSS token of {token_len} bytes at offset {produced} overshoots expected {expected} bytes"
+            )),
+            OkumuraDecodeError::InvalidInitialCursor { initial_cursor } => Self::InvalidField {
+                what: "Okumura LZSS initial_cursor",
+                value: initial_cursor as u64,
+            },
+        }
+    }
+}
+
 /// Strict decode extent and whether its last token completed a flag group.
 ///
 /// Some envelopes permit the encoder's eagerly emitted next flag byte only
@@ -117,37 +170,31 @@ pub struct OkumuraBoundaryOutcome {
     pub token_count: usize,
 }
 
-/// Decompress an Okumura ring-buffer LZSS stream of exactly `out_len` bytes.
+/// Decompress an Okumura ring-buffer LZSS stream of exactly `out_len` bytes,
+/// refusing to produce more than `max_output_len` bytes.
 ///
 /// `src` is the raw stream (no size header — the caller supplies `out_len`).
 /// `bit_order` selects which flag bit is consumed first and `fill` is the ring
 /// buffer's initial byte (classic `LZSS.C` uses `0x20`; some dialects use
 /// `0x00`). A flag bit of 1 is a literal; a 0 is a 2-byte back-reference
 /// `{lo, hi}` giving `pos = lo | ((hi & 0xf0) << 4)` and `len = (hi & 0x0f) + 3`.
-/// Returns `None` if the stream ends before `out_len` bytes are produced.
-pub fn okumura_lzss(src: &[u8], out_len: usize, bit_order: BitOrder, fill: u8) -> Option<Vec<u8>> {
-    okumura_lzss_with_limit(src, out_len, bit_order, fill, usize::MAX)
-}
-
-/// Bounded variant of [`okumura_lzss`]. Returns `None` without allocating when
-/// the requested output exceeds `max_output_len`.
 pub fn okumura_lzss_with_limit(
     src: &[u8],
     out_len: usize,
     bit_order: BitOrder,
     fill: u8,
     max_output_len: usize,
-) -> Option<Vec<u8>> {
+) -> formatkit_core::Result<Vec<u8>> {
     okumura_lzss_with_config(
         src,
         out_len,
         OkumuraConfig::new(bit_order, fill),
         max_output_len,
     )
-    .ok()
+    .map_err(Into::into)
 }
 
-/// Bounded variant of [`okumura_lzss`] accepting an explicit [`OkumuraConfig`].
+/// Bounded Okumura LZSS decoder accepting an explicit [`OkumuraConfig`].
 ///
 /// Like [`okumura_lzss_with_limit`], a final back-reference that crosses
 /// `out_len` is truncated at `out_len`. Returns
@@ -175,13 +222,14 @@ pub fn okumura_lzss_consumed_with_limit(
     bit_order: BitOrder,
     fill: u8,
     max_output_len: usize,
-) -> Result<DecodeOutcome, OkumuraDecodeError> {
+) -> formatkit_core::Result<DecodeOutcome> {
     okumura_lzss_consumed_with_config(
         src,
         out_len,
         OkumuraConfig::new(bit_order, fill),
         max_output_len,
     )
+    .map_err(Into::into)
 }
 
 /// Strictly decode one Okumura stream with an explicit [`OkumuraConfig`] and
@@ -685,12 +733,13 @@ mod tests {
     /// the round-trip is byte-exact for the given bit order and ring fill.
     fn okumura_round_trips(data: &[u8], order: BitOrder, fill: u8) {
         let enc = okumura_lzss_compress(data, order, fill);
-        let dec = okumura_lzss(&enc, data.len(), order, fill).unwrap_or_else(|| {
-            panic!(
-                "decode failed: len={}, order={order:?}, fill={fill:#x}",
-                data.len()
-            )
-        });
+        let dec = okumura_lzss_with_limit(&enc, data.len(), order, fill, data.len())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "decode failed: len={}, order={order:?}, fill={fill:#x}, err={err}",
+                    data.len()
+                )
+            });
         assert_eq!(
             dec,
             data,
@@ -704,7 +753,7 @@ mod tests {
         let data = b"Hello, Okumura LZSS world!";
         for order in [BitOrder::LsbFirst, BitOrder::MsbFirst] {
             let enc = all_literals(data, order);
-            let dec = okumura_lzss(&enc, data.len(), order, 0x00).unwrap();
+            let dec = okumura_lzss_with_limit(&enc, data.len(), order, 0x00, data.len()).unwrap();
             assert_eq!(dec, data);
         }
     }
@@ -739,7 +788,7 @@ mod tests {
         let hi = (((pos >> 8) & 0x0f) << 4) as u8; // len=(0)+3=3
         s.push(lo);
         s.push(hi);
-        let out = okumura_lzss(&s, 5, BitOrder::LsbFirst, 0x00).unwrap();
+        let out = okumura_lzss_with_limit(&s, 5, BitOrder::LsbFirst, 0x00, 5).unwrap();
         assert_eq!(&out, b"ABABA");
     }
 
@@ -754,18 +803,27 @@ mod tests {
         assert_eq!(outcome.consumed, encoded.len());
 
         assert!(matches!(
-            okumura_lzss_consumed_with_limit(&[0, 0, 0], 1, BitOrder::LsbFirst, 0, 1,),
+            okumura_lzss_consumed_with_config(
+                &[0, 0, 0],
+                1,
+                OkumuraConfig::new(BitOrder::LsbFirst, 0),
+                1,
+            ),
             Err(OkumuraDecodeError::TokenOvershoot {
                 produced: 0,
                 token_len: 3,
                 expected: 1,
             })
         ));
+        assert!(matches!(
+            okumura_lzss_consumed_with_limit(&[0, 0, 0], 1, BitOrder::LsbFirst, 0, 1),
+            Err(formatkit_core::Error::Malformed(_))
+        ));
         // The compatibility decoder retains the retail-style truncation of a
         // final match at the requested output boundary.
         assert_eq!(
-            okumura_lzss(&[0, 0, 0], 1, BitOrder::LsbFirst, 0),
-            Some(vec![0])
+            okumura_lzss_with_limit(&[0, 0, 0], 1, BitOrder::LsbFirst, 0, 1).unwrap(),
+            vec![0]
         );
     }
 
@@ -838,11 +896,11 @@ mod tests {
                     let config = OkumuraConfig::new(order, fill).with_initial_cursor(0xFEE);
                     assert_eq!(
                         okumura_lzss_with_config(&enc, len, config, usize::MAX).ok(),
-                        okumura_lzss_with_limit(&enc, len, order, fill, usize::MAX)
+                        okumura_lzss_with_limit(&enc, len, order, fill, usize::MAX).ok()
                     );
                     assert_eq!(
-                        okumura_lzss_consumed_with_config(&enc, len, config, len),
-                        okumura_lzss_consumed_with_limit(&enc, len, order, fill, len)
+                        okumura_lzss_consumed_with_config(&enc, len, config, len).ok(),
+                        okumura_lzss_consumed_with_limit(&enc, len, order, fill, len).ok()
                     );
                     assert_eq!(
                         okumura_lzss_to_end_with_config(&enc, config, usize::MAX),
@@ -852,7 +910,7 @@ mod tests {
                     if len > 1 {
                         assert_eq!(
                             okumura_lzss_with_config(&enc, len - 1, config, usize::MAX).ok(),
-                            okumura_lzss_with_limit(&enc, len - 1, order, fill, usize::MAX)
+                            okumura_lzss_with_limit(&enc, len - 1, order, fill, usize::MAX).ok()
                         );
                     }
                 }
@@ -888,8 +946,8 @@ mod tests {
     }
 
     #[test]
-    fn short_stream_is_none() {
-        assert!(okumura_lzss(&[0xff, b'a'], 4, BitOrder::LsbFirst, 0).is_none());
+    fn short_stream_is_err() {
+        assert!(okumura_lzss_with_limit(&[0xff, b'a'], 4, BitOrder::LsbFirst, 0, 4).is_err());
     }
 
     #[test]

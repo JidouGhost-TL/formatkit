@@ -12,19 +12,13 @@ use formatkit_core::{Error, LsbBitCursor, LsbBitWriter, MsbBitCursor, MsbBitWrit
 /// Maximum supported canonical Huffman code length in bits.
 pub const MAX_HUFFMAN_CODE_BITS: u8 = 32;
 
-/// Bit ordering used when serializing or reading canonical Huffman codes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HuffmanBitOrder {
-    /// Codes are read and written most-significant bit first.
-    MsbFirst,
-    /// Codes are bit-reversed and read/written least-significant bit first.
-    LsbFirst,
-}
+/// Bit ordering used when serializing or reading canonical Huffman codes (re-exported from `formatkit-core`).
+pub use formatkit_core::BitOrder;
 
 /// One symbol's canonical code and bit length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanonicalCode {
-    /// Bit pattern in the requested [`HuffmanBitOrder`], stored in the low `length` bits.
+    /// Bit pattern in the requested [`BitOrder`], stored in the low `length` bits.
     pub code: u32,
     /// Number of significant bits (`1..=32`).
     pub length: u8,
@@ -180,14 +174,14 @@ impl CanonicalHuffmanTable {
 
     /// Look up the canonical code for `symbol` in `bit_order`, or `None` if absent.
     #[must_use]
-    pub fn code_for(&self, symbol: usize, bit_order: HuffmanBitOrder) -> Option<CanonicalCode> {
+    pub fn code_for(&self, symbol: usize, bit_order: BitOrder) -> Option<CanonicalCode> {
         let &(msb_code, length) = self.codes.get(symbol)?;
         if length == 0 {
             return None;
         }
         let code = match bit_order {
-            HuffmanBitOrder::MsbFirst => msb_code,
-            HuffmanBitOrder::LsbFirst => reverse_bits(msb_code, length),
+            BitOrder::MsbFirst => msb_code,
+            BitOrder::LsbFirst => reverse_bits(msb_code, length),
         };
         Some(CanonicalCode { code, length })
     }
@@ -239,19 +233,19 @@ impl CanonicalHuffmanTable {
     pub fn decode_symbols(
         &self,
         bytes: &[u8],
-        bit_order: HuffmanBitOrder,
+        bit_order: BitOrder,
         symbol_count: usize,
     ) -> Result<(Vec<usize>, usize)> {
         let mut out = Vec::with_capacity(symbol_count.min(64 * 1024));
         match bit_order {
-            HuffmanBitOrder::MsbFirst => {
+            BitOrder::MsbFirst => {
                 let mut cursor = MsbBitCursor::new(bytes);
                 for _ in 0..symbol_count {
                     out.push(self.decode_symbol_msb(&mut cursor)?);
                 }
                 Ok((out, cursor.byte_extent()))
             }
-            HuffmanBitOrder::LsbFirst => {
+            BitOrder::LsbFirst => {
                 let mut cursor = LsbBitCursor::new(bytes);
                 for _ in 0..symbol_count {
                     out.push(self.decode_symbol_lsb(&mut cursor)?);
@@ -263,30 +257,30 @@ impl CanonicalHuffmanTable {
 
     /// Encode `symbols` into a contiguous bitstream in `bit_order` (zero-padded
     /// to a byte boundary at the end).
-    pub fn encode_symbols(&self, symbols: &[usize], bit_order: HuffmanBitOrder) -> Result<Vec<u8>> {
+    pub fn encode_symbols(&self, symbols: &[usize], bit_order: BitOrder) -> Result<Vec<u8>> {
         match bit_order {
-            HuffmanBitOrder::MsbFirst => {
+            BitOrder::MsbFirst => {
                 let mut writer = MsbBitWriter::new();
                 for &sym in symbols {
-                    let cc = self.code_for(sym, HuffmanBitOrder::MsbFirst).ok_or(
-                        Error::InvalidField {
+                    let cc = self
+                        .code_for(sym, BitOrder::MsbFirst)
+                        .ok_or(Error::InvalidField {
                             what: "Huffman symbol",
                             value: sym as u64,
-                        },
-                    )?;
+                        })?;
                     writer.write_bits(cc.code, u32::from(cc.length))?;
                 }
                 Ok(writer.finish())
             }
-            HuffmanBitOrder::LsbFirst => {
+            BitOrder::LsbFirst => {
                 let mut writer = LsbBitWriter::new();
                 for &sym in symbols {
-                    let cc = self.code_for(sym, HuffmanBitOrder::LsbFirst).ok_or(
-                        Error::InvalidField {
+                    let cc = self
+                        .code_for(sym, BitOrder::LsbFirst)
+                        .ok_or(Error::InvalidField {
                             what: "Huffman symbol",
                             value: sym as u64,
-                        },
-                    )?;
+                        })?;
                     writer.write_bits(cc.code, u32::from(cc.length))?;
                 }
                 Ok(writer.finish())
@@ -444,21 +438,21 @@ mod tests {
         assert_eq!(table.max_code_length(), 3);
         assert_eq!(table.symbol_count(), 4);
         assert_eq!(
-            table.code_for(0, HuffmanBitOrder::MsbFirst),
+            table.code_for(0, BitOrder::MsbFirst),
             Some(CanonicalCode {
                 code: 0b0,
                 length: 1
             })
         );
         assert_eq!(
-            table.code_for(2, HuffmanBitOrder::MsbFirst),
+            table.code_for(2, BitOrder::MsbFirst),
             Some(CanonicalCode {
                 code: 0b110,
                 length: 3
             })
         );
         assert_eq!(
-            table.code_for(2, HuffmanBitOrder::LsbFirst),
+            table.code_for(2, BitOrder::LsbFirst),
             Some(CanonicalCode {
                 code: 0b011,
                 length: 3
@@ -466,7 +460,7 @@ mod tests {
         );
 
         let message = [0, 1, 2, 3, 2, 1, 0, 3, 3, 0];
-        for order in [HuffmanBitOrder::MsbFirst, HuffmanBitOrder::LsbFirst] {
+        for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
             let encoded = table.encode_symbols(&message, order).unwrap();
             let (decoded, consumed) = table
                 .decode_symbols(&encoded, order, message.len())
@@ -505,7 +499,7 @@ mod tests {
         assert!(table.is_complete());
 
         let symbols: Vec<usize> = (0..freqs.len()).collect();
-        for order in [HuffmanBitOrder::MsbFirst, HuffmanBitOrder::LsbFirst] {
+        for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
             let encoded = table.encode_symbols(&symbols, order).unwrap();
             let (decoded, _) = table
                 .decode_symbols(&encoded, order, symbols.len())
@@ -535,7 +529,7 @@ mod tests {
         assert!(table.max_code_length() <= 12);
 
         let message: Vec<usize> = (0..256).collect();
-        for order in [HuffmanBitOrder::MsbFirst, HuffmanBitOrder::LsbFirst] {
+        for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
             let encoded = table.encode_symbols(&message, order).unwrap();
             let (decoded, consumed) = table
                 .decode_symbols(&encoded, order, message.len())

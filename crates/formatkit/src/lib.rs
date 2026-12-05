@@ -6,12 +6,18 @@
 //! - [`catalog`] (`formatkit-catalog`): open format identities, detection, and operation contracts
 //! - [`runtime`] (`formatkit-runtime`): explicit owner-module composition and dispatch
 //!
-//! Optional crates are gated behind Cargo features:
+//! Optional crates and features are explicitly opted in:
+//! - `shift-jis` → Shift-JIS text support in `formatkit-core`
 //! - `archive` → `archive` (`formatkit-archive`)
 //! - `pixel` → `pixel` (`formatkit-pixel`): unified `Pixel16Format`, chunky/planar 8×8 tiles, Morton swizzle, swatches & `.act`, DXT/masked codecs
-//! - `codec` → `codec` (`formatkit-codec`): DEFLATE/zlib, LZSS/Okumura/FlagLZSS, LZO1X, BPE, RLE, bit pack/unpack, PNG, GIF87a/89a, PCX, TGA, DDS, IMA ADPCM, SMF, SF2
+//! - `codec` → `codec` (`formatkit-codec`): pure compression (LZ sinks, DEFLATE/zlib, LZSS/Okumura/FlagLZSS, LZO1X, BPE, RLE, Huffman, RNC, bit pack/unpack)
+//! - `image` → `image` (`formatkit-image`): PNG, GIF87a/89a, PCX, TGA (plus `dds` for DDS)
+//! - `audio` → `audio` (`formatkit-audio`): RIFF/WAVE, IMA ADPCM, SMF, SoundFont 2
+//! - `deflate` → DEFLATE/zlib compression in `formatkit-codec` and compressed PNG in `formatkit-image`
+//! - `dds` → DDS support in `formatkit-image`
+//! - `lzma` → LZMA-alone decoding in `formatkit-codec` (implies `std`)
 //! - `patch` → `patch` (`formatkit-patch`)
-//! - `gltf` → `gltf` (`formatkit-gltf`): glTF 2.0 `.glb`/split builder, Euler/TRS/matrix/skin-weight transforms, and topology iterators
+//! - `gltf` → `gltf` (`formatkit-gltf`): declarative handle-typed glTF 2.0 `.glb`/split builder and transforms
 //! - `corpus` → `corpus` (`formatkit-corpus`) and `corpus_test` (`formatkit-corpus-test`)
 //!
 //! `std` (default) enables the standard-library services of every enabled
@@ -22,6 +28,8 @@
 
 #[cfg(feature = "archive")]
 pub use formatkit_archive as archive;
+#[cfg(feature = "audio")]
+pub use formatkit_audio as audio;
 pub use formatkit_catalog as catalog;
 #[cfg(feature = "codec")]
 pub use formatkit_codec as codec;
@@ -32,10 +40,11 @@ pub use formatkit_corpus as corpus;
 pub use formatkit_corpus_test as corpus_test;
 #[cfg(feature = "gltf")]
 pub use formatkit_gltf as gltf;
+#[cfg(feature = "image")]
+pub use formatkit_image as image;
 pub use formatkit_layout as layout;
+#[cfg(feature = "patch")]
+pub use formatkit_patch as patch;
 #[cfg(feature = "pixel")]
 pub use formatkit_pixel as pixel;
 pub use formatkit_runtime as runtime;
-
-#[cfg(feature = "patch")]
-pub use formatkit_patch as patch;

@@ -1,4 +1,5 @@
 use crate::bytes::Endian;
+use crate::error::{Error, Result};
 use crate::prelude::*;
 
 #[derive(Default)]
@@ -102,11 +103,25 @@ impl Writer {
             Endian::Big => self.u16_be(v),
         }
     }
+    /// Write an `i16` in the specified byte order.
+    pub fn i16_endian(&mut self, v: i16, endian: Endian) {
+        match endian {
+            Endian::Little => self.i16_le(v),
+            Endian::Big => self.i16_be(v),
+        }
+    }
     /// Write a `u32` in the specified byte order.
     pub fn u32_endian(&mut self, v: u32, endian: Endian) {
         match endian {
             Endian::Little => self.u32_le(v),
             Endian::Big => self.u32_be(v),
+        }
+    }
+    /// Write an `i32` in the specified byte order.
+    pub fn i32_endian(&mut self, v: i32, endian: Endian) {
+        match endian {
+            Endian::Little => self.i32_le(v),
+            Endian::Big => self.i32_be(v),
         }
     }
     /// Write a `u64` in the specified byte order.
@@ -115,6 +130,77 @@ impl Writer {
             Endian::Little => self.u64_le(v),
             Endian::Big => self.u64_be(v),
         }
+    }
+    /// Write an `i64` in the specified byte order.
+    pub fn i64_endian(&mut self, v: i64, endian: Endian) {
+        match endian {
+            Endian::Little => self.i64_le(v),
+            Endian::Big => self.i64_be(v),
+        }
+    }
+    /// Write the low 24 bits of `v` as a 3-byte integer in the specified byte order.
+    pub fn u24_endian(&mut self, v: u32, endian: Endian) {
+        match endian {
+            Endian::Little => self.u24_le(v),
+            Endian::Big => self.u24_be(v),
+        }
+    }
+    /// Write an IEEE-754 `f32` in the specified byte order.
+    pub fn f32_endian(&mut self, v: f32, endian: Endian) {
+        match endian {
+            Endian::Little => self.f32_le(v),
+            Endian::Big => self.f32_be(v),
+        }
+    }
+    /// Write an IEEE-754 `f64` in the specified byte order.
+    pub fn f64_endian(&mut self, v: f64, endian: Endian) {
+        match endian {
+            Endian::Little => self.f64_le(v),
+            Endian::Big => self.f64_be(v),
+        }
+    }
+
+    fn patch_bytes(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let available = self.buf.len().saturating_sub(offset);
+        let end = offset.checked_add(bytes.len()).ok_or(Error::Truncated {
+            offset,
+            needed: bytes.len(),
+            available,
+        })?;
+        if end > self.buf.len() {
+            return Err(Error::Truncated {
+                offset,
+                needed: bytes.len(),
+                available,
+            });
+        }
+        self.buf[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Overwrite a little-endian `u16` at byte `offset`.
+    pub fn patch_u16_le(&mut self, offset: usize, v: u16) -> Result<()> {
+        self.patch_bytes(offset, &v.to_le_bytes())
+    }
+    /// Overwrite a big-endian `u16` at byte `offset`.
+    pub fn patch_u16_be(&mut self, offset: usize, v: u16) -> Result<()> {
+        self.patch_bytes(offset, &v.to_be_bytes())
+    }
+    /// Overwrite a little-endian `u32` at byte `offset`.
+    pub fn patch_u32_le(&mut self, offset: usize, v: u32) -> Result<()> {
+        self.patch_bytes(offset, &v.to_le_bytes())
+    }
+    /// Overwrite a big-endian `u32` at byte `offset`.
+    pub fn patch_u32_be(&mut self, offset: usize, v: u32) -> Result<()> {
+        self.patch_bytes(offset, &v.to_be_bytes())
+    }
+    /// Overwrite a little-endian `u64` at byte `offset`.
+    pub fn patch_u64_le(&mut self, offset: usize, v: u64) -> Result<()> {
+        self.patch_bytes(offset, &v.to_le_bytes())
+    }
+    /// Overwrite a big-endian `u64` at byte `offset`.
+    pub fn patch_u64_be(&mut self, offset: usize, v: u64) -> Result<()> {
+        self.patch_bytes(offset, &v.to_be_bytes())
     }
     /// Append `count` copies of `byte`.
     pub fn pad(&mut self, count: usize, byte: u8) {
@@ -289,5 +375,82 @@ mod tests {
         assert_eq!(r.bytes(3).unwrap(), &[0xEE, 0xEE, 0xEE]);
         let pad_rem = r.rest();
         assert!(pad_rem.iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn full_endian_parity_and_backpatching_round_trip() {
+        use crate::reader::Reader;
+
+        let mut w = Writer::new();
+        w.i16_endian(-1234, Endian::Little);
+        w.i16_endian(-5678, Endian::Big);
+        w.i32_endian(-0x1234_5678, Endian::Little);
+        w.i32_endian(0x1234_5678, Endian::Big);
+        w.i64_endian(i64::MIN, Endian::Little);
+        w.i64_endian(i64::MAX, Endian::Big);
+        w.u24_endian(0x12_3456, Endian::Little);
+        w.u24_endian(0xAB_CDEF, Endian::Big);
+        w.f32_endian(1.25f32, Endian::Little);
+        w.f32_endian(-2.5f32, Endian::Big);
+        w.f64_endian(3.5f64, Endian::Little);
+        w.f64_endian(-4.25f64, Endian::Big);
+
+        let p16_le = w.len();
+        w.u16_le(0);
+        let p16_be = w.len();
+        w.u16_be(0);
+        let p32_le = w.len();
+        w.u32_le(0);
+        let p32_be = w.len();
+        w.u32_be(0);
+        let p64_le = w.len();
+        w.u64_le(0);
+        let p64_be = w.len();
+        w.u64_be(0);
+
+        w.patch_u16_le(p16_le, 0x1122).unwrap();
+        w.patch_u16_be(p16_be, 0x3344).unwrap();
+        w.patch_u32_le(p32_le, 0x5566_7788).unwrap();
+        w.patch_u32_be(p32_be, 0x99AA_BBCC).unwrap();
+        w.patch_u64_le(p64_le, 0x0102_0304_0506_0708).unwrap();
+        w.patch_u64_be(p64_be, 0x1112_1314_1516_1718).unwrap();
+
+        assert!(w.patch_u16_le(w.len() - 1, 0).is_err());
+        assert!(w.patch_u32_be(w.len() - 3, 0).is_err());
+        assert!(w.patch_u64_le(usize::MAX, 0).is_err());
+
+        let bytes = w.into_vec();
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i16_endian(Endian::Little).unwrap(), -1234);
+        assert_eq!(r.i16_endian(Endian::Big).unwrap(), -5678);
+        assert_eq!(r.i32_endian(Endian::Little).unwrap(), -0x1234_5678);
+        assert_eq!(r.i32_endian(Endian::Big).unwrap(), 0x1234_5678);
+        assert_eq!(r.i64_endian(Endian::Little).unwrap(), i64::MIN);
+        assert_eq!(r.i64_endian(Endian::Big).unwrap(), i64::MAX);
+        assert_eq!(r.u24_endian(Endian::Little).unwrap(), 0x12_3456);
+        assert_eq!(r.u24_endian(Endian::Big).unwrap(), 0xAB_CDEF);
+        assert_eq!(
+            r.f32_endian(Endian::Little).unwrap().to_bits(),
+            1.25f32.to_bits()
+        );
+        assert_eq!(
+            r.f32_endian(Endian::Big).unwrap().to_bits(),
+            (-2.5f32).to_bits()
+        );
+        assert_eq!(
+            r.f64_endian(Endian::Little).unwrap().to_bits(),
+            3.5f64.to_bits()
+        );
+        assert_eq!(
+            r.f64_endian(Endian::Big).unwrap().to_bits(),
+            (-4.25f64).to_bits()
+        );
+        assert_eq!(r.u16_le().unwrap(), 0x1122);
+        assert_eq!(r.u16_be().unwrap(), 0x3344);
+        assert_eq!(r.u32_le().unwrap(), 0x5566_7788);
+        assert_eq!(r.u32_be().unwrap(), 0x99AA_BBCC);
+        assert_eq!(r.u64_le().unwrap(), 0x0102_0304_0506_0708);
+        assert_eq!(r.u64_be().unwrap(), 0x1112_1314_1516_1718);
+        assert_eq!(r.remaining(), 0);
     }
 }

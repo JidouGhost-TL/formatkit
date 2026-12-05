@@ -605,7 +605,7 @@
     {
       "crate": "formatkit-codec",
       "module": "gzip",
-      "path": "formatkit_codec::gzip::{gzip_with_limit, gzip_one_with_limit, gzip_compress}",
+      "path": "formatkit_codec::gzip::{gzip_decompress_with_limit, gzip_decompress_one_with_limit, gzip_compress}",
       "summary": "Bounded gzip decompression (single-member and multi-member) with consumed-extent tracking and gzip compression.",
       "domain_aliases": ["gzip", "RFC 1952", "gz"],
       "use_when": "Decompressing or compressing gzip-framed streams with output bounds.",
@@ -724,73 +724,103 @@
     },
     {
       "crate": "formatkit-codec",
+      "module": "lz",
+      "path": "formatkit_codec::lz::{LzSink, LinearSink, RingSink, LzSinkConfig, LzAction, decode_lz, decode_lz_with_work, interleave_planes, interleave_planes_padded, deinterleave_planes}",
+      "summary": "Orthogonal stack-backed LZ output sinks (LinearSink + stack-allocated RingSink<const N: usize>), bounded decode drivers with WorkBudget accounting, and byte-plane interleave/deinterleave helpers.",
+      "domain_aliases": ["LZ sink", "ring buffer sink", "LZSS driver", "plane interleave", "deinterleave"],
+      "use_when": "Implementing a custom LZ77/LZSS/RLE-hybrid token parser over a bounded linear or stack-backed ring sink.",
+      "avoid_when": "An existing standard codec (okumura, flag_lzss, inflate, lzo1x) already matches the stream grammar.",
+      "feature_gate": "formatkit/codec"
+    },
+    {
+      "crate": "formatkit-audio",
+      "module": "wav",
+      "path": "formatkit_audio::wav::{wav_header_pcm, wav_bytes_pcm_with_loops, wav_smpl_chunk, parse_wav_smpl_loops, parse_wav, WavLoopKind, WavLoop, WavFormatTag, WavFmt, ParsedWav}",
+      "summary": "RIFF/WAVE PCM reader and writer with smpl loop-chunk parsing and serialization.",
+      "domain_aliases": ["WAV", "WAVE", "RIFF", "PCM audio", "smpl chunk", "loop points"],
+      "use_when": "Reading or writing RIFF/WAVE PCM containers or smpl loop metadata.",
+      "avoid_when": "Only raw in-memory PCM samples without a RIFF container are needed (use formatkit_core::Pcm).",
+      "feature_gate": "formatkit/audio"
+    },
+    {
+      "crate": "formatkit-audio",
       "module": "ima_adpcm",
-      "path": "formatkit_codec::ima_adpcm::{ImaAdpcmState, ImaAdpcmHeader, ImaNibbleOrder, ImaHeaderSample, decode_ima_adpcm_codes, decode_ima_adpcm_block, encode_ima_adpcm_codes, encode_ima_adpcm_codes_exact, encode_ima_adpcm_codes_nearest, encode_ima_adpcm_block, IMA_STEP_TABLE, IMA_INDEX_TABLE, IMA_MAX_STEP_INDEX}",
+      "path": "formatkit_audio::ima_adpcm::{ImaAdpcmState, ImaAdpcmHeader, ImaNibbleOrder, ImaHeaderSample, decode_ima_adpcm_codes, decode_ima_adpcm_block, encode_ima_adpcm_codes, encode_ima_adpcm_codes_exact, encode_ima_adpcm_codes_nearest, encode_ima_adpcm_block, IMA_STEP_TABLE, IMA_INDEX_TABLE, IMA_MAX_STEP_INDEX}",
       "summary": "IMA ADPCM reference step/index tables and 4-bit code decode/encode with explicit nibble order, a 4-byte LE predictor/step-index block header, header-sample policy, nearest-code encoding, and an exact re-encoder that reproduces decoded PCM.",
       "domain_aliases": ["IMA ADPCM", "DVI ADPCM", "ADPCM", "4-bit audio", "step index", "audio codec"],
       "use_when": "Decoding or writing 4-bit IMA ADPCM sample data whose container framing (headers, interleave, block sizes) stays with the format owner.",
       "avoid_when": "The stream is a different ADPCM family (e.g. per-block coefficient ADPCM) or needs per-channel interleaved block layouts handled in one call.",
-      "feature_gate": "formatkit/codec"
+      "feature_gate": "formatkit/audio"
     },
     {
-      "crate": "formatkit-codec",
+      "crate": "formatkit-audio",
       "module": "smf",
-      "path": "formatkit_codec::smf::{read_smf, write_smf, SmfFile, SmfTrack, SmfEvent, SmfTimedEvent, SmfFormat, SmfDivision, SmfTextKind, SmfWriteOptions, write_smf_vlq, read_smf_vlq, SMF_MAX_VLQ}",
+      "path": "formatkit_audio::smf::{read_smf, write_smf, SmfFile, SmfTrack, SmfEvent, SmfTimedEvent, SmfFormat, SmfDivision, SmfTextKind, SmfWriteOptions, write_smf_vlq, read_smf_vlq, SMF_MAX_VLQ}",
       "summary": "Standard MIDI File 1.0 reader and writer: format 0/1/2, metrical or SMPTE division, absolute-tick tracks, channel/meta/SysEx events, running status, strict MTrk validation, and VLQ encode/decode.",
       "domain_aliases": ["MIDI", "SMF", "standard MIDI file", ".mid export", ".mid parser", "sequence export", "variable-length quantity", "running status", "MThd", "MTrk"],
       "use_when": "Reading or exporting Standard MIDI Files once the owner handles any format-specific sequence translation.",
       "avoid_when": "Encoding or decoding a proprietary sequence bytecode.",
-      "feature_gate": "formatkit/codec"
+      "feature_gate": "formatkit/audio"
     },
     {
-      "crate": "formatkit-codec",
+      "crate": "formatkit-audio",
       "module": "sf2",
-      "path": "formatkit_codec::sf2::{write_sf2, validate_sf2, Sf2Font, Sf2Info, Sf2Sample, Sf2SampleType, Sf2Instrument, Sf2Preset, Sf2Zone, Sf2Generator, Sf2Summary}",
+      "path": "formatkit_audio::sf2::{write_sf2, validate_sf2, Sf2Font, Sf2Info, Sf2Sample, Sf2SampleType, Sf2Instrument, Sf2Preset, Sf2Zone, Sf2Generator, Sf2Summary}",
       "summary": "SoundFont 2.04 (.sf2) RIFF sfbk writer (INFO, sdta/smpl with 46-sample terminal padding, pdta tables and terminal records) and structural validator.",
       "domain_aliases": ["SoundFont", "SF2", "sfbk", "soundbank", "wavetable bank", "instrument bank"],
       "use_when": "Serializing or structurally validating standard SoundFont 2.04 (.sf2) soundbanks from neutral PCM samples, instruments, and presets.",
       "avoid_when": "Parsing platform-specific instrument or voicegroup tables directly (translate them to Sf2Font in the format owner).",
-      "feature_gate": "formatkit/codec"
+      "feature_gate": "formatkit/audio"
     },
     {
-      "crate": "formatkit-codec",
+      "crate": "formatkit-image",
       "module": "png",
-      "path": "formatkit_codec::png::{decode_png_rgba, encode_rgba_png, encode_rgba_png_with, PngEncodeOptions, PngCompression, PngFilter}",
-      "summary": "Self-contained PNG RGBA8888 decoder and encoder; encode_rgba_png emits byte-stable stored blocks, encode_rgba_png_with adds DEFLATE compression and adaptive scanline filtering.",
+      "path": "formatkit_image::png::{decode_png_rgba, encode_png_rgba, PngEncodeOptions, PngCompression, PngFilter}",
+      "summary": "Self-contained PNG RGBA8888 decoder and encoder; stored blocks work without deflate, and optional deflate adds compressed IDAT with adaptive scanline filtering.",
       "domain_aliases": ["PNG", "image codec", "lossless image", "compressed PNG", "PNG filter", "sprite sheet export"],
-      "use_when": "Importing or exporting RGBA8888 PNG images without external image-crate dependencies; use encode_rgba_png_with(PngEncodeOptions::COMPRESSED) for compact preview sheets.",
+      "use_when": "Importing or exporting RGBA8888 PNG images without external image-crate dependencies.",
       "avoid_when": "Preserving indexed palettes or PNG ancillary metadata chunks is required.",
-      "feature_gate": "formatkit/codec"
+      "feature_gate": "formatkit/image"
     },
     {
-      "crate": "formatkit-codec",
+      "crate": "formatkit-image",
+      "module": "gif",
+      "path": "formatkit_image::gif::{decode_gif, decode_gif_first_frame_rgba, encode_gif, GifDisposal, GifEncodeFrame, GifFrame, GifImage, GifVersion}",
+      "summary": "Pure no_std + alloc GIF87a/89a decoder and GIF89a LZW encoder with cumulative memory-bomb protection.",
+      "domain_aliases": ["GIF", "GIF87a", "GIF89a", "animated GIF", "LZW image"],
+      "use_when": "Decoding or encoding GIF87a/89a single- or multi-frame indexed images.",
+      "avoid_when": "True-color 32-bit RGBA without palette quantization is required (use png or tga).",
+      "feature_gate": "formatkit/image"
+    },
+    {
+      "crate": "formatkit-image",
       "module": "pcx",
-      "path": "formatkit_codec::pcx::{decode_pcx_rgba, encode_pcx_rgba, encode_pcx_indexed}",
+      "path": "formatkit_image::pcx::{decode_pcx_rgba, encode_pcx_rgba, encode_pcx_indexed}",
       "summary": "PCX image decoder (to RGBA) and RGBA/indexed encoder.",
       "domain_aliases": ["PCX", "ZSoft PCX", "indexed image"],
       "use_when": "Decoding or encoding PCX raster images.",
       "avoid_when": "Another standard image container (PNG, TGA, DDS) is required.",
-      "feature_gate": "formatkit/codec"
+      "feature_gate": "formatkit/image"
     },
     {
-      "crate": "formatkit-codec",
+      "crate": "formatkit-image",
       "module": "tga",
-      "path": "formatkit_codec::tga::{decode_tga_rgba, encode_tga_rgba, encode_tga_indexed, has_tga_footer, TgaHeader, TgaEncoding, TgaOrigin}",
+      "path": "formatkit_image::tga::{decode_tga_rgba, encode_tga_rgba, encode_tga_indexed, has_tga_footer, TgaHeader, TgaEncoding, TgaOrigin}",
       "summary": "Truevision TGA header inspection, footer detection, RGBA decoding, and RGBA/indexed encoding.",
       "domain_aliases": ["TGA", "Targa", "Truevision"],
       "use_when": "Decoding or encoding uncompressed or RLE-compressed TGA images.",
       "avoid_when": "Another standard image container (PNG, PCX, DDS) is required.",
-      "feature_gate": "formatkit/codec"
+      "feature_gate": "formatkit/image"
     },
     {
-      "crate": "formatkit-codec",
+      "crate": "formatkit-image",
       "module": "dds",
-      "path": "formatkit_codec::dds::{Dds, DdsFormat, DdsRect, DdsPatch, DdsPatchLevel, encode_dds_level, encode_dds_like, patch_dds_rects}",
+      "path": "formatkit_image::dds::{Dds, DdsFormat, DdsRect, DdsPatch, DdsPatchLevel, decode_dds_rgba, encode_dds_level, encode_dds_like, patch_dds_rects}",
       "summary": "DDS texture container parsing, DXT/uncompressed decoding, mip-level encoding, and rectangular patching.",
       "domain_aliases": ["DDS", "DirectDraw Surface", "DXT", "S3TC", "mipmap texture"],
       "use_when": "Parsing, decoding, re-encoding, or rect-patching DDS textures.",
       "avoid_when": "Only raw S3TC/DXT block decoding without a DDS header is needed (use formatkit_pixel::dxt).",
-      "feature_gate": "formatkit-codec/dds (default)"
+      "feature_gate": "formatkit/dds"
     },
     {
       "crate": "formatkit-patch",

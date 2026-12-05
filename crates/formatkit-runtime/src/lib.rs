@@ -32,6 +32,7 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+#![allow(deprecated)]
 
 extern crate alloc;
 
@@ -560,6 +561,7 @@ pub enum ModuleState {
     /// Preserves old executable compatibility projections while contributing no
     /// operation to the new strict lookup. These rows remain counted migration
     /// debt, not a second long-term dispatch authority.
+    #[deprecated(since = "0.2.0", note = "scheduled for removal in 0.3.0")]
     Legacy,
     /// Owner-authorized row whose named operations have typed callbacks and
     /// syntax-valid proof selectors. Exact Cargo proof resolution is an external
@@ -627,6 +629,7 @@ impl PartialOrd for OperationId {
 
 /// Today's contract/provider payloads, retained without inventing a universal
 /// operation callback or AST. This adapter is not the operation namespace.
+#[deprecated(since = "0.2.0", note = "scheduled for removal in 0.3.0")]
 #[derive(Clone, Copy, Debug)]
 pub enum ExistingExecutableOperation {
     Namespace {
@@ -637,6 +640,7 @@ pub enum ExistingExecutableOperation {
     /// `ReadBudget` bridge. This declaration informs product default-budget
     /// policy only; caller-supplied finite physical-I/O limits remain enforced
     /// by `WorkBudget` before the bridge callback is entered.
+    #[deprecated(since = "0.2.0", note = "scheduled for removal in 0.3.0")]
     NamespaceReadBridge {
         contract: &'static NamespaceMountContract,
         provider: &'static NamespaceProvider,

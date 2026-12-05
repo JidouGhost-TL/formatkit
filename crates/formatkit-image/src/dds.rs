@@ -9,7 +9,7 @@ use crate::prelude::*;
 
 use formatkit_core::{Error, Image, Result};
 use formatkit_pixel::{
-    decode_dxt, decode_masked, is_contiguous, mip_extent, rgb565_to_rgba, ChannelMasks, DxtFormat,
+    decode_dxt, decode_masked, is_contiguous, mip_extent, ChannelMasks, DxtFormat, Pixel16Format,
 };
 
 /// `"DDS "`, little-endian, at offset 0.
@@ -333,20 +333,16 @@ impl<'a> Dds<'a> {
         Image::try_new(width, height, rgba)
     }
 
-    /// Decode one level of one face to RGBA8888.
-    pub fn decode_level(&self, face: u32, level: u32) -> Result<Image> {
-        self.decode_level_with_limit(face, level, u64::MAX)
-    }
-
     /// Decode the base level of the first face, enforcing `max_pixels` before decoding.
     pub fn decode_with_limit(&self, max_pixels: u64) -> Result<Image> {
         self.decode_level_with_limit(0, 0, max_pixels)
     }
+}
 
-    /// Decode the base level of the first face.
-    pub fn decode(&self) -> Result<Image> {
-        self.decode_level(0, 0)
-    }
+/// Parse a DDS stream and decode its base level (face 0, mip 0) to RGBA8888,
+/// enforcing `max_pixels` before decoding.
+pub fn decode_dds_rgba(bytes: &[u8], max_pixels: u64) -> Result<Image> {
+    Dds::parse(bytes)?.decode_with_limit(max_pixels)
 }
 
 fn chain_len(format: DdsFormat, width: u32, height: u32, mip_levels: u32) -> u64 {
@@ -483,9 +479,18 @@ pub struct DdsPatch {
     pub levels: Vec<DdsPatchLevel>,
 }
 
-/// Encode one tightly packed RGBA8888 image into a DDS surface level.
-pub fn encode_dds_level(image: &Image, format: DdsFormat) -> Result<Vec<u8>> {
+/// Encode one tightly packed RGBA8888 image into a DDS surface level, enforcing
+/// `max_bytes` before allocating.
+pub fn encode_dds_level(image: &Image, format: DdsFormat, max_bytes: usize) -> Result<Vec<u8>> {
     image.validate()?;
+    let expected = format.level_len(image.width, image.height);
+    if expected > max_bytes as u64 {
+        return Err(Error::ResourceLimit {
+            resource: "DDS level bytes",
+            requested: expected,
+            limit: max_bytes as u64,
+        });
+    }
     match format {
         DdsFormat::Dxt(format) => encode_dxt(image, format),
         DdsFormat::Uncompressed {
@@ -495,12 +500,13 @@ pub fn encode_dds_level(image: &Image, format: DdsFormat) -> Result<Vec<u8>> {
     }
 }
 
-/// Rebuild every declared mip behind an unchanged 128-byte DDS template.
+/// Rebuild every declared mip behind an unchanged 128-byte DDS template,
+/// enforcing `max_bytes` before allocating.
 ///
 /// Mips are generated from the previous level with an integer RGBA 2×2 box
 /// filter, rounding to nearest. Cubemaps are refused because one source image
 /// cannot author multiple independently meaningful faces.
-pub fn encode_dds_like(template: &[u8], source: &Image) -> Result<Vec<u8>> {
+pub fn encode_dds_like(template: &[u8], source: &Image, max_bytes: usize) -> Result<Vec<u8>> {
     let dds = exact_template(template)?;
     validate_source(&dds, source)?;
     if dds.faces() != 1 || dds.is_cubemap() {
@@ -508,11 +514,18 @@ pub fn encode_dds_like(template: &[u8], source: &Image) -> Result<Vec<u8>> {
             "DDS authoring from one image does not support cubemaps".into(),
         ));
     }
+    if template.len() > max_bytes {
+        return Err(Error::ResourceLimit {
+            resource: "DDS output bytes",
+            requested: template.len() as u64,
+            limit: max_bytes as u64,
+        });
+    }
     let chain = mip_chain(source, dds.mip_levels())?;
     let mut out = Vec::with_capacity(template.len());
     out.extend_from_slice(&template[..HEADER_LEN]);
     for image in &chain {
-        out.extend_from_slice(&encode_dds_level(image, dds.format())?);
+        out.extend_from_slice(&encode_dds_level(image, dds.format(), max_bytes)?);
     }
     if out.len() != template.len() {
         return Err(Error::InvalidField {
@@ -897,7 +910,12 @@ fn rgb_to_565(red: u8, green: u8, blue: u8) -> u16 {
 }
 
 fn color_palette(c0: u16, c1: u16, punchthrough: bool) -> [[u8; 4]; 4] {
-    let mut table = [rgb565_to_rgba(c0), rgb565_to_rgba(c1), [0; 4], [0; 4]];
+    let mut table = [
+        Pixel16Format::Rgb565.decode(c0),
+        Pixel16Format::Rgb565.decode(c1),
+        [0; 4],
+        [0; 4],
+    ];
     if punchthrough && c0 <= c1 {
         let [first, second, third, _] = &mut table;
         for ((a, b), c) in first[..3].iter().zip(&second[..3]).zip(&mut third[..3]) {
@@ -1040,10 +1058,10 @@ mod tests {
         payload.extend(dxt1_block(0x001f, 0x001f, 0));
         let f = file(8, 8, 2, b"DXT1", &payload);
         let dds = Dds::parse(&f).unwrap();
-        let l0 = dds.decode().unwrap();
+        let l0 = dds.decode_with_limit(64).unwrap();
         assert_eq!((l0.width, l0.height), (8, 8));
         assert_eq!(&l0.rgba[0..4], &[255, 0, 0, 255]);
-        let l1 = dds.decode_level(0, 1).unwrap();
+        let l1 = dds.decode_level_with_limit(0, 1, 16).unwrap();
         assert_eq!((l1.width, l1.height), (4, 4));
         assert_eq!(&l1.rgba[0..4], &[0, 0, 255, 255]);
 
@@ -1072,20 +1090,34 @@ mod tests {
     fn encode_dds_level_like_and_patch_rects() {
         let source = test_image(8, 8);
         for format in [DxtFormat::Dxt1, DxtFormat::Dxt3, DxtFormat::Dxt5] {
-            let encoded = encode_dds_level(&source, DdsFormat::Dxt(format)).unwrap();
+            let encoded = encode_dds_level(&source, DdsFormat::Dxt(format), 1024).unwrap();
             assert_eq!(
                 encoded,
-                encode_dds_level(&source, DdsFormat::Dxt(format)).unwrap()
+                encode_dds_level(&source, DdsFormat::Dxt(format), 1024).unwrap()
             );
+            assert!(matches!(
+                encode_dds_level(&source, DdsFormat::Dxt(format), encoded.len() - 1),
+                Err(Error::ResourceLimit { .. })
+            ));
             assert_eq!(decode_dxt(&encoded, 8, 8, format).unwrap().len(), 8 * 8 * 4);
         }
 
         // Exact-template rebuild and rectangle containment patch.
         let template = file(8, 8, 2, b"DXT1", &[0u8; 40]);
-        let rebuilt = encode_dds_like(&template, &source).unwrap();
+        assert!(matches!(
+            encode_dds_like(&template, &source, template.len() - 1),
+            Err(Error::ResourceLimit { .. })
+        ));
+        let rebuilt = encode_dds_like(&template, &source, template.len()).unwrap();
         assert_eq!(rebuilt.len(), template.len());
         let parsed = Dds::parse(&rebuilt).unwrap();
         assert_eq!(parsed.mip_levels(), 2);
+        let decoded = decode_dds_rgba(&rebuilt, 64).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 8));
+        assert!(matches!(
+            decode_dds_rgba(&rebuilt, 63),
+            Err(Error::ResourceLimit { .. })
+        ));
 
         let mut modified = source.clone();
         for y in 0..4 {
@@ -1127,6 +1159,7 @@ mod tests {
                 bits_per_pixel: 32,
                 masks,
             },
+            1024,
         )
         .unwrap();
         assert_eq!(

@@ -11,7 +11,7 @@ use crate::prelude::*;
 
 use formatkit_core::{Error, Image, Result};
 
-use crate::rle::{decode_high_bit_rle, encode_high_bit_rle, HighBitRleConfig};
+use formatkit_codec::rle::{decode_high_bit_rle, encode_high_bit_rle, HighBitRleConfig};
 
 const TGA_HEADER_LEN: usize = 18;
 const TGA_FOOTER_LEN: usize = 26;
@@ -155,7 +155,7 @@ fn decode_tga_pixel(raw: &[u8], depth: u8, alpha_bits: u8) -> [u8; 4] {
 
 /// Decode a Truevision TGA image (type 1, type 2, or type 10) into a top-down
 /// RGBA8888 [`Image`], enforcing `max_pixels` before allocating.
-pub fn decode_tga_rgba(data: &[u8], max_pixels: usize) -> Result<Image> {
+pub fn decode_tga_rgba(data: &[u8], max_pixels: u64) -> Result<Image> {
     let header = TgaHeader::parse(data)?;
     if header.width == 0 || header.height == 0 {
         return Err(Error::InvalidField {
@@ -172,16 +172,17 @@ pub fn decode_tga_rgba(data: &[u8], max_pixels: usize) -> Result<Image> {
 
     let width = usize::from(header.width);
     let height = usize::from(header.height);
+    let pixel_count_u64 = u64::from(header.width) * u64::from(header.height);
+    if pixel_count_u64 > max_pixels {
+        return Err(Error::ResourceLimit {
+            resource: "TGA pixels",
+            requested: pixel_count_u64,
+            limit: max_pixels,
+        });
+    }
     let pixel_count = width
         .checked_mul(height)
         .ok_or_else(|| Error::Malformed("TGA pixel count overflow".into()))?;
-    if pixel_count > max_pixels {
-        return Err(Error::ResourceLimit {
-            resource: "TGA pixels",
-            requested: pixel_count as u64,
-            limit: max_pixels as u64,
-        });
-    }
 
     let payload_end = if has_tga_footer(data) {
         data.len() - TGA_FOOTER_LEN

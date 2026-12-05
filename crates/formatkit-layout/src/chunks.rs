@@ -10,7 +10,7 @@ use crate::prelude::*;
 
 use core::ops::Range;
 
-use formatkit_core::{checked_align_up_multiple, Endian};
+use formatkit_core::{checked_align_up_multiple, Endian, SourceRange};
 
 use crate::spec::{try_push, IntFieldSpec, LayoutError, PackPolicy};
 
@@ -34,82 +34,16 @@ pub struct InclusiveChunkSpan {
     pub payload: Range<usize>,
 }
 
-/// Structural failures from [`read_payload_chunk`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PayloadChunkError {
-    /// Fewer than eight bytes remain at the requested header offset.
-    ShortHeader {
-        /// Requested absolute header offset.
-        offset: usize,
-        /// Bytes remaining in the supplied parent prefix.
-        available: usize,
-    },
-    /// The payload end cannot be represented as a `usize`.
-    PayloadOverflow {
-        /// Absolute payload start.
-        offset: usize,
-        /// Stored payload size.
-        size: u32,
-    },
-    /// The declared payload escapes the supplied parent prefix.
-    PayloadPastEnd {
-        /// Four-byte chunk tag.
-        tag: [u8; 4],
-        /// Absolute chunk-header offset.
-        header_offset: usize,
-        /// Computed exclusive payload end.
-        payload_end: usize,
-        /// Exclusive end of the supplied parent prefix.
-        parent_end: usize,
-    },
-}
-
-/// Structural failures from [`read_header_inclusive_chunk`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InclusiveChunkError {
-    /// Fewer than eight bytes remain at the requested header offset.
-    ShortHeader {
-        /// Requested absolute header offset.
-        offset: usize,
-        /// Bytes remaining in the supplied parent prefix.
-        available: usize,
-    },
-    /// The inclusive size is smaller than the eight-byte header.
-    SizeTooSmall {
-        /// Absolute chunk-header offset.
-        header_offset: usize,
-        /// Stored inclusive size.
-        size: u32,
-    },
-    /// The chunk end cannot be represented as a `usize`.
-    ChunkOverflow {
-        /// Absolute chunk-header offset.
-        offset: usize,
-        /// Stored inclusive size.
-        size: u32,
-    },
-    /// The declared chunk escapes the supplied parent prefix.
-    ChunkPastEnd {
-        /// Four-byte chunk tag.
-        tag: [u8; 4],
-        /// Absolute chunk-header offset.
-        header_offset: usize,
-        /// Computed exclusive chunk end.
-        chunk_end: usize,
-        /// Exclusive end of the supplied parent prefix.
-        parent_end: usize,
-    },
-}
-
 fn read_header(
     parent_prefix: &[u8],
     header_offset: usize,
     endian: Endian,
-) -> Result<([u8; 4], u32, usize), PayloadChunkError> {
+) -> Result<([u8; 4], u32, usize), LayoutError> {
     let available = parent_prefix.len().saturating_sub(header_offset);
     if available < 8 {
-        return Err(PayloadChunkError::ShortHeader {
+        return Err(LayoutError::Truncated {
             offset: header_offset,
+            needed: 8,
             available,
         });
     }
@@ -132,20 +66,20 @@ pub fn read_payload_chunk(
     parent_prefix: &[u8],
     header_offset: usize,
     endian: Endian,
-) -> Result<PayloadChunkSpan, PayloadChunkError> {
+) -> Result<PayloadChunkSpan, LayoutError> {
     let (tag, payload_size, payload_start) = read_header(parent_prefix, header_offset, endian)?;
-    let payload_end = payload_start.checked_add(payload_size as usize).ok_or(
-        PayloadChunkError::PayloadOverflow {
-            offset: payload_start,
-            size: payload_size,
-        },
-    )?;
+    let payload_end =
+        payload_start
+            .checked_add(payload_size as usize)
+            .ok_or(LayoutError::Overflow {
+                what: "chunk_payload_end",
+            })?;
     if payload_end > parent_prefix.len() {
-        return Err(PayloadChunkError::PayloadPastEnd {
-            tag,
-            header_offset,
-            payload_end,
-            parent_end: parent_prefix.len(),
+        return Err(LayoutError::OutOfBounds {
+            index: 0,
+            offset: payload_start as u64,
+            size: u64::from(payload_size),
+            data_len: parent_prefix.len() as u64,
         });
     }
     Ok(PayloadChunkSpan {
@@ -163,35 +97,25 @@ pub fn read_header_inclusive_chunk(
     parent_prefix: &[u8],
     header_offset: usize,
     endian: Endian,
-) -> Result<InclusiveChunkSpan, InclusiveChunkError> {
-    let (tag, inclusive_size, payload_start) = read_header(parent_prefix, header_offset, endian)
-        .map_err(|error| match error {
-            PayloadChunkError::ShortHeader { offset, available } => {
-                InclusiveChunkError::ShortHeader { offset, available }
-            }
-            PayloadChunkError::PayloadOverflow { .. }
-            | PayloadChunkError::PayloadPastEnd { .. } => {
-                unreachable!("header decoding only reports short headers")
-            }
-        })?;
+) -> Result<InclusiveChunkSpan, LayoutError> {
+    let (tag, inclusive_size, payload_start) = read_header(parent_prefix, header_offset, endian)?;
     if inclusive_size < 8 {
-        return Err(InclusiveChunkError::SizeTooSmall {
-            header_offset,
-            size: inclusive_size,
+        return Err(LayoutError::SizeSmallerThanHeader {
+            index: 0,
+            offset: header_offset,
+            declared: u64::from(inclusive_size),
+            header_size: 8,
         });
     }
-    let chunk_end = header_offset.checked_add(inclusive_size as usize).ok_or(
-        InclusiveChunkError::ChunkOverflow {
-            offset: header_offset,
-            size: inclusive_size,
-        },
-    )?;
+    let chunk_end = header_offset
+        .checked_add(inclusive_size as usize)
+        .ok_or(LayoutError::Overflow { what: "chunk_end" })?;
     if chunk_end > parent_prefix.len() {
-        return Err(InclusiveChunkError::ChunkPastEnd {
-            tag,
-            header_offset,
-            chunk_end,
-            parent_end: parent_prefix.len(),
+        return Err(LayoutError::OutOfBounds {
+            index: 0,
+            offset: header_offset as u64,
+            size: u64::from(inclusive_size),
+            data_len: parent_prefix.len() as u64,
         });
     }
     Ok(InclusiveChunkSpan {
@@ -660,6 +584,12 @@ pub struct ChunkEntry {
 }
 
 impl ChunkEntry {
+    /// Project this chunk's payload extent as a [`SourceRange`].
+    #[must_use]
+    pub const fn span(&self) -> SourceRange {
+        SourceRange::new(self.payload_offset as u64, self.payload_size as u64)
+    }
+
     /// Return the checked half-open byte range of this chunk's payload.
     #[must_use]
     pub const fn payload_range(&self) -> Option<Range<usize>> {
@@ -1634,11 +1564,11 @@ mod tests {
         let data = *b"TAG_\0\0\0\x04bodytail";
         assert_eq!(
             read_payload_chunk(&data[..11], 0, Endian::Big),
-            Err(PayloadChunkError::PayloadPastEnd {
-                tag: *b"TAG_",
-                header_offset: 0,
-                payload_end: 12,
-                parent_end: 11,
+            Err(LayoutError::OutOfBounds {
+                index: 0,
+                offset: 8,
+                size: 4,
+                data_len: 11,
             })
         );
     }
@@ -1648,23 +1578,24 @@ mod tests {
         let short = [0u8; 7];
         assert_eq!(
             read_payload_chunk(&short, 0, Endian::Little),
-            Err(PayloadChunkError::ShortHeader {
+            Err(LayoutError::Truncated {
                 offset: 0,
+                needed: 8,
                 available: 7,
             })
         );
         assert_eq!(
             read_payload_chunk(&short, usize::MAX, Endian::Little),
-            Err(PayloadChunkError::ShortHeader {
+            Err(LayoutError::Truncated {
                 offset: usize::MAX,
+                needed: 8,
                 available: 0,
             })
         );
         let huge = *b"TAG_\xff\xff\xff\xff";
         assert!(matches!(
             read_payload_chunk(&huge, 0, Endian::Little),
-            Err(PayloadChunkError::PayloadPastEnd { .. })
-                | Err(PayloadChunkError::PayloadOverflow { .. })
+            Err(LayoutError::OutOfBounds { .. }) | Err(LayoutError::Overflow { .. })
         ));
     }
 
@@ -1679,18 +1610,21 @@ mod tests {
         let too_small = *b"BAD_\x07\0\0\0";
         assert_eq!(
             read_header_inclusive_chunk(&too_small, 0, Endian::Little),
-            Err(InclusiveChunkError::SizeTooSmall {
-                header_offset: 0,
-                size: 7,
+            Err(LayoutError::SizeSmallerThanHeader {
+                index: 0,
+                offset: 0,
+                declared: 7,
+                header_size: 8,
             })
         );
 
         let overrun = *b"END_\x0c\0\0\0abc";
         assert!(matches!(
             read_header_inclusive_chunk(&overrun, 0, Endian::Little),
-            Err(InclusiveChunkError::ChunkPastEnd {
-                chunk_end: 12,
-                parent_end: 11,
+            Err(LayoutError::OutOfBounds {
+                offset: 0,
+                size: 12,
+                data_len: 11,
                 ..
             })
         ));

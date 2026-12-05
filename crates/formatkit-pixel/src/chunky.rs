@@ -13,8 +13,8 @@ use crate::prelude::*;
 use crate::{pack_4bpp_into, unpack_4bpp_into, IndexPolicy, NibbleOrder, PackError};
 
 fn validate_chunky_geometry(
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bytes_per_pixel: usize,
 ) -> Result<(usize, usize, usize, usize), PackError> {
     if bytes_per_pixel == 0 {
@@ -32,10 +32,12 @@ fn validate_chunky_geometry(
             reason: "chunky 8x8 width must be a multiple of 8",
         });
     }
-    let tiles_x = width / 8;
-    let tiles_y = height.div_ceil(8);
-    let linear_len = width
-        .checked_mul(height)
+    let w = width as usize;
+    let h = height as usize;
+    let tiles_x = w / 8;
+    let tiles_y = h.div_ceil(8);
+    let linear_len = w
+        .checked_mul(h)
         .and_then(|px| px.checked_mul(bytes_per_pixel))
         .ok_or(PackError::InvalidLayout {
             reason: "chunky 8x8 linear buffer length overflow",
@@ -58,8 +60,8 @@ fn validate_chunky_geometry(
 /// When `height % 8 != 0`, rows beyond `height` in the final tile row are ignored.
 pub fn untile_chunky_8x8_into(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bytes_per_pixel: usize,
     out: &mut [u8],
 ) -> Result<(), PackError> {
@@ -78,13 +80,15 @@ pub fn untile_chunky_8x8_into(
         });
     }
 
+    let w = width as usize;
+    let h = height as usize;
     let tile_row_bytes = 8 * bytes_per_pixel;
     let tile_bytes = 64 * bytes_per_pixel;
-    let linear_row_bytes = width * bytes_per_pixel;
+    let linear_row_bytes = w * bytes_per_pixel;
 
     for ty in 0..tiles_y {
         let base_y = ty * 8;
-        let rows_in_tile = (height - base_y).min(8);
+        let rows_in_tile = (h - base_y).min(8);
         for tx in 0..tiles_x {
             let tile_base = (ty * tiles_x + tx) * tile_bytes;
             let dst_x_off = tx * tile_row_bytes;
@@ -108,8 +112,8 @@ pub fn untile_chunky_8x8_into(
 /// are zero-filled.
 pub fn tile_chunky_8x8_into(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bytes_per_pixel: usize,
     out: &mut [u8],
 ) -> Result<(), PackError> {
@@ -128,13 +132,15 @@ pub fn tile_chunky_8x8_into(
         });
     }
 
+    let w = width as usize;
+    let h = height as usize;
     let tile_row_bytes = 8 * bytes_per_pixel;
     let tile_bytes = 64 * bytes_per_pixel;
-    let linear_row_bytes = width * bytes_per_pixel;
+    let linear_row_bytes = w * bytes_per_pixel;
 
     for ty in 0..tiles_y {
         let base_y = ty * 8;
-        let rows_in_tile = (height - base_y).min(8);
+        let rows_in_tile = (h - base_y).min(8);
         for tx in 0..tiles_x {
             let tile_base = (ty * tiles_x + tx) * tile_bytes;
             let src_x_off = tx * tile_row_bytes;
@@ -157,8 +163,8 @@ pub fn tile_chunky_8x8_into(
 /// Allocating wrapper around [`untile_chunky_8x8_into`].
 pub fn untile_chunky_8x8(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bytes_per_pixel: usize,
 ) -> Result<Vec<u8>, PackError> {
     let (_, _, linear_len, tiled_len) = validate_chunky_geometry(width, height, bytes_per_pixel)?;
@@ -176,8 +182,8 @@ pub fn untile_chunky_8x8(
 /// Allocating wrapper around [`tile_chunky_8x8_into`].
 pub fn tile_chunky_8x8(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bytes_per_pixel: usize,
 ) -> Result<Vec<u8>, PackError> {
     let (_, _, linear_len, tiled_len) = validate_chunky_geometry(width, height, bytes_per_pixel)?;
@@ -200,8 +206,8 @@ pub fn tile_chunky_8x8(
 /// `width * height`.
 pub fn untile_chunky_4bpp_8x8_into(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     order: NibbleOrder,
     out: &mut [u8],
 ) -> Result<(), PackError> {
@@ -225,15 +231,17 @@ pub fn untile_chunky_4bpp_8x8_into(
         });
     }
 
+    let w = width as usize;
+    let h = height as usize;
     for ty in 0..tiles_y {
         let base_y = ty * 8;
-        let rows_in_tile = (height - base_y).min(8);
+        let rows_in_tile = (h - base_y).min(8);
         for tx in 0..tiles_x {
             let tile_base = (ty * tiles_x + tx) * 32;
             let dst_x = tx * 8;
             for r in 0..rows_in_tile {
                 let row_src = &src[tile_base + r * 4..tile_base + (r + 1) * 4];
-                let dst_off = (base_y + r) * width + dst_x;
+                let dst_off = (base_y + r) * w + dst_x;
                 unpack_4bpp_into(row_src, order, &mut out[dst_off..dst_off + 8])?;
             }
         }
@@ -249,8 +257,8 @@ pub fn untile_chunky_4bpp_8x8_into(
 /// beyond `height` in the final tile row are zero-filled.
 pub fn tile_chunky_4bpp_8x8_into(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     order: NibbleOrder,
     policy: IndexPolicy,
     out: &mut [u8],
@@ -275,14 +283,16 @@ pub fn tile_chunky_4bpp_8x8_into(
         });
     }
 
+    let w = width as usize;
+    let h = height as usize;
     for ty in 0..tiles_y {
         let base_y = ty * 8;
-        let rows_in_tile = (height - base_y).min(8);
+        let rows_in_tile = (h - base_y).min(8);
         for tx in 0..tiles_x {
             let tile_base = (ty * tiles_x + tx) * 32;
             let src_x = tx * 8;
             for r in 0..rows_in_tile {
-                let src_off = (base_y + r) * width + src_x;
+                let src_off = (base_y + r) * w + src_x;
                 let dst_off = tile_base + r * 4;
                 if let Err(err) = pack_4bpp_into(
                     &src[src_off..src_off + 8],
@@ -314,17 +324,12 @@ mod tests {
 
     #[test]
     fn chunky_8x8_round_trips_full_and_short_heights() {
-        for (w, h, bpp) in [
-            (8usize, 8usize, 1usize),
-            (16, 16, 2),
-            (16, 10, 1),
-            (24, 5, 4),
-        ] {
-            let linear: Vec<u8> = (0..w * h * bpp)
+        for (w, h, bpp) in [(8u32, 8u32, 1usize), (16, 16, 2), (16, 10, 1), (24, 5, 4)] {
+            let linear: Vec<u8> = (0..(w as usize) * (h as usize) * bpp)
                 .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
                 .collect();
             let tiled = tile_chunky_8x8(&linear, w, h, bpp).unwrap();
-            let expected_tiled = (w / 8) * h.div_ceil(8) * 64 * bpp;
+            let expected_tiled = ((w as usize) / 8) * (h as usize).div_ceil(8) * 64 * bpp;
             assert_eq!(tiled.len(), expected_tiled);
             let untiled = untile_chunky_8x8(&tiled, w, h, bpp).unwrap();
             assert_eq!(untiled, linear);
@@ -333,11 +338,13 @@ mod tests {
 
     #[test]
     fn chunky_4bpp_8x8_round_trips_both_nibble_orders_and_short_height() {
-        let w = 16usize;
-        let h = 11usize;
-        let indices: Vec<u8> = (0..w * h).map(|i| (i % 16) as u8).collect();
+        let w = 16u32;
+        let h = 11u32;
+        let indices: Vec<u8> = (0..(w as usize) * (h as usize))
+            .map(|i| (i % 16) as u8)
+            .collect();
         for order in [NibbleOrder::LowFirst, NibbleOrder::HighFirst] {
-            let mut tiled = vec![0xAAu8; (w / 8) * h.div_ceil(8) * 32];
+            let mut tiled = vec![0xAAu8; ((w as usize) / 8) * (h as usize).div_ceil(8) * 32];
             tile_chunky_4bpp_8x8_into(&indices, w, h, order, IndexPolicy::Reject, &mut tiled)
                 .unwrap();
             // Trailing rows 3..8 in tile row 1 must be zero-filled.
@@ -346,7 +353,7 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0));
 
-            let mut untiled = vec![0u8; w * h];
+            let mut untiled = vec![0u8; (w as usize) * (h as usize)];
             untile_chunky_4bpp_8x8_into(&tiled, w, h, order, &mut untiled).unwrap();
             assert_eq!(untiled, indices);
         }

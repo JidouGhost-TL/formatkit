@@ -9,7 +9,9 @@
 
 use crate::prelude::*;
 
-use formatkit_core::MsbInterleavedBitReader;
+use formatkit_core::{Error, MsbInterleavedBitReader, Result};
+
+use crate::DecodeOutcome;
 
 const HEADER_LEN: usize = 18;
 const IDENTIFY_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -83,16 +85,12 @@ fn append_match(output: &mut Vec<u8>, distance: usize, count: usize, target: usi
     crate::sliding_window::append_match(output, &[], distance, count, target).ok()
 }
 
-/// Decode a complete RNC ProPack method-2 envelope.
-///
-/// Key-protected streams are rejected by this convenience entry point. Use
-/// [`rnc2_decompress_with_key_and_limit`] when the title supplies a key.
-pub fn rnc2_decompress(bytes: &[u8]) -> Option<Vec<u8>> {
-    rnc2_decompress_with_key_and_limit(bytes, None, usize::MAX)
-}
-
 /// Decode a complete method-2 envelope while bounding its declared output.
-pub fn rnc2_decompress_with_limit(bytes: &[u8], max_output_len: usize) -> Option<Vec<u8>> {
+///
+/// Key-protected streams are rejected by this entry point. Use
+/// [`rnc2_decompress_with_key_and_limit`] when the caller supplies a key.
+/// Whole-input framing is enforced (`DecodeOutcome::consumed == bytes.len()`).
+pub fn rnc2_decompress_with_limit(bytes: &[u8], max_output_len: usize) -> Result<DecodeOutcome> {
     rnc2_decompress_with_key_and_limit(bytes, None, max_output_len)
 }
 
@@ -106,18 +104,16 @@ pub fn rnc2_decompress_with_work_budget(
     bytes: &[u8],
     max_output_len: usize,
     budget: &mut formatkit_core::WorkBudget,
-) -> formatkit_core::Result<Vec<u8>> {
+) -> Result<Vec<u8>> {
     let header = Rnc2Header::parse(bytes)
-        .ok_or_else(|| formatkit_core::Error::Malformed("invalid RNC method-2 envelope".into()))?;
-    let declared = usize::try_from(header.unpacked_size).map_err(|_| {
-        formatkit_core::Error::ResourceLimit {
-            resource: "RNC decoded bytes",
-            requested: u64::from(header.unpacked_size),
-            limit: usize::MAX as u64,
-        }
+        .ok_or_else(|| Error::Malformed("invalid RNC method-2 envelope".into()))?;
+    let declared = usize::try_from(header.unpacked_size).map_err(|_| Error::ResourceLimit {
+        resource: "RNC decoded bytes",
+        requested: u64::from(header.unpacked_size),
+        limit: usize::MAX as u64,
     })?;
     if declared > max_output_len {
-        return Err(formatkit_core::Error::ResourceLimit {
+        return Err(Error::ResourceLimit {
             resource: "RNC decoded bytes",
             requested: declared as u64,
             limit: max_output_len as u64,
@@ -127,10 +123,9 @@ pub fn rnc2_decompress_with_work_budget(
         formatkit_core::WorkResource::MaterializedBytes,
         declared as u64,
     )?;
-    let decoded = rnc2_decompress_with_limit(bytes, declared)
-        .ok_or_else(|| formatkit_core::Error::Malformed("invalid RNC method-2 stream".into()))?;
+    let decoded = rnc2_decompress_with_limit(bytes, declared)?.bytes;
     if decoded.len() != declared {
-        return Err(formatkit_core::Error::Malformed(format!(
+        return Err(Error::Malformed(format!(
             "RNC method-2 stream decoded to {} bytes, expected {declared}",
             decoded.len()
         )));
@@ -144,46 +139,74 @@ pub fn rnc2_decompress_with_key_and_limit(
     bytes: &[u8],
     key: Option<u16>,
     max_output_len: usize,
-) -> Option<Vec<u8>> {
-    let header = Rnc2Header::parse(bytes)?;
-    let target = usize::try_from(header.unpacked_size).ok()?;
-    if target > max_output_len || header.chunks == 0 {
-        return None;
+) -> Result<DecodeOutcome> {
+    let header = Rnc2Header::parse(bytes)
+        .ok_or_else(|| Error::Malformed("invalid RNC method-2 envelope".into()))?;
+    let target = usize::try_from(header.unpacked_size).map_err(|_| Error::ResourceLimit {
+        resource: "RNC decoded bytes",
+        requested: u64::from(header.unpacked_size),
+        limit: max_output_len as u64,
+    })?;
+    if target > max_output_len {
+        return Err(Error::ResourceLimit {
+            resource: "RNC decoded bytes",
+            requested: target as u64,
+            limit: max_output_len as u64,
+        });
     }
-    let payload = bytes.get(HEADER_LEN..)?;
+    if header.chunks == 0 {
+        return Err(Error::Malformed(
+            "RNC method-2 stream has zero chunks".into(),
+        ));
+    }
+    let payload = bytes
+        .get(HEADER_LEN..)
+        .ok_or_else(|| Error::Malformed("truncated RNC method-2 payload".into()))?;
     if rnc_crc16(payload) != header.packed_crc16 {
-        return None;
+        return Err(Error::Malformed(
+            "RNC method-2 packed CRC-16 mismatch".into(),
+        ));
     }
 
     let mut input = MsbInterleavedBitReader::new(payload);
-    let _locked = input.read_bit()?;
-    let keyed = input.read_bit()?;
+    let _locked = input
+        .read_bit()
+        .ok_or_else(|| Error::Malformed("truncated RNC method-2 stream".into()))?;
+    let keyed = input
+        .read_bit()
+        .ok_or_else(|| Error::Malformed("truncated RNC method-2 stream".into()))?;
     let mut key: u16 = match (keyed, key) {
         (true, Some(key)) => key,
-        (true, None) => return None,
+        (true, None) => {
+            return Err(Error::Unsupported(
+                "RNC method-2 stream requires a decryption key".into(),
+            ));
+        }
         (false, _) => 0,
     };
     let mut output = Vec::with_capacity(target.min(payload.len().saturating_mul(16)));
     let mut chunks = 0usize;
 
+    let malformed = || Error::Malformed("invalid RNC method-2 stream".into());
+
     while output.len() < target {
         loop {
-            if !input.read_bit()? {
-                let literal = input.read_byte()? ^ key.to_le_bytes()[0];
+            if !input.read_bit().ok_or_else(malformed)? {
+                let literal = input.read_byte().ok_or_else(malformed)? ^ key.to_le_bytes()[0];
                 if output.len() == target {
-                    return None;
+                    return Err(malformed());
                 }
                 output.push(literal);
                 key = key.rotate_right(1);
                 continue;
             }
 
-            if input.read_bit()? {
-                let (count, distance) = if input.read_bit()? {
-                    let count = if input.read_bit()? {
-                        let encoded = usize::from(input.read_byte()?);
+            if input.read_bit().ok_or_else(malformed)? {
+                let (count, distance) = if input.read_bit().ok_or_else(malformed)? {
+                    let count = if input.read_bit().ok_or_else(malformed)? {
+                        let encoded = usize::from(input.read_byte().ok_or_else(malformed)?);
                         if encoded == 0 {
-                            let _continuation = input.read_bit()?;
+                            let _continuation = input.read_bit().ok_or_else(malformed)?;
                             chunks += 1;
                             break;
                         }
@@ -191,46 +214,51 @@ pub fn rnc2_decompress_with_key_and_limit(
                     } else {
                         3
                     };
-                    (count, match_offset(&mut input)?)
+                    (count, match_offset(&mut input).ok_or_else(malformed)?)
                 } else {
-                    (2, usize::from(input.read_byte()?) + 1)
+                    (2, usize::from(input.read_byte().ok_or_else(malformed)?) + 1)
                 };
-                append_match(&mut output, distance, count, target)?;
+                append_match(&mut output, distance, count, target).ok_or_else(malformed)?;
                 continue;
             }
 
-            let mut count = usize::from(input.read_bit()?) + 4;
-            if input.read_bit()? {
-                count = ((count - 1) << 1) | usize::from(input.read_bit()?);
+            let mut count = usize::from(input.read_bit().ok_or_else(malformed)?) + 4;
+            if input.read_bit().ok_or_else(malformed)? {
+                count = ((count - 1) << 1) | usize::from(input.read_bit().ok_or_else(malformed)?);
             }
             if count == 9 {
-                let raw_count = (bits(&mut input, 4)? << 2) + 12;
-                if raw_count > target.checked_sub(output.len())? {
-                    return None;
+                let raw_count = (bits(&mut input, 4).ok_or_else(malformed)? << 2) + 12;
+                if raw_count > target.checked_sub(output.len()).ok_or_else(malformed)? {
+                    return Err(malformed());
                 }
                 for _ in 0..raw_count {
-                    output.push(input.read_byte()? ^ key.to_le_bytes()[0]);
+                    output.push(input.read_byte().ok_or_else(malformed)? ^ key.to_le_bytes()[0]);
                 }
                 key = key.rotate_right(1);
             } else {
-                let distance = match_offset(&mut input)?;
-                append_match(&mut output, distance, count, target)?;
+                let distance = match_offset(&mut input).ok_or_else(malformed)?;
+                append_match(&mut output, distance, count, target).ok_or_else(malformed)?;
             }
         }
     }
 
-    if input.position() != payload.len()
-        || chunks != usize::from(header.chunks)
-        || rnc_crc16(&output) != header.unpacked_crc16
-    {
-        return None;
+    if input.position() != payload.len() || chunks != usize::from(header.chunks) {
+        return Err(malformed());
     }
-    Some(output)
+    if rnc_crc16(&output) != header.unpacked_crc16 {
+        return Err(Error::Malformed(
+            "RNC method-2 unpacked CRC-16 mismatch".into(),
+        ));
+    }
+    Ok(DecodeOutcome {
+        bytes: output,
+        consumed: bytes.len(),
+    })
 }
 
 /// Strict structural recognition used by the format catalog.
 pub fn rnc2_identifies(bytes: &[u8]) -> bool {
-    rnc2_decompress_with_limit(bytes, IDENTIFY_OUTPUT_LIMIT).is_some()
+    rnc2_decompress_with_limit(bytes, IDENTIFY_OUTPUT_LIMIT).is_ok()
 }
 
 #[cfg(test)]
@@ -261,12 +289,15 @@ mod tests {
     #[test]
     fn rejects_magic_only_bad_crc_zero_chunks_and_output_over_limit() {
         let mut bytes =
-            Vec::from(&b"RNC\x02\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00"[..]);
+            Vec::from(&b"RNC\x02\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"[..]);
         bytes.push(0);
         assert!(!rnc2_identifies(&bytes));
-        assert!(rnc2_decompress_with_limit(&bytes, 0).is_none());
+        assert!(matches!(
+            rnc2_decompress_with_limit(&bytes, 0),
+            Err(Error::ResourceLimit { .. })
+        ));
         bytes[17] = 1;
-        assert!(rnc2_decompress(&bytes).is_none());
+        assert!(rnc2_decompress_with_limit(&bytes, 64).is_err());
     }
 
     #[test]
@@ -283,7 +314,7 @@ mod tests {
         bytes.push(1); // chunks
         bytes.extend_from_slice(&payload);
         assert_eq!(bytes.len(), 19);
-        assert!(rnc2_decompress(&bytes).is_none());
+        assert!(rnc2_decompress_with_limit(&bytes, 64 * 1024).is_err());
         assert!(!rnc2_identifies(&bytes));
     }
 }

@@ -6,9 +6,9 @@
 //! terminal records and 46-sample zero padding after each sample).
 //!
 //! ```
-//! use formatkit_codec::sf2::{
-//!     validate_sf2, write_sf2, Sf2Font, Sf2Generator, Sf2Info, Sf2Instrument, Sf2Preset,
-//!     Sf2Sample, Sf2SampleType, Sf2Zone,
+//! use formatkit_audio::sf2::{
+//!     validate_sf2, write_sf2, Sf2Font, Sf2Generator, Sf2Info, Sf2Instrument, Sf2Limits,
+//!     Sf2Preset, Sf2Sample, Sf2SampleType, Sf2Zone,
 //! };
 //!
 //! let font = Sf2Font {
@@ -41,7 +41,7 @@
 //! };
 //!
 //! let bytes = write_sf2(&font).unwrap();
-//! let summary = validate_sf2(&bytes).unwrap();
+//! let summary = validate_sf2(&bytes, &Sf2Limits::default()).unwrap();
 //! assert_eq!(summary.bank_name, "Demo Bank");
 //! assert_eq!(summary.preset_count, 1);
 //! assert_eq!(summary.instrument_count, 1);
@@ -680,15 +680,39 @@ fn u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
-/// Structurally validate a SoundFont 2 RIFF `sfbk` byte buffer and return its
-/// [`Sf2Summary`].
+/// Explicit resource limits for [`validate_sf2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sf2Limits {
+    /// Maximum number of non-terminal presets (`phdr`) permitted.
+    pub max_presets: usize,
+    /// Maximum number of non-terminal instruments (`inst`) permitted.
+    pub max_instruments: usize,
+    /// Maximum number of non-terminal samples (`shdr`) permitted.
+    pub max_samples: usize,
+    /// Maximum number of non-terminal preset or instrument zones (`pbag` / `ibag`) permitted.
+    pub max_zones: usize,
+}
+
+impl Default for Sf2Limits {
+    fn default() -> Self {
+        Self {
+            max_presets: 65_535,
+            max_instruments: 65_535,
+            max_samples: 65_535,
+            max_zones: 262_144,
+        }
+    }
+}
+
+/// Structurally validate a SoundFont 2 RIFF `sfbk` byte buffer under explicit
+/// [`Sf2Limits`] and return its [`Sf2Summary`].
 ///
 /// Checks `RIFF`/`sfbk` framing, required `INFO`/`sdta`/`pdta` lists and
 /// mandatory subchunks, SoundFont major version (`2`), exact record sizes and
 /// terminal records (`EOP`, `EOI`, `EOS`), strictly ascending preset
 /// `(bank, preset)` order, monotonic bag/generator/modulator indices, and
 /// sample header offsets bounded by the `smpl` payload.
-pub fn validate_sf2(bytes: &[u8]) -> Result<Sf2Summary> {
+pub fn validate_sf2(bytes: &[u8], limits: &Sf2Limits) -> Result<Sf2Summary> {
     if bytes.len() < 12 {
         return Err(Error::Truncated {
             offset: 0,
@@ -980,6 +1004,47 @@ pub fn validate_sf2(bytes: &[u8]) -> Result<Sf2Summary> {
     let igen_total = check_records(igen, IGEN_RECORD_SIZE, "SF2 igen length")?;
     let shdr_total = check_records(shdr, SHDR_RECORD_SIZE, "SF2 shdr length")?;
 
+    let preset_count = phdr_total - 1;
+    if preset_count > limits.max_presets {
+        return Err(Error::ResourceLimit {
+            resource: "SF2 preset count",
+            requested: preset_count as u64,
+            limit: limits.max_presets as u64,
+        });
+    }
+    let instrument_count = inst_total - 1;
+    if instrument_count > limits.max_instruments {
+        return Err(Error::ResourceLimit {
+            resource: "SF2 instrument count",
+            requested: instrument_count as u64,
+            limit: limits.max_instruments as u64,
+        });
+    }
+    let sample_count = shdr_total - 1;
+    if sample_count > limits.max_samples {
+        return Err(Error::ResourceLimit {
+            resource: "SF2 sample count",
+            requested: sample_count as u64,
+            limit: limits.max_samples as u64,
+        });
+    }
+    let pbag_count = pbag_total - 1;
+    if pbag_count > limits.max_zones {
+        return Err(Error::ResourceLimit {
+            resource: "SF2 preset zone count",
+            requested: pbag_count as u64,
+            limit: limits.max_zones as u64,
+        });
+    }
+    let ibag_count = ibag_total - 1;
+    if ibag_count > limits.max_zones {
+        return Err(Error::ResourceLimit {
+            resource: "SF2 instrument zone count",
+            requested: ibag_count as u64,
+            limit: limits.max_zones as u64,
+        });
+    }
+
     // Check terminal records.
     let eop_off = (phdr_total - 1) * PHDR_RECORD_SIZE;
     if &phdr[eop_off..eop_off + 3] != b"EOP" {
@@ -1181,7 +1246,7 @@ mod tests {
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"sfbk");
 
-        let summary = validate_sf2(&bytes).unwrap();
+        let summary = validate_sf2(&bytes, &Sf2Limits::default()).unwrap();
         assert_eq!(summary.major_version, 2);
         assert_eq!(summary.minor_version, 4);
         assert_eq!(summary.sound_engine, "EMU8000");
@@ -1209,7 +1274,7 @@ mod tests {
         });
         font.presets.swap(0, 1);
         let bytes = write_sf2(&font).unwrap();
-        let summary = validate_sf2(&bytes).unwrap();
+        let summary = validate_sf2(&bytes, &Sf2Limits::default()).unwrap();
         assert_eq!(summary.preset_count, 2);
 
         // Duplicate (bank, preset) is rejected.
@@ -1234,19 +1299,77 @@ mod tests {
     }
 
     #[test]
+    fn validate_sf2_enforces_limits() {
+        let bytes = write_sf2(&minimal_font()).unwrap();
+        assert!(matches!(
+            validate_sf2(
+                &bytes,
+                &Sf2Limits {
+                    max_presets: 0,
+                    ..Sf2Limits::default()
+                }
+            ),
+            Err(Error::ResourceLimit {
+                resource: "SF2 preset count",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_sf2(
+                &bytes,
+                &Sf2Limits {
+                    max_instruments: 0,
+                    ..Sf2Limits::default()
+                }
+            ),
+            Err(Error::ResourceLimit {
+                resource: "SF2 instrument count",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_sf2(
+                &bytes,
+                &Sf2Limits {
+                    max_samples: 0,
+                    ..Sf2Limits::default()
+                }
+            ),
+            Err(Error::ResourceLimit {
+                resource: "SF2 sample count",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_sf2(
+                &bytes,
+                &Sf2Limits {
+                    max_zones: 0,
+                    ..Sf2Limits::default()
+                }
+            ),
+            Err(Error::ResourceLimit {
+                resource: "SF2 preset zone count",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn validate_rejects_truncated_and_corrupted_sfbk() {
         let valid = write_sf2(&minimal_font()).unwrap();
+        let limits = Sf2Limits::default();
 
         // Too short
         assert!(matches!(
-            validate_sf2(&valid[..8]),
+            validate_sf2(&valid[..8], &limits),
             Err(Error::Truncated { .. })
         ));
         // Wrong RIFF magic
         let mut bad_riff = valid.clone();
         bad_riff[0..4].copy_from_slice(b"FORM");
         assert!(matches!(
-            validate_sf2(&bad_riff),
+            validate_sf2(&bad_riff, &limits),
             Err(Error::BadMagic { .. })
         ));
 
@@ -1254,20 +1377,23 @@ mod tests {
         let mut bad_form = valid.clone();
         bad_form[8..12].copy_from_slice(b"WAVE");
         assert!(matches!(
-            validate_sf2(&bad_form),
+            validate_sf2(&bad_form, &limits),
             Err(Error::BadMagic { .. })
         ));
 
         // Truncated payload
         assert!(matches!(
-            validate_sf2(&valid[..valid.len() - 4]),
+            validate_sf2(&valid[..valid.len() - 4], &limits),
             Err(Error::Truncated { .. })
         ));
 
         // Trailing garbage past RIFF size
         let mut trailing = valid.clone();
         trailing.extend_from_slice(&[0, 0, 0, 0]);
-        assert!(matches!(validate_sf2(&trailing), Err(Error::Trailing(4))));
+        assert!(matches!(
+            validate_sf2(&trailing, &limits),
+            Err(Error::Trailing(4))
+        ));
 
         // Corrupted EOP terminal marker
         let eop_pos = valid
@@ -1276,6 +1402,6 @@ mod tests {
             .expect("EOP present");
         let mut bad_eop = valid.clone();
         bad_eop[eop_pos..eop_pos + 3].copy_from_slice(b"BAD");
-        assert!(validate_sf2(&bad_eop).is_err());
+        assert!(validate_sf2(&bad_eop, &limits).is_err());
     }
 }

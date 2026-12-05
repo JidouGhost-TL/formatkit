@@ -135,6 +135,7 @@ impl SourceBindings {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::{MemoryRangeSource, ReadBudget};

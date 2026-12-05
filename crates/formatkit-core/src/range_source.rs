@@ -5,6 +5,8 @@
 //! and can prove that both the held inode and its path still name the snapshot
 //! observed at open time.
 
+#![allow(deprecated)]
+
 use crate::prelude::*;
 
 use alloc::sync::Arc;
@@ -290,6 +292,10 @@ impl MaterializedContent {
 }
 
 /// Per-job accounting for bytes requested from range sources.
+#[deprecated(
+    since = "0.2.0",
+    note = "use WorkBudget; scheduled for removal in 0.3.0"
+)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReadBudget {
     limit: Option<u64>,

@@ -1,421 +1,415 @@
-use super::{
-    AlphaMode, GltfBuilder, GltfError, MaterialOptions, MorphTarget, Prim, PrimExtras,
-    IDENTITY_MATRIX,
-};
+use crate::prelude::*;
+
+use super::*;
 use crate::glb::read_glb;
-#[cfg(feature = "png")]
-use formatkit_core::Image;
 
-fn glb_json(glb: &[u8]) -> &str {
-    let (json, _) = read_glb(glb).unwrap();
-    core::str::from_utf8(json).unwrap()
-}
-
-fn glb_bin(glb: &[u8]) -> &[u8] {
-    let (_, bin) = read_glb(glb).unwrap();
-    bin.unwrap()
-}
-
-fn triangle(material: usize) -> Prim {
-    Prim {
+fn sample_primitive(material: Option<MaterialId>) -> MeshPrimitive {
+    MeshPrimitive {
         material,
+        mode: PrimitiveMode::Triangles,
         positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        normals: vec![[0.0, 0.0, 1.0]; 3],
-        uvs: None,
-        colors: None,
-        joints: Some(vec![[0, 1, 2, 3]; 3]),
-        weights: Some(vec![[0.4, 0.3, 0.2, 0.1]; 3]),
-        indices: vec![0, 1, 2],
+        normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+        texcoords_0: Some(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+        colors_0: Some(VertexColors::Rgba(vec![[1.0, 1.0, 1.0, 1.0]; 3])),
+        indices: Some(vec![0, 1, 2]),
+        ..MeshPrimitive::default()
     }
 }
 
 #[test]
-fn triangle_glb_round_trips_through_read_glb() {
-    let mut builder = GltfBuilder::new();
-    let mat = builder.solid_material();
-    let mesh = builder.add_mesh(vec![triangle(mat)]);
-    let node = builder.add_node(Some("tri".to_string()), None, Some(mesh));
-    let glb = builder.finish_glb(vec![node]);
+fn minimal_scene_glb_and_handle_types() {
+    let mut b = GltfBuilder::new();
+    b.set_generator("synthetic-test");
+    b.set_scene_name("main");
 
+    let mat = b
+        .add_material(Material {
+            name: Some("unlit_mask".into()),
+            alpha_mode: AlphaMode::Mask { cutoff: 0.4 },
+            double_sided: true,
+            unlit: true,
+            ..Material::default()
+        })
+        .unwrap();
+    let mesh = b
+        .add_mesh(Mesh {
+            name: Some("tri".into()),
+            primitives: vec![sample_primitive(Some(mat))],
+        })
+        .unwrap();
+    let root = b
+        .add_node(Node {
+            name: Some("root".into()),
+            mesh: Some(mesh),
+            ..Node::default()
+        })
+        .unwrap();
+
+    let glb = b.try_finish_glb(&[root]).unwrap();
     let (json_bytes, bin_bytes) = read_glb(&glb).unwrap();
     let json = core::str::from_utf8(json_bytes).unwrap();
-    assert!(json.contains("\"version\":\"2.0\""));
-    assert!(json.contains("\"generator\":\"formatkit-gltf\""));
-    assert!(json.contains("\"name\":\"tri\""));
-    assert!(bin_bytes.is_some_and(|b| !b.is_empty()));
-}
-
-#[test]
-fn push_animation_channel_builds_sampler_and_target() {
-    use crate::json::Json;
-    let (mut channels, mut samplers) = (Vec::new(), Vec::new());
-    super::push_animation_channel(&mut channels, &mut samplers, 7, 3, "rotation", 8);
-    assert_eq!(
-        samplers,
-        vec![Json::Obj(vec![
-            ("input", Json::UInt(7)),
-            ("output", Json::UInt(8)),
-            ("interpolation", Json::Str("LINEAR".to_string())),
-        ])]
-    );
-    assert_eq!(
-        channels,
-        vec![Json::Obj(vec![
-            ("sampler", Json::UInt(0)),
-            (
-                "target",
-                Json::Obj(vec![
-                    ("node", Json::UInt(3)),
-                    ("path", Json::Str("rotation".to_string())),
-                ])
-            ),
-        ])]
-    );
-}
-
-#[test]
-fn skinning_and_animation_emit_valid_glb() {
-    let mut builder = GltfBuilder::new();
-    let joint = builder
-        .try_add_node_trs(
-            Some("root_joint".into()),
-            [0.0; 3],
-            [0.0, 0.0, 0.0, 1.0],
-            [1.0; 3],
-            None,
-        )
-        .unwrap();
-    let mat = builder.color_material("skin_mat", [0.8, 0.2, 0.2, 1.0]);
-    let mesh = builder.add_mesh(vec![triangle(mat)]);
-    let mesh_node = builder.add_node(Some("skinned_mesh".into()), None, Some(mesh));
-    let skin = builder.add_skin(&[joint], &[IDENTITY_MATRIX]);
-    builder.set_node_skin(mesh_node, skin);
-    builder.add_child(joint, mesh_node);
-
-    let (mut channels, mut samplers) = (Vec::new(), Vec::new());
-    let times = [0.0, 0.5, 1.0];
-    builder
-        .push_translation_channel(
-            &mut channels,
-            &mut samplers,
-            joint,
-            &times,
-            &[[0.0; 3], [0.0, 1.0, 0.0], [0.0; 3]],
-        )
-        .unwrap();
-    builder.add_animation("bounce", channels, samplers);
-
-    let glb = builder.finish_glb(vec![joint]);
-    let json = glb_json(&glb);
-    assert!(json.contains("\"skins\""));
-    assert!(json.contains("\"inverseBindMatrices\""));
-    assert!(json.contains("\"animations\""));
-    assert!(json.contains("\"name\":\"bounce\""));
-}
-
-#[test]
-fn cubic_spline_rotation_channel_validates_triplets_and_node() {
-    use crate::json::Json;
-    let mut builder = GltfBuilder::new();
-    let node = builder
-        .try_add_node_trs(
-            Some("joint".into()),
-            [0.0; 3],
-            [0.0, 0.0, 0.0, 1.0],
-            [1.0; 3],
-            None,
-        )
-        .unwrap();
-    let times = [0.0, 1.0];
-    let values = [
-        [0.0; 4],
-        [0.0, 0.0, 0.0, 1.0],
-        [0.0, 0.0, 0.1, 0.0],
-        [0.0, 0.0, 0.1, 0.0],
-        [0.0, 0.0, 0.1, 0.9949874],
-        [0.0; 4],
-    ];
-    let (mut channels, mut samplers) = (Vec::new(), Vec::new());
-    builder
-        .push_rotation_cubic_spline_channel(&mut channels, &mut samplers, node, &times, &values)
-        .unwrap();
-    assert_eq!(
-        samplers,
-        vec![Json::Obj(vec![
-            ("input", Json::UInt(0)),
-            ("output", Json::UInt(1)),
-            ("interpolation", Json::Str("CUBICSPLINE".into())),
-        ])]
-    );
-
-    assert!(builder
-        .push_rotation_cubic_spline_channel(
-            &mut Vec::new(),
-            &mut Vec::new(),
-            node,
-            &times,
-            &values[..5],
-        )
-        .is_err());
-    let mut nonunit = values;
-    nonunit[1] = [0.0; 4];
-    assert!(builder
-        .push_rotation_cubic_spline_channel(
-            &mut Vec::new(),
-            &mut Vec::new(),
-            node,
-            &times,
-            &nonunit,
-        )
-        .is_err());
-    let mut translated = IDENTITY_MATRIX;
-    translated[12] = 1.0;
-    let matrix_node = builder.add_node(Some("matrix".into()), Some(translated), None);
-    assert!(builder
-        .push_rotation_cubic_spline_channel(
-            &mut Vec::new(),
-            &mut Vec::new(),
-            matrix_node,
-            &times,
-            &values,
-        )
-        .is_err());
-}
-
-#[test]
-fn extended_primitive_emits_second_weights_and_morph_targets() {
-    let mut builder = GltfBuilder::new();
-    let material = builder
-        .solid_material_with(MaterialOptions::default())
-        .unwrap();
-    let extras = PrimExtras {
-        joints_1: Some(vec![[4, 5, 6, 0]; 3]),
-        weights_1: Some(vec![[0.0, 0.0, 0.0, 0.0]; 3]),
-        morph_targets: vec![MorphTarget {
-            positions: Some(vec![[0.1, 0.0, 0.0]; 3]),
-            normals: Some(vec![[0.0, 0.1, 0.0]; 3]),
-        }],
-    };
-    let mesh = builder
-        .add_mesh_with_extras(vec![(triangle(material), extras)])
-        .unwrap();
-    let node = builder.add_node(None, None, Some(mesh));
-    let glb = builder.finish_glb(vec![node]);
-    let json = glb_json(&glb);
-
-    assert!(json.contains("\"JOINTS_1\""));
-    assert!(json.contains("\"WEIGHTS_1\""));
-    assert!(json.contains("\"targets\":[{\"POSITION\""));
-    assert!(json.contains("\"NORMAL\""));
-}
-
-#[test]
-fn extended_primitive_rejects_unpaired_or_mismatched_attributes() {
-    let mut builder = GltfBuilder::new();
-    let extras = PrimExtras {
-        joints_1: Some(vec![[4, 5, 6, 7]; 3]),
-        ..PrimExtras::default()
-    };
-    assert_eq!(
-        builder.add_mesh_with_extras(vec![(triangle(0), extras)]),
-        Err(GltfError::MissingPairedAttribute("JOINTS_1/WEIGHTS_1"))
-    );
-
-    let extras = PrimExtras {
-        morph_targets: vec![MorphTarget {
-            positions: Some(vec![[0.0; 3]; 2]),
-            normals: None,
-        }],
-        ..PrimExtras::default()
-    };
-    assert_eq!(
-        builder.add_mesh_with_extras(vec![(triangle(0), extras)]),
-        Err(GltfError::AttributeLength {
-            attribute: "morph POSITION",
-            expected: 3,
-            actual: 2,
-        })
-    );
-}
-
-#[test]
-fn typed_trs_tracks_preserve_exact_times_and_all_paths() {
-    let mut builder = GltfBuilder::new();
-    let node = builder
-        .try_add_node_trs(
-            Some("joint".to_string()),
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-            [1.0, 1.0, 1.0],
-            None,
-        )
-        .unwrap();
-    let times = [0.0, 0.123_456_79, 1.000_000_1];
-    let mut channels = Vec::new();
-    let mut samplers = Vec::new();
-    builder
-        .push_translation_channel(
-            &mut channels,
-            &mut samplers,
-            node,
-            &times,
-            &[[0.0; 3], [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
-        )
-        .unwrap();
-    builder
-        .push_rotation_channel(
-            &mut channels,
-            &mut samplers,
-            node,
-            &times,
-            &[[0.0, 0.0, 0.0, 1.0]; 3],
-        )
-        .unwrap();
-    builder
-        .push_scale_channel(
-            &mut channels,
-            &mut samplers,
-            node,
-            &times,
-            &[[1.0; 3], [2.0; 3], [3.0; 3]],
-        )
-        .unwrap();
-    builder.add_animation("tracks", channels, samplers);
-    let glb = builder.finish_glb(vec![node]);
-    let json = glb_json(&glb);
-    let bin = glb_bin(&glb);
-
-    assert!(json.contains("\"path\":\"translation\""));
-    assert!(json.contains("\"path\":\"rotation\""));
-    assert!(json.contains("\"path\":\"scale\""));
-    let exact_middle = times[1].to_le_bytes();
-    assert!(bin.windows(4).any(|window| window == exact_middle));
-}
-
-#[test]
-fn typed_animation_rejects_matrix_nodes_and_bad_times() {
-    let mut builder = GltfBuilder::new();
-    let mut matrix = IDENTITY_MATRIX;
-    matrix[12] = 2.0;
-    let matrix_node = builder.add_node(None, Some(matrix), None);
-    let mut channels = Vec::new();
-    let mut samplers = Vec::new();
-    assert_eq!(
-        builder.push_translation_channel(
-            &mut channels,
-            &mut samplers,
-            matrix_node,
-            &[0.0],
-            &[[0.0; 3]],
-        ),
-        Err(GltfError::AnimatedNodeHasMatrix(matrix_node))
-    );
-
-    let trs_node = builder.add_node_trs(None, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3], None);
-    assert_eq!(
-        builder.push_scale_channel(
-            &mut channels,
-            &mut samplers,
-            trs_node,
-            &[0.0, 0.0],
-            &[[1.0; 3]; 2],
-        ),
-        Err(GltfError::NonIncreasingTimes)
-    );
-}
-
-#[test]
-fn unlit_and_external_image_material_options_serialize_cleanly() {
-    let mut builder = GltfBuilder::new();
-    let img = builder.add_external_image("albedo.png", Some("image/png"));
-    let sampler = builder.add_sampler(Some(9729), Some(9729), 10497, 10497);
-    let tex = builder.add_texture(img, Some(sampler));
-    let _mat = builder
-        .add_textured_material(
-            "unlit_albedo",
-            tex,
-            MaterialOptions {
-                double_sided: true,
-                alpha_mode: AlphaMode::Blend,
-                alpha_cutoff: 0.5,
-                unlit: true,
-            },
-        )
-        .unwrap();
-    let node = builder.add_node(None, None, None);
-    let glb = builder.finish_glb(vec![node]);
-    let json = glb_json(&glb);
-
-    assert!(json.contains("\"extensionsUsed\":[\"KHR_materials_unlit\"]"));
-    assert!(json.contains("\"KHR_materials_unlit\":{}"));
-    assert!(json.contains("\"uri\":\"albedo.png\""));
-    assert!(json.contains("\"alphaMode\":\"BLEND\""));
+    assert!(json.contains("\"generator\":\"synthetic-test\""));
+    assert!(json.contains("\"name\":\"main\""));
+    assert!(json.contains("\"KHR_materials_unlit\""));
+    assert!(json.contains("\"alphaMode\":\"MASK\""));
     assert!(json.contains("\"doubleSided\":true"));
-    assert!(!json.contains("\"alphaCutoff\""));
+    assert!(!bin_bytes.unwrap().is_empty());
+}
+
+#[test]
+fn finish_split_has_zero_dead_image_bytes_in_bin() {
+    let fake_png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
+
+    // Build once with an embedded image and serialize split.
+    let mut split_builder = GltfBuilder::new();
+    let sampler = split_builder.add_sampler(Sampler::NEAREST);
+    let img = split_builder.add_encoded_image("image/png", fake_png.clone());
+    let tex = split_builder.add_texture(img, Some(sampler)).unwrap();
+    let mat = split_builder
+        .add_material(Material {
+            base_color_texture: Some(tex),
+            ..Material::default()
+        })
+        .unwrap();
+    let mesh = split_builder
+        .add_mesh(Mesh {
+            name: None,
+            primitives: vec![sample_primitive(Some(mat))],
+        })
+        .unwrap();
+    let root = split_builder
+        .add_node(Node {
+            mesh: Some(mesh),
+            ..Node::default()
+        })
+        .unwrap();
+    let split = split_builder.finish_split(&[root], "scene.bin", "tex");
+
+    // Build an identical scene WITHOUT the embedded image: `.bin` must be identical!
+    let mut no_img_builder = GltfBuilder::new();
+    let mat2 = no_img_builder.add_material(Material::default()).unwrap();
+    let mesh2 = no_img_builder
+        .add_mesh(Mesh {
+            name: None,
+            primitives: vec![sample_primitive(Some(mat2))],
+        })
+        .unwrap();
+    let root2 = no_img_builder
+        .add_node(Node {
+            mesh: Some(mesh2),
+            ..Node::default()
+        })
+        .unwrap();
+    let split_no_img = no_img_builder.finish_split(&[root2], "scene.bin", "tex");
+
+    assert_eq!(
+        split.bin, split_no_img.bin,
+        "finish_split must not leak embedded image bytes into .bin"
+    );
+    assert_eq!(split.textures, vec![("tex_0.png".to_string(), fake_png)]);
+    assert!(split.gltf_json.contains("\"uri\":\"tex_0.png\""));
+    assert!(split.gltf_json.contains("\"uri\":\"scene.bin\""));
+}
+
+#[test]
+fn glb_embeds_staged_images_as_buffer_views() {
+    let fake_png = vec![0x89, b'P', b'N', b'G', 0xAA, 0xBB, 0xCC, 0xDD];
+    let mut b = GltfBuilder::new();
+    let img = b.add_encoded_image("image/png", fake_png.clone());
+    let _tex = b.add_texture(img, None).unwrap();
+    let root = b.add_node(Node::default()).unwrap();
+
+    let glb = b.try_finish_glb(&[root]).unwrap();
+    let (json_bytes, bin_bytes) = read_glb(&glb).unwrap();
+    let json = core::str::from_utf8(json_bytes).unwrap();
+    assert!(json.contains("\"mimeType\":\"image/png\""));
+    assert!(json.contains("\"bufferView\":0"));
+    assert_eq!(&bin_bytes.unwrap()[..fake_png.len()], fake_png.as_slice());
 }
 
 #[cfg(feature = "png")]
 #[test]
-fn embedded_png_texture_and_finish_split_round_trip() {
-    let mut builder = GltfBuilder::new();
-    let mat = builder.textured_material((0, 0), &Image::new(2, 2, vec![255; 16]));
-    let mesh = builder.add_mesh(vec![triangle(mat)]);
-    let node = builder.add_node(Some("mesh".to_string()), None, Some(mesh));
+fn add_png_image_encodes_stored_png_without_deflate() {
+    use formatkit_core::Image;
+    use formatkit_image::png::PngEncodeOptions;
 
-    let split = builder.finish_split(vec![node], "scene.bin", "scene_tex");
-    assert!(split.gltf_json.contains("\"uri\":\"scene.bin\""));
-    assert!(split.gltf_json.contains("\"uri\":\"scene_tex_0.png\""));
-    assert!(split.gltf_json.contains("\"mimeType\":\"image/png\""));
-    assert!(!split.bin.is_empty());
+    let mut b = GltfBuilder::new();
+    let img = Image::try_new(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
+    let img_id = b
+        .add_png_image(&img, PngEncodeOptions::STORED, 4096)
+        .unwrap();
+    let tex_id = b.add_texture(img_id, None).unwrap();
+    let _mat_id = b
+        .add_material(Material {
+            base_color_texture: Some(tex_id),
+            ..Material::default()
+        })
+        .unwrap();
+    let root = b.add_node(Node::default()).unwrap();
+    let split = b.finish_split(&[root], "a.bin", "t");
     assert_eq!(split.textures.len(), 1);
-    assert_eq!(split.textures[0].0, "scene_tex_0.png");
-    assert_eq!(&split.textures[0].1[..8], b"\x89PNG\r\n\x1a\n");
-    let decoded = formatkit_codec::png::decode_png_rgba(&split.textures[0].1, 1024).unwrap();
-    assert_eq!(decoded, Image::new(2, 2, vec![255; 16]));
+    assert_eq!(
+        &split.textures[0].1[..8],
+        &[137, 80, 78, 71, 13, 10, 26, 10]
+    );
+    assert!(split.bin.is_empty());
 }
 
 #[test]
-fn pbr_material_vec3_color_matrix_node_and_custom_names() {
-    let mut builder = GltfBuilder::new();
-    builder.set_scene_name("custom_scene");
-    let mat = builder
-        .add_pbr_material(
-            Some("metal_mat"),
-            [0.8, 0.4, 0.2, 1.0],
-            0.75,
-            0.25,
-            None,
-            MaterialOptions::default(),
-        )
-        .unwrap();
-    let colors_rgb = Some(vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-    let mesh = builder
-        .add_mesh_with_vec3_colors(
-            Some("tri_mesh"),
-            vec![(triangle(mat), colors_rgb, PrimExtras::default())],
-        )
-        .unwrap();
-    let matrix = [
-        2.0, 0.0, 0.0, 0.0, //
-        0.0, 2.0, 0.0, 0.0, //
-        0.0, 0.0, 2.0, 0.0, //
-        1.0, 2.0, 3.0, 1.0,
-    ];
-    let node = builder
-        .try_add_node_matrix(Some("scaled".into()), matrix, Some(mesh))
-        .unwrap();
-    assert!(builder
-        .try_add_node_matrix(None, [f32::NAN; 16], None)
-        .is_err());
+fn skinning_morph_targets_and_animations_validate_strictly() {
+    let mut b = GltfBuilder::new();
+    let mat = b.add_material(Material::default()).unwrap();
 
-    let glb = builder.try_finish_glb(vec![node]).unwrap();
+    let mut prim = sample_primitive(Some(mat));
+    prim.colors_0 = Some(VertexColors::Rgb(vec![[1.0, 0.5, 0.25]; 3]));
+    prim.joints_0 = Some(vec![[0, 0, 0, 0]; 3]);
+    prim.weights_0 = Some(vec![[1.0, 0.0, 0.0, 0.0]; 3]);
+    prim.morph_targets = vec![MorphTarget {
+        positions: Some(vec![[0.0, 0.1, 0.0]; 3]),
+        normals: None,
+    }];
+    let mesh = b
+        .add_mesh(Mesh {
+            name: Some("skinned".into()),
+            primitives: vec![prim],
+        })
+        .unwrap();
+
+    let joint = b
+        .add_node(Node {
+            name: Some("bone0".into()),
+            transform: NodeTransform::Trs {
+                translation: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            ..Node::default()
+        })
+        .unwrap();
+    let mesh_node = b
+        .add_node(Node {
+            mesh: Some(mesh),
+            ..Node::default()
+        })
+        .unwrap();
+    let skin = b
+        .add_skin(Skin {
+            name: Some("armature".into()),
+            joints: vec![joint],
+            inverse_bind_matrices: Some(vec![IDENTITY_MATRIX]),
+            skeleton: Some(joint),
+        })
+        .unwrap();
+    b.set_node_skin(mesh_node, skin).unwrap();
+
+    let times = b.add_animation_times(&[0.0, 1.0]).unwrap();
+    assert_eq!(times.len(), 2);
+    b.add_animation(Animation {
+        name: Some("walk".into()),
+        channels: vec![
+            AnimationChannel {
+                node: joint,
+                times,
+                interpolation: Interpolation::Linear,
+                target: AnimationTarget::Translation(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+            },
+            AnimationChannel {
+                node: joint,
+                times,
+                interpolation: Interpolation::CubicSpline,
+                target: AnimationTarget::Rotation(vec![
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ]),
+            },
+            AnimationChannel {
+                node: mesh_node,
+                times,
+                interpolation: Interpolation::Step,
+                target: AnimationTarget::Weights(vec![0.0, 1.0]),
+            },
+        ],
+    })
+    .unwrap();
+
+    // Reject animating a matrix node.
+    let mat_node = b
+        .add_node(Node {
+            transform: NodeTransform::Matrix([
+                2.0, 0.0, 0.0, 0.0, //
+                0.0, 2.0, 0.0, 0.0, //
+                0.0, 0.0, 2.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0,
+            ]),
+            ..Node::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        b.add_animation(Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                node: mat_node,
+                times,
+                interpolation: Interpolation::Linear,
+                target: AnimationTarget::Scale(vec![[1.0; 3], [2.0; 3]]),
+            }],
+        }),
+        Err(GltfError::AnimatedNodeHasMatrix(_))
+    ));
+
+    let glb = b.try_finish_glb(&[joint, mesh_node]).unwrap();
     let (json_bytes, _) = read_glb(&glb).unwrap();
     let json = core::str::from_utf8(json_bytes).unwrap();
-    assert!(json.contains("\"name\":\"custom_scene\""));
-    assert!(json.contains("\"name\":\"tri_mesh\""));
-    assert!(json.contains("\"name\":\"metal_mat\""));
-    assert!(json.contains("\"metallicFactor\":0.75"));
-    assert!(json.contains("\"roughnessFactor\":0.25"));
-    assert!(json.contains("\"COLOR_0\""));
-    assert!(json.contains("\"matrix\":[2,0,0,0,0,2,0,0,0,0,2,0,1,2,3,1]"));
+    assert!(json.contains("\"CUBICSPLINE\""));
+    assert!(json.contains("\"STEP\""));
+    assert!(json.contains("\"weights\""));
+    assert!(json.contains("\"inverseBindMatrices\""));
+}
+
+#[test]
+fn add_child_rejects_self_parenting_and_cycles_and_finish_validates_roots() {
+    let mut b = GltfBuilder::new();
+    let n0 = b.add_node(Node::default()).unwrap();
+    let n1 = b.add_node(Node::default()).unwrap();
+    let n2 = b.add_node(Node::default()).unwrap();
+
+    // Self-parenting rejected.
+    assert_eq!(b.add_child(n0, n0), Err(GltfError::CyclicHierarchy));
+
+    // Valid chain n0 -> n1 -> n2.
+    b.add_child(n0, n1).unwrap();
+    b.add_child(n1, n2).unwrap();
+
+    // Closing cycle n2 -> n0 rejected.
+    assert_eq!(b.add_child(n2, n0), Err(GltfError::CyclicHierarchy));
+
+    // Invalid root handle rejected by try_finish_glb and try_finish_split.
+    let mut other = GltfBuilder::new();
+    let _ = other.add_node(Node::default()).unwrap();
+    let _ = other.add_node(Node::default()).unwrap();
+    let _ = other.add_node(Node::default()).unwrap();
+    let foreign = other.add_node(Node::default()).unwrap();
+    assert!(matches!(
+        b.try_finish_glb(&[foreign]),
+        Err(formatkit_core::Error::InvalidField { .. })
+    ));
+}
+
+#[test]
+fn finish_split_omits_buffers_when_bin_is_empty() {
+    let mut b = GltfBuilder::new();
+    let root = b.add_node(Node::default()).unwrap();
+    let split = b.finish_split(&[root], "empty.bin", "tex");
+    assert!(split.bin.is_empty());
+    assert!(!split.gltf_json.contains("\"buffers\""));
+    assert!(!split.gltf_json.contains("\"byteLength\":0"));
+}
+
+#[test]
+fn animation_rejects_foreign_times_and_mismatched_morph_weights() {
+    let mut b1 = GltfBuilder::new();
+    let mesh_no_morph = b1
+        .add_mesh(Mesh {
+            name: None,
+            primitives: vec![sample_primitive(None)],
+        })
+        .unwrap();
+    let node_no_morph = b1
+        .add_node(Node {
+            mesh: Some(mesh_no_morph),
+            ..Node::default()
+        })
+        .unwrap();
+    let times1 = b1.add_animation_times(&[0.0, 1.0]).unwrap();
+
+    // Foreign TimesId from b2 whose accessor index 0 is NOT a times accessor in b1
+    // (accessor 0 in b1 is POSITION!).
+    let mut b2 = GltfBuilder::new();
+    let foreign_times = b2.add_animation_times(&[0.0, 1.0]).unwrap();
+    assert_eq!(foreign_times.index(), 0);
+    assert!(matches!(
+        b1.add_animation(Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                node: node_no_morph,
+                times: foreign_times,
+                interpolation: Interpolation::Linear,
+                target: AnimationTarget::Translation(vec![[0.0; 3], [1.0; 3]]),
+            }],
+        }),
+        Err(GltfError::InvalidHandle { kind: "times", .. })
+    ));
+
+    // Weights channel on node with no morph targets rejected.
+    assert!(matches!(
+        b1.add_animation(Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                node: node_no_morph,
+                times: times1,
+                interpolation: Interpolation::Linear,
+                target: AnimationTarget::Weights(vec![0.0, 1.0]),
+            }],
+        }),
+        Err(GltfError::AttributeLength {
+            attribute: "weights",
+            expected: 0,
+            actual: 2,
+        })
+    ));
+
+    // Weights channel on node with 2 morph targets requires 2 * 2 = 4 weights.
+    let mut prim = sample_primitive(None);
+    prim.morph_targets = vec![
+        MorphTarget {
+            positions: Some(vec![[0.0, 0.1, 0.0]; 3]),
+            normals: None,
+        },
+        MorphTarget {
+            positions: Some(vec![[0.0, 0.2, 0.0]; 3]),
+            normals: None,
+        },
+    ];
+    let mesh_2morph = b1
+        .add_mesh(Mesh {
+            name: None,
+            primitives: vec![prim],
+        })
+        .unwrap();
+    let node_2morph = b1
+        .add_node(Node {
+            mesh: Some(mesh_2morph),
+            ..Node::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        b1.add_animation(Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                node: node_2morph,
+                times: times1,
+                interpolation: Interpolation::Linear,
+                target: AnimationTarget::Weights(vec![0.0, 1.0]),
+            }],
+        }),
+        Err(GltfError::AttributeLength {
+            attribute: "weights",
+            expected: 4,
+            actual: 2,
+        })
+    ));
+    b1.add_animation(Animation {
+        name: None,
+        channels: vec![AnimationChannel {
+            node: node_2morph,
+            times: times1,
+            interpolation: Interpolation::Linear,
+            target: AnimationTarget::Weights(vec![0.0, 0.5, 1.0, 0.25]),
+        }],
+    })
+    .unwrap();
 }

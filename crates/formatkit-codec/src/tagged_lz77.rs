@@ -41,7 +41,7 @@ use crate::prelude::*;
 use formatkit_core::{bytes_at, Error, Result};
 
 use crate::flag_lzss::{
-    decode_flag_lzss, FlagBitOrder, FlagLzssConfig, FlagLzssMatch, FlagPolarity, FlagWidth,
+    decode_flag_lzss, BitOrder, FlagLzssConfig, FlagLzssMatch, FlagPolarity, FlagWidth,
     OvershootPolicy,
 };
 use crate::sliding_window::HashMatcher;
@@ -64,7 +64,7 @@ pub const TAGGED_LZ77_MIN_LEN: usize = 3;
 
 const FLAG_CONFIG: FlagLzssConfig = FlagLzssConfig {
     flag_width: FlagWidth::U8,
-    bit_order: FlagBitOrder::MsbFirst,
+    bit_order: BitOrder::MsbFirst,
     polarity: FlagPolarity::LiteralIsZero,
     overshoot: OvershootPolicy::ClampToDecodedSize,
 };

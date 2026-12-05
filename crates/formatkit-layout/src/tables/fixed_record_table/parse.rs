@@ -315,6 +315,11 @@ impl<'a> Iterator for FixedRecordTableIter<'a> {
 impl ExactSizeIterator for FixedRecordTableIter<'_> {}
 
 impl FixedRecordTableSpec {
+    /// Create a checked, zero-allocation iterator over `data` with default options.
+    pub fn iter<'a>(&self, data: &'a [u8]) -> Result<FixedRecordTableIter<'a>, LayoutError> {
+        self.iter_with(data, TableParseOptions::new())
+    }
+
     /// Create a checked, zero-allocation iterator over `data` using runtime [`TableParseOptions`].
     pub fn iter_with<'a>(
         &self,
@@ -338,6 +343,11 @@ impl FixedRecordTableSpec {
             max_entries,
             carrier_len,
         )
+    }
+
+    /// Parse all entries from `data` with default options.
+    pub fn parse(&self, data: &[u8]) -> Result<Vec<FixedRecordEntry>, LayoutError> {
+        self.parse_with(data, TableParseOptions::new())
     }
 
     /// Parse all entries from `data` using runtime [`TableParseOptions`].
@@ -365,10 +375,20 @@ impl FixedRecordTableSpec {
             consumed_end,
         })
     }
+
+    /// Serialize `entries` into a binary carrier conforming to `self` and `policy`.
+    pub fn pack(
+        &self,
+        policy: &crate::spec::PackPolicy,
+        header_prefix: &[u8],
+        entries: &[super::spec::FixedRecordInput<'_>],
+    ) -> Result<Vec<u8>, LayoutError> {
+        super::pack::pack_fixed_record_table(self, policy, header_prefix, entries)
+    }
 }
 
 /// Parsed entries and exact consumed table byte extent returned by
-/// [`parse_fixed_record_table_with_extent`].
+/// [`FixedRecordTableSpec::parse_with_extent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedRecordTableResult {
     /// Validated entries decoded in order.
@@ -609,152 +629,4 @@ fn collect_entries(iter: FixedRecordTableIter<'_>) -> Result<Vec<FixedRecordEntr
         entries.push(item?.to_owned_entry());
     }
     Ok(entries)
-}
-
-/// Create a checked, zero-allocation iterator over a fixed-stride record table.
-pub fn iter_fixed_record_table<'a>(
-    data: &'a [u8],
-    spec: &FixedRecordTableSpec,
-) -> Result<FixedRecordTableIter<'a>, LayoutError> {
-    spec.iter_with(data, TableParseOptions::new())
-}
-
-/// Create a checked, zero-allocation iterator over staged directory bytes `table_data`,
-/// validating payload ranges against a full `carrier_len` without loading the carrier into RAM.
-pub fn iter_fixed_record_table_metadata<'a>(
-    table_data: &'a [u8],
-    spec: &FixedRecordTableSpec,
-    carrier_len: u64,
-) -> Result<FixedRecordTableIter<'a>, LayoutError> {
-    spec.iter_with(
-        table_data,
-        TableParseOptions::new().with_carrier_len(carrier_len),
-    )
-}
-
-/// Create a checked, zero-allocation iterator over staged directory bytes `table_data`
-/// with a separate `name_pool_data` slice and external `carrier_len`.
-pub fn iter_fixed_record_table_with_name_pool<'a>(
-    table_data: &'a [u8],
-    name_pool_data: &'a [u8],
-    spec: &FixedRecordTableSpec,
-    carrier_len: u64,
-) -> Result<FixedRecordTableIter<'a>, LayoutError> {
-    spec.iter_with(
-        table_data,
-        TableParseOptions::new()
-            .with_name_pool(name_pool_data)
-            .with_carrier_len(carrier_len),
-    )
-}
-
-/// Create a checked, zero-allocation iterator over a fixed-stride record table using a
-/// runtime `count` (overriding [`FixedRecordTableSpec::termination`] with
-/// [`TableTermination::Counted`]).
-pub fn iter_fixed_record_table_counted<'a>(
-    data: &'a [u8],
-    spec: &FixedRecordTableSpec,
-    count: usize,
-) -> Result<FixedRecordTableIter<'a>, LayoutError> {
-    spec.iter_with(data, TableParseOptions::new().with_count(count))
-}
-
-/// Create a checked, zero-allocation iterator over staged directory bytes `table_data`
-/// with a runtime `count` and external `carrier_len`.
-pub fn iter_fixed_record_table_counted_metadata<'a>(
-    table_data: &'a [u8],
-    spec: &FixedRecordTableSpec,
-    count: usize,
-    carrier_len: u64,
-) -> Result<FixedRecordTableIter<'a>, LayoutError> {
-    spec.iter_with(
-        table_data,
-        TableParseOptions::new()
-            .with_count(count)
-            .with_carrier_len(carrier_len),
-    )
-}
-
-/// Parse a fixed-stride record table according to `spec`, validating every
-/// `(offset, size)` range against `data.len()` with checked arithmetic.
-pub fn parse_fixed_record_table(
-    data: &[u8],
-    spec: &FixedRecordTableSpec,
-) -> Result<Vec<FixedRecordEntry>, LayoutError> {
-    spec.parse_with(data, TableParseOptions::new())
-}
-
-/// Parse a fixed-stride record table according to `spec` and return both the
-/// decoded entries and the exact `consumed_end` byte offset immediately following
-/// the table (including any terminating sentinel row).
-pub fn parse_fixed_record_table_with_extent(
-    data: &[u8],
-    spec: &FixedRecordTableSpec,
-) -> Result<FixedRecordTableResult, LayoutError> {
-    spec.parse_with_extent(data, TableParseOptions::new())
-}
-
-/// Parse a fixed-stride record table with an explicit caller entry bound
-/// (enforcing `min(spec.max_entries, max_entries)`).
-pub fn parse_fixed_record_table_bounded(
-    data: &[u8],
-    spec: &FixedRecordTableSpec,
-    max_entries: usize,
-) -> Result<Vec<FixedRecordEntry>, LayoutError> {
-    spec.parse_with(data, TableParseOptions::new().with_max_entries(max_entries))
-}
-
-/// Parse staged directory bytes `table_data` against an external `carrier_len`
-/// without loading the entire carrier into memory.
-pub fn parse_fixed_record_table_metadata(
-    table_data: &[u8],
-    spec: &FixedRecordTableSpec,
-    carrier_len: u64,
-) -> Result<Vec<FixedRecordEntry>, LayoutError> {
-    spec.parse_with(
-        table_data,
-        TableParseOptions::new().with_carrier_len(carrier_len),
-    )
-}
-
-/// Parse staged directory bytes `table_data` using a separate `name_pool_data` slice
-/// and external `carrier_len`.
-pub fn parse_fixed_record_table_with_name_pool(
-    table_data: &[u8],
-    name_pool_data: &[u8],
-    spec: &FixedRecordTableSpec,
-    carrier_len: u64,
-) -> Result<Vec<FixedRecordEntry>, LayoutError> {
-    spec.parse_with(
-        table_data,
-        TableParseOptions::new()
-            .with_name_pool(name_pool_data)
-            .with_carrier_len(carrier_len),
-    )
-}
-
-/// Parse a fixed-stride record table using a runtime `count`, without copying
-/// a `const` [`FixedRecordTableSpec`] to patch [`TableTermination::Counted`].
-pub fn parse_fixed_record_table_counted(
-    data: &[u8],
-    spec: &FixedRecordTableSpec,
-    count: usize,
-) -> Result<Vec<FixedRecordEntry>, LayoutError> {
-    spec.parse_with(data, TableParseOptions::new().with_count(count))
-}
-
-/// Parse staged directory bytes `table_data` using a runtime `count` and an
-/// external `carrier_len`.
-pub fn parse_fixed_record_table_counted_metadata(
-    table_data: &[u8],
-    spec: &FixedRecordTableSpec,
-    count: usize,
-    carrier_len: u64,
-) -> Result<Vec<FixedRecordEntry>, LayoutError> {
-    spec.parse_with(
-        table_data,
-        TableParseOptions::new()
-            .with_count(count)
-            .with_carrier_len(carrier_len),
-    )
 }

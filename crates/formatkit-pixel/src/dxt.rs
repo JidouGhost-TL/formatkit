@@ -3,6 +3,8 @@ use crate::prelude::*;
 
 use formatkit_core::{Error, Result};
 
+use crate::{PackError, Pixel16Format};
+
 #[cfg(test)]
 #[path = "dxt_reference_tests.rs"]
 mod reference_tests;
@@ -78,22 +80,6 @@ fn expand_channel(value: u32, bits: u32) -> u8 {
     (out & 0xff) as u8
 }
 
-/// Expand a 16-bit RGB565 texel to RGBA8888, opaque.
-///
-/// **Red occupies the high bits** here: `0bRRRRR_GGGGGG_BBBBB`. This is the
-/// endpoint encoding used by the S3TC block formats, and it is the mirror image
-/// of [`crate::rgba5650_to_rgba`], whose red sits in the *low* bits. Feeding a
-/// block endpoint to the wrong one swaps red and blue and still produces a
-/// perfectly plausible image.
-pub fn rgb565_to_rgba(c: u16) -> [u8; 4] {
-    [
-        expand_channel(u32::from(c >> 11) & 0x1f, 5),
-        expand_channel(u32::from(c >> 5) & 0x3f, 6),
-        expand_channel(u32::from(c) & 0x1f, 5),
-        255,
-    ]
-}
-
 /// Build the four-entry colour table of one 8-byte S3TC colour block.
 ///
 /// `punchthrough` enables the 1-bit-alpha rule, which only DXT1 has: when its
@@ -105,8 +91,8 @@ pub fn rgb565_to_rgba(c: u16) -> [u8; 4] {
 fn dxt_color_table(block: &[u8], punchthrough: bool) -> [[u8; 4]; 4] {
     let c0_word = u16::from_le_bytes([block[0], block[1]]);
     let c1_word = u16::from_le_bytes([block[2], block[3]]);
-    let c0 = rgb565_to_rgba(c0_word);
-    let c1 = rgb565_to_rgba(c1_word);
+    let c0 = Pixel16Format::Rgb565.decode(c0_word);
+    let c1 = Pixel16Format::Rgb565.decode(c1_word);
     let mut table = [c0, c1, [0, 0, 0, 255], [0, 0, 0, 255]];
     if !punchthrough || c0_word > c1_word {
         for ch in 0..3 {
@@ -159,32 +145,46 @@ fn dxt5_alpha_table(a0: u8, a1: u8) -> [u8; 8] {
     table
 }
 
-/// Decode block-compressed texels in the standard S3TC layout to RGBA8888.
+/// Decode block-compressed texels in the standard S3TC layout into a caller-supplied
+/// RGBA8888 buffer without allocation.
 ///
-/// `src` must hold at least `ceil(w/4) * ceil(h/4)` whole blocks. Texels of a
-/// partial edge block that fall outside the extent are decoded and discarded,
-/// which is what makes a non-power-of-two extent work.
-pub fn decode_dxt(src: &[u8], width: u32, height: u32, format: DxtFormat) -> Result<Vec<u8>> {
+/// `src` must hold at least `ceil(w/4) * ceil(h/4)` whole blocks, and `out.len()`
+/// must equal `width * height * 4`.
+pub fn decode_dxt_into(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    format: DxtFormat,
+    out: &mut [u8],
+) -> core::result::Result<(), PackError> {
     let blocks_wide = width.div_ceil(4).max(1) as usize;
     let blocks_high = height.div_ceil(4).max(1) as usize;
     let block_bytes = format.block_bytes();
     let needed = blocks_wide
         .checked_mul(blocks_high)
         .and_then(|blocks| blocks.checked_mul(block_bytes))
-        .ok_or_else(|| Error::Malformed("S3TC source extent overflow".into()))?;
+        .ok_or(PackError::InvalidLayout {
+            reason: "S3TC source extent overflow",
+        })?;
     if src.len() < needed {
-        return Err(Error::Truncated {
-            offset: 0,
-            needed,
-            available: src.len(),
+        return Err(PackError::LengthMismatch {
+            expected: needed,
+            actual: src.len(),
         });
     }
-    let (width, height) = (width as usize, height as usize);
-    let output_len = width
-        .checked_mul(height)
+    let (w, h) = (width as usize, height as usize);
+    let output_len = w
+        .checked_mul(h)
         .and_then(|count| count.checked_mul(4))
-        .ok_or_else(|| Error::Malformed("S3TC output extent overflow".into()))?;
-    let mut out = vec![0u8; output_len];
+        .ok_or(PackError::InvalidLayout {
+            reason: "S3TC output extent overflow",
+        })?;
+    if out.len() != output_len {
+        return Err(PackError::LengthMismatch {
+            expected: output_len,
+            actual: out.len(),
+        });
+    }
 
     for block_y in 0..blocks_high {
         for block_x in 0..blocks_wide {
@@ -219,7 +219,7 @@ pub fn decode_dxt(src: &[u8], width: u32, height: u32, format: DxtFormat) -> Res
             for texel in 0..16usize {
                 let x = block_x * 4 + texel % 4;
                 let y = block_y * 4 + texel / 4;
-                if x >= width || y >= height {
+                if x >= w || y >= h {
                     continue;
                 }
                 let mut rgba = table[((indices >> (texel * 2)) & 3) as usize];
@@ -229,11 +229,40 @@ pub fn decode_dxt(src: &[u8], width: u32, height: u32, format: DxtFormat) -> Res
                 } else if let Some((table, packed)) = alpha5 {
                     rgba[3] = table[((packed >> (texel * 3)) & 7) as usize];
                 }
-                let dst = (y * width + x) * 4;
+                let dst = (y * w + x) * 4;
                 out[dst..dst + 4].copy_from_slice(&rgba);
             }
         }
     }
+    Ok(())
+}
+
+/// Decode block-compressed texels in the standard S3TC layout to RGBA8888.
+///
+/// `src` must hold at least `ceil(w/4) * ceil(h/4)` whole blocks. Texels of a
+/// partial edge block that fall outside the extent are decoded and discarded,
+/// which is what makes a non-power-of-two extent work.
+pub fn decode_dxt(src: &[u8], width: u32, height: u32, format: DxtFormat) -> Result<Vec<u8>> {
+    let blocks_wide = width.div_ceil(4).max(1) as usize;
+    let blocks_high = height.div_ceil(4).max(1) as usize;
+    let block_bytes = format.block_bytes();
+    let needed = blocks_wide
+        .checked_mul(blocks_high)
+        .and_then(|blocks| blocks.checked_mul(block_bytes))
+        .ok_or_else(|| Error::Malformed("S3TC source extent overflow".into()))?;
+    if src.len() < needed {
+        return Err(Error::Truncated {
+            offset: 0,
+            needed,
+            available: src.len(),
+        });
+    }
+    let output_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| Error::Malformed("S3TC output extent overflow".into()))?;
+    let mut out = vec![0u8; output_len];
+    decode_dxt_into(src, width, height, format, &mut out)?;
     Ok(out)
 }
 

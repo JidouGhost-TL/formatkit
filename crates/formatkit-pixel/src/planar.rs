@@ -2,28 +2,51 @@
 
 use crate::{BitOrder, IndexPolicy, PackError};
 
-fn expected_tile_bytes(planes: u8) -> Result<usize, PackError> {
-    match planes {
-        1 => Ok(8),
-        2 => Ok(16),
-        4 => Ok(32),
-        _ => Err(PackError::UnsupportedPlanes { planes }),
+/// Supported bitplane counts for interleaved-row planar 8×8 tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PlanarPlanes {
+    /// 1 bitplane (8 bytes per 8×8 tile, indices `0..=1`).
+    One = 1,
+    /// 2 bitplanes (16 bytes per 8×8 tile, indices `0..=3`).
+    Two = 2,
+    /// 4 bitplanes (32 bytes per 8×8 tile, indices `0..=15`).
+    Four = 4,
+}
+
+impl PlanarPlanes {
+    /// Number of bitplanes (`1`, `2`, or `4`).
+    #[must_use]
+    pub const fn count(self) -> u8 {
+        self as u8
+    }
+
+    /// Number of packed bytes per 8×8 tile (`8`, `16`, or `32`).
+    #[must_use]
+    pub const fn tile_bytes(self) -> usize {
+        (self as usize) * 8
+    }
+
+    /// Maximum valid palette index for this bitplane count (`1`, `3`, or `15`).
+    #[must_use]
+    pub const fn max_index(self) -> u8 {
+        (1u8 << (self as u8)) - 1
     }
 }
 
 /// Unpack an interleaved-row planar 8x8 tile into 64 row-major palette indices.
 ///
-/// Supported bitplane depths:
-/// - `planes == 1`: 8 bytes total (1 byte per row: plane 0), indices in `0..=1`.
-/// - `planes == 2`: 16 bytes total (2 bytes per row: plane 0, plane 1), indices in `0..=3`.
-/// - `planes == 4`: 32 bytes total (4 bytes per row: planes 0..=3), indices in `0..=15`.
+/// Supported bitplane depths via [`PlanarPlanes`]:
+/// - [`PlanarPlanes::One`]: 8 bytes total (1 byte per row: plane 0), indices in `0..=1`.
+/// - [`PlanarPlanes::Two`]: 16 bytes total (2 bytes per row: plane 0, plane 1), indices in `0..=3`.
+/// - [`PlanarPlanes::Four`]: 32 bytes total (4 bytes per row: planes 0..=3), indices in `0..=15`.
 pub fn unpack_planar_tile_8x8_into(
     src: &[u8],
-    planes: u8,
+    planes: PlanarPlanes,
     bit_order: BitOrder,
     out: &mut [u8; 64],
 ) -> Result<(), PackError> {
-    let expected = expected_tile_bytes(planes)?;
+    let expected = planes.tile_bytes();
     if src.len() != expected {
         return Err(PackError::LengthMismatch {
             expected,
@@ -31,7 +54,7 @@ pub fn unpack_planar_tile_8x8_into(
         });
     }
 
-    let stride = usize::from(planes);
+    let stride = usize::from(planes.count());
     for row in 0..8 {
         let row_bytes = &src[row * stride..(row + 1) * stride];
         for col in 0..8 {
@@ -51,18 +74,18 @@ pub fn unpack_planar_tile_8x8_into(
 
 /// Pack 64 row-major palette indices into an interleaved-row planar 8x8 tile.
 ///
-/// Supported bitplane depths:
-/// - `planes == 1`: writes 8 bytes (1 byte per row), valid index range `0..=1`.
-/// - `planes == 2`: writes 16 bytes (2 bytes per row), valid index range `0..=3`.
-/// - `planes == 4`: writes 32 bytes (4 bytes per row), valid index range `0..=15`.
+/// Supported bitplane depths via [`PlanarPlanes`]:
+/// - [`PlanarPlanes::One`]: writes 8 bytes (1 byte per row), valid index range `0..=1`.
+/// - [`PlanarPlanes::Two`]: writes 16 bytes (2 bytes per row), valid index range `0..=3`.
+/// - [`PlanarPlanes::Four`]: writes 32 bytes (4 bytes per row), valid index range `0..=15`.
 pub fn pack_planar_tile_8x8_into(
     indices: &[u8; 64],
-    planes: u8,
+    planes: PlanarPlanes,
     bit_order: BitOrder,
     policy: IndexPolicy,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    let expected = expected_tile_bytes(planes)?;
+    let expected = planes.tile_bytes();
     if out.len() != expected {
         return Err(PackError::LengthMismatch {
             expected,
@@ -70,7 +93,7 @@ pub fn pack_planar_tile_8x8_into(
         });
     }
 
-    let max_index = (1u8 << planes) - 1;
+    let max_index = planes.max_index();
     if policy == IndexPolicy::Reject {
         for (i, &value) in indices.iter().enumerate() {
             if value > max_index {
@@ -79,7 +102,7 @@ pub fn pack_planar_tile_8x8_into(
         }
     }
 
-    let stride = usize::from(planes);
+    let stride = usize::from(planes.count());
     for row in 0..8 {
         let row_bytes = &mut out[row * stride..(row + 1) * stride];
         row_bytes.fill(0);
@@ -100,16 +123,18 @@ pub fn pack_planar_tile_8x8_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prelude::*;
 
     #[test]
     fn round_trip_1bpp_2bpp_and_4bpp_both_bit_orders() {
-        for (planes, max_val) in [(1u8, 1u8), (2u8, 3u8), (4u8, 15u8)] {
+        for planes in [PlanarPlanes::One, PlanarPlanes::Two, PlanarPlanes::Four] {
+            let max_val = planes.max_index();
             let mut tile = [0u8; 64];
             for (i, px) in tile.iter_mut().enumerate() {
                 *px = (i as u8) % (max_val + 1);
             }
             for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
-                let mut packed = vec![0u8; usize::from(planes) * 8];
+                let mut packed = vec![0u8; planes.tile_bytes()];
                 pack_planar_tile_8x8_into(&tile, planes, order, IndexPolicy::Reject, &mut packed)
                     .unwrap();
 
@@ -129,19 +154,20 @@ mod tests {
         src[1] = 0b1100_0000;
 
         let mut out = [0u8; 64];
-        unpack_planar_tile_8x8_into(&src, 2, BitOrder::MsbFirst, &mut out).unwrap();
+        unpack_planar_tile_8x8_into(&src, PlanarPlanes::Two, BitOrder::MsbFirst, &mut out).unwrap();
         assert_eq!(&out[0..8], &[3, 2, 1, 0, 0, 0, 0, 0]);
     }
 
     #[test]
-    fn rejects_bad_plane_count_length_and_out_of_range_indices() {
+    fn rejects_bad_length_and_out_of_range_indices() {
         let mut out = [0u8; 64];
         assert_eq!(
-            unpack_planar_tile_8x8_into(&[0u8; 24], 3, BitOrder::MsbFirst, &mut out),
-            Err(PackError::UnsupportedPlanes { planes: 3 })
-        );
-        assert_eq!(
-            unpack_planar_tile_8x8_into(&[0u8; 15], 2, BitOrder::MsbFirst, &mut out),
+            unpack_planar_tile_8x8_into(
+                &[0u8; 15],
+                PlanarPlanes::Two,
+                BitOrder::MsbFirst,
+                &mut out
+            ),
             Err(PackError::LengthMismatch {
                 expected: 16,
                 actual: 15
@@ -154,7 +180,7 @@ mod tests {
         assert_eq!(
             pack_planar_tile_8x8_into(
                 &indices,
-                2,
+                PlanarPlanes::Two,
                 BitOrder::MsbFirst,
                 IndexPolicy::Reject,
                 &mut packed
@@ -167,7 +193,7 @@ mod tests {
         // Mask policy truncates index 4 -> 0 for 2-plane tile.
         pack_planar_tile_8x8_into(
             &indices,
-            2,
+            PlanarPlanes::Two,
             BitOrder::MsbFirst,
             IndexPolicy::Mask,
             &mut packed,

@@ -12,24 +12,24 @@ use crate::{
 /// last byte of each row are ignored. `out.len()` must equal `width * height`.
 pub fn unpack_glyph_1bpp(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bit_order: BitOrder,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    let row_bytes = width.div_ceil(8);
-    let required_src = row_bytes
-        .checked_mul(height)
-        .ok_or(PackError::InvalidLayout {
-            reason: "glyph source size overflow",
-        })?;
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.div_ceil(8);
+    let required_src = row_bytes.checked_mul(h).ok_or(PackError::InvalidLayout {
+        reason: "glyph source size overflow",
+    })?;
     if src.len() < required_src {
         return Err(PackError::LengthMismatch {
             expected: required_src,
             actual: src.len(),
         });
     }
-    let expected_out = width.checked_mul(height).ok_or(PackError::InvalidLayout {
+    let expected_out = w.checked_mul(h).ok_or(PackError::InvalidLayout {
         reason: "glyph pixel count overflow",
     })?;
     if out.len() != expected_out {
@@ -39,9 +39,9 @@ pub fn unpack_glyph_1bpp(
         });
     }
 
-    for row in 0..height {
+    for row in 0..h {
         let src_row = &src[row * row_bytes..(row + 1) * row_bytes];
-        let dst_row = &mut out[row * width..(row + 1) * width];
+        let dst_row = &mut out[row * w..(row + 1) * w];
         unpack_1bpp_into(src_row, bit_order, dst_row)?;
     }
     Ok(())
@@ -55,24 +55,24 @@ pub fn unpack_glyph_1bpp(
 /// `width * height`.
 pub fn unpack_glyph_2bpp(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bit_order: BitOrder,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    let row_bytes = width.div_ceil(4);
-    let required_src = row_bytes
-        .checked_mul(height)
-        .ok_or(PackError::InvalidLayout {
-            reason: "glyph source size overflow",
-        })?;
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.div_ceil(4);
+    let required_src = row_bytes.checked_mul(h).ok_or(PackError::InvalidLayout {
+        reason: "glyph source size overflow",
+    })?;
     if src.len() < required_src {
         return Err(PackError::LengthMismatch {
             expected: required_src,
             actual: src.len(),
         });
     }
-    let expected_out = width.checked_mul(height).ok_or(PackError::InvalidLayout {
+    let expected_out = w.checked_mul(h).ok_or(PackError::InvalidLayout {
         reason: "glyph pixel count overflow",
     })?;
     if out.len() != expected_out {
@@ -82,9 +82,9 @@ pub fn unpack_glyph_2bpp(
         });
     }
 
-    for row in 0..height {
+    for row in 0..h {
         let src_row = &src[row * row_bytes..(row + 1) * row_bytes];
-        let dst_row = &mut out[row * width..(row + 1) * width];
+        let dst_row = &mut out[row * w..(row + 1) * w];
         unpack_2bpp_into(src_row, bit_order, dst_row)?;
     }
     Ok(())
@@ -98,24 +98,24 @@ pub fn unpack_glyph_2bpp(
 /// `width * height`.
 pub fn unpack_glyph_4bpp(
     src: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     nibble_order: NibbleOrder,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    let row_bytes = width.div_ceil(2);
-    let required_src = row_bytes
-        .checked_mul(height)
-        .ok_or(PackError::InvalidLayout {
-            reason: "glyph source size overflow",
-        })?;
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.div_ceil(2);
+    let required_src = row_bytes.checked_mul(h).ok_or(PackError::InvalidLayout {
+        reason: "glyph source size overflow",
+    })?;
     if src.len() < required_src {
         return Err(PackError::LengthMismatch {
             expected: required_src,
             actual: src.len(),
         });
     }
-    let expected_out = width.checked_mul(height).ok_or(PackError::InvalidLayout {
+    let expected_out = w.checked_mul(h).ok_or(PackError::InvalidLayout {
         reason: "glyph pixel count overflow",
     })?;
     if out.len() != expected_out {
@@ -125,9 +125,9 @@ pub fn unpack_glyph_4bpp(
         });
     }
 
-    for row in 0..height {
+    for row in 0..h {
         let src_row = &src[row * row_bytes..(row + 1) * row_bytes];
-        let dst_row = &mut out[row * width..(row + 1) * width];
+        let dst_row = &mut out[row * w..(row + 1) * w];
         unpack_4bpp_into(src_row, nibble_order, dst_row)?;
     }
     Ok(())
@@ -140,13 +140,15 @@ pub fn unpack_glyph_4bpp(
 /// zero-padded.
 pub fn pack_glyph_1bpp(
     indices: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bit_order: BitOrder,
     policy: IndexPolicy,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    let expected_in = width.checked_mul(height).ok_or(PackError::InvalidLayout {
+    let w = width as usize;
+    let h = height as usize;
+    let expected_in = w.checked_mul(h).ok_or(PackError::InvalidLayout {
         reason: "glyph pixel count overflow",
     })?;
     if indices.len() != expected_in {
@@ -155,12 +157,10 @@ pub fn pack_glyph_1bpp(
             actual: indices.len(),
         });
     }
-    let row_bytes = width.div_ceil(8);
-    let expected_out = row_bytes
-        .checked_mul(height)
-        .ok_or(PackError::InvalidLayout {
-            reason: "glyph output size overflow",
-        })?;
+    let row_bytes = w.div_ceil(8);
+    let expected_out = row_bytes.checked_mul(h).ok_or(PackError::InvalidLayout {
+        reason: "glyph output size overflow",
+    })?;
     if out.len() != expected_out {
         return Err(PackError::LengthMismatch {
             expected: expected_out,
@@ -175,8 +175,8 @@ pub fn pack_glyph_1bpp(
         }
     }
 
-    for row in 0..height {
-        let src_row = &indices[row * width..(row + 1) * width];
+    for row in 0..h {
+        let src_row = &indices[row * w..(row + 1) * w];
         let dst_row = &mut out[row * row_bytes..(row + 1) * row_bytes];
         pack_1bpp_into(src_row, bit_order, policy, dst_row)?;
     }
@@ -190,13 +190,15 @@ pub fn pack_glyph_1bpp(
 /// row are zero-padded.
 pub fn pack_glyph_2bpp(
     indices: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     bit_order: BitOrder,
     policy: IndexPolicy,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    let expected_in = width.checked_mul(height).ok_or(PackError::InvalidLayout {
+    let w = width as usize;
+    let h = height as usize;
+    let expected_in = w.checked_mul(h).ok_or(PackError::InvalidLayout {
         reason: "glyph pixel count overflow",
     })?;
     if indices.len() != expected_in {
@@ -205,12 +207,10 @@ pub fn pack_glyph_2bpp(
             actual: indices.len(),
         });
     }
-    let row_bytes = width.div_ceil(4);
-    let expected_out = row_bytes
-        .checked_mul(height)
-        .ok_or(PackError::InvalidLayout {
-            reason: "glyph output size overflow",
-        })?;
+    let row_bytes = w.div_ceil(4);
+    let expected_out = row_bytes.checked_mul(h).ok_or(PackError::InvalidLayout {
+        reason: "glyph output size overflow",
+    })?;
     if out.len() != expected_out {
         return Err(PackError::LengthMismatch {
             expected: expected_out,
@@ -225,8 +225,8 @@ pub fn pack_glyph_2bpp(
         }
     }
 
-    for row in 0..height {
-        let src_row = &indices[row * width..(row + 1) * width];
+    for row in 0..h {
+        let src_row = &indices[row * w..(row + 1) * w];
         let dst_row = &mut out[row * row_bytes..(row + 1) * row_bytes];
         pack_2bpp_into(src_row, bit_order, policy, dst_row)?;
     }
@@ -240,13 +240,15 @@ pub fn pack_glyph_2bpp(
 /// odd-width row is zero-padded.
 pub fn pack_glyph_4bpp(
     indices: &[u8],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     nibble_order: NibbleOrder,
     policy: IndexPolicy,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    let expected_in = width.checked_mul(height).ok_or(PackError::InvalidLayout {
+    let w = width as usize;
+    let h = height as usize;
+    let expected_in = w.checked_mul(h).ok_or(PackError::InvalidLayout {
         reason: "glyph pixel count overflow",
     })?;
     if indices.len() != expected_in {
@@ -255,12 +257,10 @@ pub fn pack_glyph_4bpp(
             actual: indices.len(),
         });
     }
-    let row_bytes = width.div_ceil(2);
-    let expected_out = row_bytes
-        .checked_mul(height)
-        .ok_or(PackError::InvalidLayout {
-            reason: "glyph output size overflow",
-        })?;
+    let row_bytes = w.div_ceil(2);
+    let expected_out = row_bytes.checked_mul(h).ok_or(PackError::InvalidLayout {
+        reason: "glyph output size overflow",
+    })?;
     if out.len() != expected_out {
         return Err(PackError::LengthMismatch {
             expected: expected_out,
@@ -275,8 +275,8 @@ pub fn pack_glyph_4bpp(
         }
     }
 
-    for row in 0..height {
-        let src_row = &indices[row * width..(row + 1) * width];
+    for row in 0..h {
+        let src_row = &indices[row * w..(row + 1) * w];
         let dst_row = &mut out[row * row_bytes..(row + 1) * row_bytes];
         pack_4bpp_into(src_row, nibble_order, policy, dst_row)?;
     }

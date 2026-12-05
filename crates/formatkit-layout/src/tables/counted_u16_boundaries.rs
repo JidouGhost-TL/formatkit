@@ -7,58 +7,11 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{Endian, Error, SourceRange};
+use formatkit_core::{Endian, SourceRange};
+
+use crate::spec::LayoutError;
 
 const WORD_BYTES: usize = 2;
-
-/// Failure while validating a counted `u16` cumulative-boundary table.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CountedU16BoundaryError {
-    /// A checked primitive read failed.
-    Core(Error),
-    /// Computing `entry_count + 1` overflowed the host index width.
-    BoundaryCountOverflow,
-    /// Computing the directory byte extent overflowed.
-    DirectoryExtentOverflow,
-    /// Reserving storage for the decoded boundaries failed.
-    AllocationFailed {
-        /// Number of boundary entries requested.
-        requested: usize,
-    },
-    /// Scaling a `u16` offset by `unit_scale` overflowed `u64`.
-    ScaledBoundaryOverflow {
-        /// Zero-based position in the boundary list.
-        index: usize,
-        /// Exact decoded `u16` boundary value.
-        raw_value: u16,
-    },
-    /// A scaled boundary exceeded the supplied source length.
-    BoundaryOutOfBounds {
-        /// Zero-based position in the boundary list.
-        index: usize,
-        /// Exact decoded `u16` boundary value.
-        raw_value: u16,
-        /// Scaled byte offset (`raw_value * unit_scale`).
-        byte_offset: u64,
-        /// Total source byte length.
-        source_len: u64,
-    },
-    /// A boundary was smaller than its predecessor.
-    DecreasingBoundary {
-        /// Zero-based position of the out-of-order boundary.
-        index: usize,
-        /// Previous raw `u16` boundary value.
-        previous: u16,
-        /// Current raw `u16` boundary value.
-        value: u16,
-    },
-}
-
-impl From<Error> for CountedU16BoundaryError {
-    fn from(error: Error) -> Self {
-        Self::Core(error)
-    }
-}
 
 /// A count-prefixed `u16` cumulative-boundary layout with explicit endianness
 /// and byte unit scaling.
@@ -100,25 +53,28 @@ impl CountedU16BoundaryTable {
 
     /// Read the leading `u16` count from `prefix` and return the total encoded
     /// directory size in bytes (`2 + (count + 1) * 2`).
-    pub fn declared_directory_bytes(self, prefix: &[u8]) -> Result<u64, CountedU16BoundaryError> {
+    pub fn declared_directory_bytes(self, prefix: &[u8]) -> Result<u64, LayoutError> {
         let count = usize::from(formatkit_core::u16_at_endian(prefix, 0, self.endian)?);
-        let boundary_count = count
-            .checked_add(1)
-            .ok_or(CountedU16BoundaryError::BoundaryCountOverflow)?;
-        let boundary_bytes = boundary_count
-            .checked_mul(WORD_BYTES)
-            .ok_or(CountedU16BoundaryError::DirectoryExtentOverflow)?;
-        let directory_bytes = WORD_BYTES
-            .checked_add(boundary_bytes)
-            .ok_or(CountedU16BoundaryError::DirectoryExtentOverflow)?;
+        let boundary_count = count.checked_add(1).ok_or(LayoutError::Overflow {
+            what: "boundary_count",
+        })?;
+        let boundary_bytes =
+            boundary_count
+                .checked_mul(WORD_BYTES)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
+        let directory_bytes =
+            WORD_BYTES
+                .checked_add(boundary_bytes)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
         Ok(directory_bytes as u64)
     }
 
     /// Validate a complete resident carrier where `source_len == carrier.len()`.
-    pub fn validate(
-        self,
-        carrier: &[u8],
-    ) -> Result<ValidatedCountedU16Boundaries, CountedU16BoundaryError> {
+    pub fn validate(self, carrier: &[u8]) -> Result<ValidatedCountedU16Boundaries, LayoutError> {
         self.validate_metadata(carrier, carrier.len() as u64)
     }
 
@@ -130,28 +86,34 @@ impl CountedU16BoundaryTable {
         self,
         metadata: &[u8],
         source_len: u64,
-    ) -> Result<ValidatedCountedU16Boundaries, CountedU16BoundaryError> {
+    ) -> Result<ValidatedCountedU16Boundaries, LayoutError> {
         let count = usize::from(formatkit_core::u16_at_endian(metadata, 0, self.endian)?);
-        let boundary_count = count
-            .checked_add(1)
-            .ok_or(CountedU16BoundaryError::BoundaryCountOverflow)?;
-        let boundary_bytes = boundary_count
-            .checked_mul(WORD_BYTES)
-            .ok_or(CountedU16BoundaryError::DirectoryExtentOverflow)?;
-        let directory_bytes = WORD_BYTES
-            .checked_add(boundary_bytes)
-            .ok_or(CountedU16BoundaryError::DirectoryExtentOverflow)?;
+        let boundary_count = count.checked_add(1).ok_or(LayoutError::Overflow {
+            what: "boundary_count",
+        })?;
+        let boundary_bytes =
+            boundary_count
+                .checked_mul(WORD_BYTES)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
+        let directory_bytes =
+            WORD_BYTES
+                .checked_add(boundary_bytes)
+                .ok_or(LayoutError::Overflow {
+                    what: "directory_extent",
+                })?;
         formatkit_core::bytes_at(metadata, WORD_BYTES, boundary_bytes)?;
 
         let mut raw_boundaries = Vec::new();
         raw_boundaries
             .try_reserve_exact(boundary_count)
-            .map_err(|_| CountedU16BoundaryError::AllocationFailed {
+            .map_err(|_| LayoutError::AllocationFailed {
                 requested: boundary_count,
             })?;
         let mut boundaries = Vec::new();
         boundaries.try_reserve_exact(boundary_count).map_err(|_| {
-            CountedU16BoundaryError::AllocationFailed {
+            LayoutError::AllocationFailed {
                 requested: boundary_count,
             }
         })?;
@@ -165,22 +127,25 @@ impl CountedU16BoundaryTable {
             )?;
             if let Some(prev) = previous {
                 if raw_value < prev {
-                    return Err(CountedU16BoundaryError::DecreasingBoundary {
+                    return Err(LayoutError::NonMonotonic {
                         index,
-                        previous: prev,
-                        value: raw_value,
+                        previous: u64::from(prev),
+                        current: u64::from(raw_value),
                     });
                 }
             }
-            let byte_offset = u64::from(raw_value)
-                .checked_mul(self.unit_scale)
-                .ok_or(CountedU16BoundaryError::ScaledBoundaryOverflow { index, raw_value })?;
+            let byte_offset =
+                u64::from(raw_value)
+                    .checked_mul(self.unit_scale)
+                    .ok_or(LayoutError::Overflow {
+                        what: "scaled_boundary",
+                    })?;
             if byte_offset > source_len {
-                return Err(CountedU16BoundaryError::BoundaryOutOfBounds {
+                return Err(LayoutError::OutOfBounds {
                     index,
-                    raw_value,
-                    byte_offset,
-                    source_len,
+                    offset: byte_offset,
+                    size: 0,
+                    data_len: source_len,
                 });
             }
             raw_boundaries.push(raw_value);
@@ -315,10 +280,10 @@ mod tests {
         let dec = encode_u16s(Endian::Little, &[2, 1, 3, 2]);
         assert_eq!(
             table.validate_metadata(&dec, 10_240),
-            Err(CountedU16BoundaryError::DecreasingBoundary {
+            Err(LayoutError::NonMonotonic {
                 index: 2,
                 previous: 3,
-                value: 2,
+                current: 2,
             })
         );
 
@@ -326,11 +291,11 @@ mod tests {
         let oob = encode_u16s(Endian::Little, &[1, 0, 4]);
         assert_eq!(
             table.validate_metadata(&oob, 4096),
-            Err(CountedU16BoundaryError::BoundaryOutOfBounds {
+            Err(LayoutError::OutOfBounds {
                 index: 1,
-                raw_value: 4,
-                byte_offset: 8192,
-                source_len: 4096,
+                offset: 8192,
+                size: 0,
+                data_len: 4096,
             })
         );
 
@@ -338,7 +303,7 @@ mod tests {
         let short = encode_u16s(Endian::Little, &[2, 0, 1]);
         assert!(matches!(
             table.validate_metadata(&short, 10_240),
-            Err(CountedU16BoundaryError::Core(Error::Truncated { .. }))
+            Err(LayoutError::Truncated { .. })
         ));
 
         // Scaled overflow
@@ -346,9 +311,8 @@ mod tests {
         let overflow_meta = encode_u16s(Endian::Little, &[1, 0, 2]);
         assert_eq!(
             huge.validate_metadata(&overflow_meta, u64::MAX),
-            Err(CountedU16BoundaryError::ScaledBoundaryOverflow {
-                index: 1,
-                raw_value: 2,
+            Err(LayoutError::Overflow {
+                what: "scaled_boundary",
             })
         );
     }

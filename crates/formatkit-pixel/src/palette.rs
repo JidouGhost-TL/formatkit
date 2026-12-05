@@ -7,6 +7,7 @@ use alloc::collections::BinaryHeap;
 use core::cmp::{Ordering, Reverse};
 
 use crate::PackError;
+use formatkit_core::Image;
 
 /// Color distance metric used when matching or quantizing RGBA pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,11 +421,11 @@ pub fn render_palette_swatch_into(
     Ok((width, height))
 }
 
-/// Render `palette` as an RGBA8888 swatch grid, returning `(width, height, rgba)`.
+/// Render `palette` as an RGBA8888 swatch grid [`Image`].
 pub fn render_palette_swatch(
     palette: &[[u8; 4]],
     layout: PaletteSwatchLayout,
-) -> Result<(u32, u32, Vec<u8>), PackError> {
+) -> Result<Image, PackError> {
     let (width, height) = layout.dimensions(palette.len())?;
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -434,7 +435,7 @@ pub fn render_palette_swatch(
         })?;
     let mut out = vec![0u8; expected];
     render_palette_swatch_into(palette, layout, &mut out)?;
-    Ok((width, height, out))
+    Ok(Image::new(width, height, out))
 }
 
 /// Sample `color_count` RGBA colors from a rendered palette swatch grid.
@@ -618,13 +619,14 @@ mod tests {
         ];
         let layout = PaletteSwatchLayout::new(4, 3).with_background([9, 8, 7, 6]);
         assert_eq!(layout.dimensions(palette.len()).unwrap(), (12, 6));
-        let (w, h, rgba) = render_palette_swatch(&palette, layout).unwrap();
-        assert_eq!((w, h), (12, 6));
-        let sampled = sample_palette_swatch(&rgba, w, h, layout, palette.len()).unwrap();
+        let img = render_palette_swatch(&palette, layout).unwrap();
+        assert_eq!((img.width, img.height), (12, 6));
+        let sampled =
+            sample_palette_swatch(&img.rgba, img.width, img.height, layout, palette.len()).unwrap();
         assert_eq!(sampled, palette);
         // Check trailing empty cell uses background color.
-        let empty_cell_off = (3 * (w as usize) + 3 * 3) * 4;
-        assert_eq!(&rgba[empty_cell_off..empty_cell_off + 4], &[9, 8, 7, 6]);
+        let empty_cell_off = (3 * (img.width as usize) + 3 * 3) * 4;
+        assert_eq!(&img.rgba[empty_cell_off..empty_cell_off + 4], &[9, 8, 7, 6]);
         // Reject invalid layouts.
         assert!(PaletteSwatchLayout::new(0, 4).dimensions(4).is_err());
         assert!(PaletteSwatchLayout::new(4, 0).dimensions(4).is_err());

@@ -13,8 +13,9 @@
 use crate::prelude::*;
 
 use formatkit_core::checksum::adler32;
+use formatkit_core::{Error, Result};
 
-use crate::sliding_window::append_match;
+use crate::sliding_window::{append_match, MatchError};
 use crate::DecodeOutcome;
 
 const FAST_BITS: u32 = 9;
@@ -310,28 +311,42 @@ fn inflate_block(
     lit: &Huffman,
     dist: &Huffman,
     max_output_len: usize,
-) -> Option<()> {
+) -> Result<()> {
+    let malformed = || Error::Malformed("invalid DEFLATE stream".into());
     loop {
-        let sym = lit.decode(b)?;
+        let sym = lit.decode(b).ok_or_else(malformed)?;
         match sym {
             0..=255 => {
                 if out.len() >= max_output_len {
-                    return None;
+                    return Err(Error::ResourceLimit {
+                        resource: "DEFLATE output bytes",
+                        requested: out.len().saturating_add(1) as u64,
+                        limit: max_output_len as u64,
+                    });
                 }
                 out.push(sym as u8);
             }
-            256 => return Some(()),
+            256 => return Ok(()),
             257..=285 => {
                 let i = sym as usize - 257;
-                let len = LEN_BASE[i] as usize + b.read(u32::from(LEN_EXTRA[i]))? as usize;
-                let dsym = dist.decode(b)? as usize;
+                let len = LEN_BASE[i] as usize
+                    + b.read(u32::from(LEN_EXTRA[i])).ok_or_else(malformed)? as usize;
+                let dsym = dist.decode(b).ok_or_else(malformed)? as usize;
                 if dsym >= 30 {
-                    return None;
+                    return Err(malformed());
                 }
-                let d = DIST_BASE[dsym] as usize + b.read(u32::from(DIST_EXTRA[dsym]))? as usize;
-                append_match(out, &[], d, len, max_output_len).ok()?;
+                let d = DIST_BASE[dsym] as usize
+                    + b.read(u32::from(DIST_EXTRA[dsym])).ok_or_else(malformed)? as usize;
+                append_match(out, &[], d, len, max_output_len).map_err(|err| match err {
+                    MatchError::Distance => malformed(),
+                    MatchError::OutputLimit => Error::ResourceLimit {
+                        resource: "DEFLATE output bytes",
+                        requested: out.len().saturating_add(len) as u64,
+                        limit: max_output_len as u64,
+                    },
+                })?;
             }
-            _ => return None,
+            _ => return Err(malformed()),
         }
     }
 }
@@ -341,42 +356,48 @@ fn inflate_block(
 ///
 /// Bytes after the final block are not consumed. This is the framing-aware
 /// entry point for containers that concatenate streams or retain padding.
-pub fn inflate_one_with_limit(src: &[u8], max_output_len: usize) -> Option<DecodeOutcome> {
+pub fn inflate_one_with_limit(src: &[u8], max_output_len: usize) -> Result<DecodeOutcome> {
     let mut b = Bits::new(src);
     let mut out: Vec<u8> = Vec::new();
+    let malformed = || Error::Malformed("invalid DEFLATE stream".into());
     loop {
-        let final_block = b.read(1)?;
-        match b.read(2)? {
+        let final_block = b.read(1).ok_or_else(malformed)?;
+        match b.read(2).ok_or_else(malformed)? {
             0 => {
                 b.align_to_byte();
-                let header = b.read_aligned_bytes(4)?;
+                let header = b.read_aligned_bytes(4).ok_or_else(malformed)?;
                 let len = usize::from(header[0]) | usize::from(header[1]) << 8;
                 let nlen = usize::from(header[2]) | usize::from(header[3]) << 8;
                 if len != !nlen & 0xffff {
-                    return None;
+                    return Err(malformed());
                 }
-                let chunk = b.read_aligned_bytes(len)?;
-                if out
-                    .len()
-                    .checked_add(len)
-                    .is_none_or(|end| end > max_output_len)
-                {
-                    return None;
+                let chunk = b.read_aligned_bytes(len).ok_or_else(malformed)?;
+                let end = out.len().checked_add(len).ok_or(Error::ResourceLimit {
+                    resource: "DEFLATE output bytes",
+                    requested: u64::MAX,
+                    limit: max_output_len as u64,
+                })?;
+                if end > max_output_len {
+                    return Err(Error::ResourceLimit {
+                        resource: "DEFLATE output bytes",
+                        requested: end as u64,
+                        limit: max_output_len as u64,
+                    });
                 }
                 out.extend_from_slice(chunk);
             }
             1 => {
-                let (lit, dist) = fixed_trees()?;
+                let (lit, dist) = fixed_trees().ok_or_else(malformed)?;
                 inflate_block(&mut b, &mut out, &lit, &dist, max_output_len)?;
             }
             2 => {
-                let (lit, dist) = dynamic_trees(&mut b)?;
+                let (lit, dist) = dynamic_trees(&mut b).ok_or_else(malformed)?;
                 inflate_block(&mut b, &mut out, &lit, &dist, max_output_len)?;
             }
-            _ => return None,
+            _ => return Err(malformed()),
         }
         if final_block == 1 {
-            return Some(DecodeOutcome {
+            return Ok(DecodeOutcome {
                 bytes: out,
                 consumed: b.byte_extent(),
             });
@@ -387,10 +408,10 @@ pub fn inflate_one_with_limit(src: &[u8], max_output_len: usize) -> Option<Decod
 /// Decompress a raw DEFLATE stream, refusing to produce more than
 /// `max_output_len` bytes.
 ///
-/// This compatibility entry point returns only the decoded bytes. Use
+/// This convenience entry point returns only the decoded bytes. Use
 /// [`inflate_one_with_limit`] when the encoded extent is part of the caller's
 /// framing contract.
-pub fn inflate_with_limit(src: &[u8], max_output_len: usize) -> Option<Vec<u8>> {
+pub fn inflate_with_limit(src: &[u8], max_output_len: usize) -> Result<Vec<u8>> {
     inflate_one_with_limit(src, max_output_len).map(|outcome| outcome.bytes)
 }
 
@@ -408,25 +429,19 @@ pub fn inflate_exact_with_work_budget(
     src: &[u8],
     expected_output_len: usize,
     budget: &mut formatkit_core::WorkBudget,
-) -> formatkit_core::Result<Vec<u8>> {
+) -> Result<Vec<u8>> {
     budget.charge(
         formatkit_core::WorkResource::MaterializedBytes,
         expected_output_len as u64,
     )?;
-    let decoded = inflate_with_limit(src, expected_output_len)
-        .ok_or_else(|| formatkit_core::Error::Malformed("invalid DEFLATE stream".into()))?;
+    let decoded = inflate_with_limit(src, expected_output_len)?;
     if decoded.len() != expected_output_len {
-        return Err(formatkit_core::Error::Malformed(format!(
+        return Err(Error::Malformed(format!(
             "DEFLATE stream decoded to {} bytes, expected {expected_output_len}",
             decoded.len()
         )));
     }
     Ok(decoded)
-}
-
-/// Decompress a raw DEFLATE stream.
-pub fn inflate(src: &[u8]) -> Option<Vec<u8>> {
-    inflate_with_limit(src, usize::MAX)
 }
 
 /// Wrap `raw` as a valid zlib stream using only DEFLATE stored blocks.
@@ -530,20 +545,39 @@ pub fn is_valid_zlib_header(bytes: &[u8]) -> bool {
 /// satisfy the RFC 1950 modulo, and a preset dictionary is rejected. The
 /// checksum is read immediately after the final DEFLATE block and verified.
 /// Bytes after that checksum are not consumed.
-pub fn zlib_inflate_one_with_limit(src: &[u8], max_output_len: usize) -> Option<DecodeOutcome> {
-    let hdr = parse_zlib_header(src)?;
+pub fn zlib_inflate_one_with_limit(src: &[u8], max_output_len: usize) -> Result<DecodeOutcome> {
+    let hdr =
+        parse_zlib_header(src).ok_or_else(|| Error::Malformed("invalid zlib header".into()))?;
     if hdr.has_dict {
-        // FDICT: a preset dictionary we do not have.
-        return None;
+        return Err(Error::Unsupported(
+            "zlib preset dictionary (FDICT) is not supported".into(),
+        ));
     }
-    let raw = inflate_one_with_limit(src.get(2..)?, max_output_len)?;
-    let checksum_start = 2usize.checked_add(raw.consumed)?;
-    let consumed = checksum_start.checked_add(4)?;
-    let checksum: [u8; 4] = src.get(checksum_start..consumed)?.try_into().ok()?;
+    let body = src.get(2..).ok_or(Error::Truncated {
+        offset: 2,
+        needed: 1,
+        available: 0,
+    })?;
+    let raw = inflate_one_with_limit(body, max_output_len)?;
+    let checksum_start = 2usize
+        .checked_add(raw.consumed)
+        .ok_or_else(|| Error::Malformed("zlib checksum offset overflow".into()))?;
+    let consumed = checksum_start
+        .checked_add(4)
+        .ok_or_else(|| Error::Malformed("zlib stream length overflow".into()))?;
+    let checksum: [u8; 4] = src
+        .get(checksum_start..consumed)
+        .ok_or(Error::Truncated {
+            offset: checksum_start,
+            needed: 4,
+            available: src.len().saturating_sub(checksum_start),
+        })?
+        .try_into()
+        .expect("4-byte Adler-32 checksum");
     if u32::from_be_bytes(checksum) != adler32(&raw.bytes) {
-        return None;
+        return Err(Error::Malformed("zlib Adler-32 checksum mismatch".into()));
     }
-    Some(DecodeOutcome {
+    Ok(DecodeOutcome {
         bytes: raw.bytes,
         consumed,
     })
@@ -551,9 +585,15 @@ pub fn zlib_inflate_one_with_limit(src: &[u8], max_output_len: usize) -> Option<
 
 /// Decompress exactly one complete zlib stream, rejecting trailing bytes and
 /// refusing to produce more than `max_output_len` bytes.
-pub fn zlib_inflate_with_limit(src: &[u8], max_output_len: usize) -> Option<Vec<u8>> {
+pub fn zlib_inflate_with_limit(src: &[u8], max_output_len: usize) -> Result<Vec<u8>> {
     let outcome = zlib_inflate_one_with_limit(src, max_output_len)?;
-    (outcome.consumed == src.len()).then_some(outcome.bytes)
+    if outcome.consumed != src.len() {
+        return Err(Error::Malformed(format!(
+            "zlib stream has {} trailing bytes",
+            src.len() - outcome.consumed
+        )));
+    }
+    Ok(outcome.bytes)
 }
 
 /// Decode one complete zlib stream with an exact, pre-charged output contract.
@@ -566,25 +606,19 @@ pub fn zlib_inflate_exact_with_work_budget(
     src: &[u8],
     expected_output_len: usize,
     budget: &mut formatkit_core::WorkBudget,
-) -> formatkit_core::Result<Vec<u8>> {
+) -> Result<Vec<u8>> {
     budget.charge(
         formatkit_core::WorkResource::MaterializedBytes,
         expected_output_len as u64,
     )?;
-    let decoded = zlib_inflate_with_limit(src, expected_output_len)
-        .ok_or_else(|| formatkit_core::Error::Malformed("invalid zlib stream".into()))?;
+    let decoded = zlib_inflate_with_limit(src, expected_output_len)?;
     if decoded.len() != expected_output_len {
-        return Err(formatkit_core::Error::Malformed(format!(
+        return Err(Error::Malformed(format!(
             "zlib stream decoded to {} bytes, expected {expected_output_len}",
             decoded.len()
         )));
     }
     Ok(decoded)
-}
-
-/// Decompress a zlib stream.
-pub fn zlib_inflate(src: &[u8]) -> Option<Vec<u8>> {
-    zlib_inflate_with_limit(src, usize::MAX)
 }
 
 #[cfg(test)]
@@ -596,7 +630,7 @@ mod tests {
         // BFINAL=1, BTYPE=00, then LEN/NLEN and the literal bytes.
         let mut s = vec![0x01, 0x05, 0x00, 0xfa, 0xff];
         s.extend_from_slice(b"hello");
-        assert_eq!(inflate(&s).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(inflate_with_limit(&s, 64).unwrap(), b"hello");
     }
 
     #[test]
@@ -619,24 +653,24 @@ mod tests {
         let outcome = zlib_inflate_one_with_limit(&carrier, 5).unwrap();
         assert_eq!(outcome.bytes, b"first");
         assert_eq!(outcome.consumed, stream.len());
-        assert!(zlib_inflate_with_limit(&carrier, 64).is_none());
+        assert!(zlib_inflate_with_limit(&carrier, 64).is_err());
     }
 
     #[test]
     fn rejects_bad_stored_complement() {
         let mut s = vec![0x01, 0x05, 0x00, 0x00, 0x00];
         s.extend_from_slice(b"hello");
-        assert!(inflate(&s).is_none());
+        assert!(inflate_with_limit(&s, 64).is_err());
     }
 
     #[test]
     fn rejects_non_deflate_zlib_method() {
-        assert!(zlib_inflate(&[0x79, 0xda, 0x00]).is_none());
+        assert!(zlib_inflate_with_limit(&[0x79, 0xda, 0x00], 64).is_err());
     }
 
     #[test]
     fn rejects_bad_zlib_check_bits() {
-        assert!(zlib_inflate(&[0x78, 0x00, 0x00]).is_none());
+        assert!(zlib_inflate_with_limit(&[0x78, 0x00, 0x00], 64).is_err());
     }
 
     #[test]
@@ -667,14 +701,14 @@ mod tests {
     fn limit_is_enforced() {
         let mut s = vec![0x01, 0x05, 0x00, 0xfa, 0xff];
         s.extend_from_slice(b"hello");
-        assert!(inflate_with_limit(&s, 4).is_none());
-        assert!(inflate_with_limit(&s, 5).is_some());
+        assert!(inflate_with_limit(&s, 4).is_err());
+        assert!(inflate_with_limit(&s, 5).is_ok());
     }
 
     #[test]
-    fn truncated_input_is_none() {
-        assert!(inflate(&[]).is_none());
-        assert!(inflate(&[0x01, 0x05]).is_none());
+    fn truncated_input_is_err() {
+        assert!(inflate_with_limit(&[], 64).is_err());
+        assert!(inflate_with_limit(&[0x01, 0x05], 64).is_err());
     }
 
     /// How a vector's expected plaintext is produced. Generating it rather than
@@ -723,8 +757,8 @@ mod tests {
     fn matches_independent_encoder() {
         for (i, (gen, stream)) in VECTORS.iter().enumerate() {
             let want = gen.plain();
-            let got = zlib_inflate(stream);
-            assert_eq!(got.as_deref(), Some(&want[..]), "vector {i}");
+            let got = zlib_inflate_with_limit(stream, want.len()).unwrap();
+            assert_eq!(got, want, "vector {i}");
         }
     }
 
@@ -736,10 +770,10 @@ mod tests {
                 continue;
             }
             assert!(
-                zlib_inflate_with_limit(stream, want.len() - 1).is_none(),
+                zlib_inflate_with_limit(stream, want.len() - 1).is_err(),
                 "vector {i} ignored its limit"
             );
-            assert!(zlib_inflate_with_limit(stream, want.len()).is_some());
+            assert!(zlib_inflate_with_limit(stream, want.len()).is_ok());
         }
     }
 
@@ -751,7 +785,7 @@ mod tests {
         let mut bad = stream.to_vec();
         let mid = bad.len() / 2;
         bad[mid] ^= 0x40;
-        assert!(zlib_inflate(&bad).is_none());
+        assert!(zlib_inflate_with_limit(&bad, 64 * 1024).is_err());
     }
 
     #[test]
@@ -759,7 +793,7 @@ mod tests {
         for (i, (_, stream)) in VECTORS.iter().enumerate() {
             let cut = &stream[..stream.len() - 1];
             assert!(
-                zlib_inflate(cut).is_none(),
+                zlib_inflate_with_limit(cut, 64 * 1024).is_err(),
                 "vector {i} accepted truncation"
             );
         }
@@ -810,7 +844,7 @@ mod tests {
             lcg_bytes(200_000),
         ] {
             let stream = zlib_store(&raw);
-            assert_eq!(zlib_inflate(&stream).as_deref(), Some(&raw[..]));
+            assert_eq!(zlib_inflate_with_limit(&stream, raw.len()).unwrap(), raw);
             let check = u16::from(stream[0]) << 8 | u16::from(stream[1]);
             assert_eq!(check % 31, 0);
             assert_eq!(
@@ -819,5 +853,20 @@ mod tests {
             );
             assert_final_bit_only_on_last(&stream, raw.len());
         }
+    }
+
+    #[test]
+    fn fixed_and_dynamic_huffman_blocks_preserve_resource_limit() {
+        let raw = b"hello world hello world hello world hello world";
+        let compressed = crate::deflate::deflate_compress(raw);
+        let err = inflate_one_with_limit(&compressed, 5).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ResourceLimit {
+                resource: "DEFLATE output bytes",
+                limit: 5,
+                ..
+            }
+        ));
     }
 }

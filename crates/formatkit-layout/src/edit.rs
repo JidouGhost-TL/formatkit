@@ -1,36 +1,10 @@
-//! Bounded byte replacement mechanics for resident layouts.
+//! Bounded byte replacement mechanics and batched non-overlapping edit plans for resident layouts.
 
 use crate::prelude::*;
 
-use formatkit_core::{bytes_at, bytes_at_mut, Error, Result, SourceRange};
+use formatkit_core::{bytes_at, bytes_at_mut, Result, SourceRange};
 
-/// Failure while applying already-authorized same-size replacements.
-#[derive(Debug, PartialEq, Eq)]
-pub enum SameSizeSpliceError {
-    /// A replacement range was outside the resident carrier.
-    InvalidRange {
-        /// Zero-based position in the supplied edit iterator.
-        edit: usize,
-        /// The checked resident-range failure.
-        error: Error,
-    },
-    /// A wide source offset cannot address resident memory on this host.
-    OffsetDoesNotFitHost {
-        /// Zero-based position in the supplied edit iterator.
-        edit: usize,
-        /// The source-relative offset that cannot be represented.
-        offset: u64,
-    },
-    /// A replacement length differed from its authorized stored extent.
-    SizeMismatch {
-        /// Zero-based position in the supplied edit iterator.
-        edit: usize,
-        /// Authorized stored length.
-        expected: u64,
-        /// Supplied replacement length.
-        actual: u64,
-    },
-}
+use crate::spec::LayoutError;
 
 /// Clone a carrier and apply sparse, already-authorized same-size replacements.
 ///
@@ -40,25 +14,21 @@ pub enum SameSizeSpliceError {
 pub fn same_size_splice<'a>(
     bytes: &[u8],
     edits: impl IntoIterator<Item = (SourceRange, &'a [u8])>,
-) -> core::result::Result<Vec<u8>, SameSizeSpliceError> {
+) -> core::result::Result<Vec<u8>, LayoutError> {
     let mut validated = Vec::new();
     for (edit, (extent, replacement)) in edits.into_iter().enumerate() {
         let actual = replacement.len() as u64;
         if actual != extent.length {
-            return Err(SameSizeSpliceError::SizeMismatch {
-                edit,
+            return Err(LayoutError::SizeMismatch {
+                index: edit,
                 expected: extent.length,
                 actual,
             });
         }
-        let start = usize::try_from(extent.start).map_err(|_| {
-            SameSizeSpliceError::OffsetDoesNotFitHost {
-                edit,
-                offset: extent.start,
-            }
+        let start = usize::try_from(extent.start).map_err(|_| LayoutError::Overflow {
+            what: "splice_host_offset",
         })?;
-        bytes_at(bytes, start, replacement.len())
-            .map_err(|error| SameSizeSpliceError::InvalidRange { edit, error })?;
+        bytes_at(bytes, start, replacement.len())?;
         validated.push((start, replacement));
     }
 
@@ -92,9 +62,132 @@ pub fn patched_bytes(bytes: &[u8], offset: usize, replacement: &[u8]) -> Result<
     Ok(output)
 }
 
+/// A validated batch of non-overlapping in-place byte patches and same-size splices.
+///
+/// All edits are validated for bounds and pairwise non-overlap before any byte is
+/// mutated or cloned.
+#[derive(Debug, Clone, Default)]
+pub struct EditPlan<'a> {
+    edits: Vec<(usize, &'a [u8])>,
+}
+
+impl<'a> EditPlan<'a> {
+    /// Create an empty edit plan.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { edits: Vec::new() }
+    }
+
+    /// Number of queued edits.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.edits.len()
+    }
+
+    /// Whether the plan contains no edits.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    /// Queue an in-place replacement of `replacement.len()` bytes at `offset`.
+    pub fn patch(&mut self, offset: usize, replacement: &'a [u8]) -> &mut Self {
+        self.edits.push((offset, replacement));
+        self
+    }
+
+    /// Queue a same-size replacement covering `range`.
+    ///
+    /// Rejects `replacement.len() != range.length` or a `range.start` that cannot
+    /// be represented as `usize`.
+    pub fn splice(
+        &mut self,
+        range: SourceRange,
+        replacement: &'a [u8],
+    ) -> core::result::Result<&mut Self, LayoutError> {
+        let index = self.edits.len();
+        let actual = replacement.len() as u64;
+        if actual != range.length {
+            return Err(LayoutError::SizeMismatch {
+                index,
+                expected: range.length,
+                actual,
+            });
+        }
+        let start = usize::try_from(range.start).map_err(|_| LayoutError::Overflow {
+            what: "splice_host_offset",
+        })?;
+        self.edits.push((start, replacement));
+        Ok(self)
+    }
+
+    /// Validate that every queued edit fits within `carrier_len` and that no two
+    /// edits overlap.
+    pub fn validate(&self, carrier_len: usize) -> core::result::Result<(), LayoutError> {
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(self.edits.len())
+            .map_err(|_| LayoutError::AllocationFailed {
+                requested: self.edits.len(),
+            })?;
+        for (index, &(start, replacement)) in self.edits.iter().enumerate() {
+            let end = start
+                .checked_add(replacement.len())
+                .ok_or(LayoutError::Overflow { what: "edit_end" })?;
+            if end > carrier_len {
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset: start as u64,
+                    size: replacement.len() as u64,
+                    data_len: carrier_len as u64,
+                });
+            }
+            ordered.push((start, end, index));
+        }
+        ordered.sort_unstable_by_key(|&(start, end, index)| (start, end, index));
+        let mut prev: Option<(usize, usize)> = None;
+        for (start, end, index) in ordered {
+            if let Some((prev_index, prev_end)) = prev {
+                if start < prev_end {
+                    return Err(LayoutError::Overlap {
+                        previous_index: prev_index,
+                        previous_end: prev_end as u64,
+                        index,
+                        start: start as u64,
+                    });
+                }
+            }
+            prev = Some((index, end));
+        }
+        Ok(())
+    }
+
+    /// Atomically validate and apply all edits directly to `bytes`.
+    ///
+    /// On failure, `bytes` is left completely unchanged.
+    pub fn apply_in_place(&self, bytes: &mut [u8]) -> core::result::Result<(), LayoutError> {
+        self.validate(bytes.len())?;
+        for &(start, replacement) in &self.edits {
+            bytes[start..start + replacement.len()].copy_from_slice(replacement);
+        }
+        Ok(())
+    }
+
+    /// Atomically validate, clone `bytes`, and apply all edits to the clone.
+    pub fn apply_cloned(&self, bytes: &[u8]) -> core::result::Result<Vec<u8>, LayoutError> {
+        self.validate(bytes.len())?;
+        let mut output = bytes.to_vec();
+        for &(start, replacement) in &self.edits {
+            output[start..start + replacement.len()].copy_from_slice(replacement);
+        }
+        Ok(output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use formatkit_core::Error;
 
     #[test]
     fn replacements_are_confined_and_fail_atomically_for_every_small_range() {
@@ -170,8 +263,8 @@ mod tests {
         let source = [0, 1, 2, 3];
         assert_eq!(
             same_size_splice(&source, [(SourceRange::new(u64::MAX, 2), &[9][..])]),
-            Err(SameSizeSpliceError::SizeMismatch {
-                edit: 0,
+            Err(LayoutError::SizeMismatch {
+                index: 0,
                 expected: 2,
                 actual: 1,
             })
@@ -180,20 +273,51 @@ mod tests {
             let offset = usize::MAX as u64 + 1;
             assert_eq!(
                 same_size_splice(&source, [(SourceRange::new(offset, 1), &[9][..])]),
-                Err(SameSizeSpliceError::OffsetDoesNotFitHost { edit: 0, offset })
+                Err(LayoutError::Overflow {
+                    what: "splice_host_offset"
+                })
             );
         }
         assert_eq!(
             same_size_splice(&source, [(SourceRange::new(4, 1), &[9][..])]),
-            Err(SameSizeSpliceError::InvalidRange {
-                edit: 0,
-                error: Error::Truncated {
-                    offset: 4,
-                    needed: 1,
-                    available: 0,
-                },
+            Err(LayoutError::Truncated {
+                offset: 4,
+                needed: 1,
+                available: 0,
             })
         );
+    }
+
+    #[test]
+    fn edit_plan_batches_non_overlapping_edits_and_rejects_overlaps_atomically() {
+        let source = [0u8, 1, 2, 3, 4, 5, 6, 7];
+        let mut plan = EditPlan::new();
+        plan.patch(6, &[0xEE, 0xFF]);
+        plan.splice(SourceRange::new(1, 2), &[0xAA, 0xBB]).unwrap();
+        assert_eq!(plan.len(), 2);
+
+        let cloned = plan.apply_cloned(&source).unwrap();
+        assert_eq!(cloned, [0, 0xAA, 0xBB, 3, 4, 5, 0xEE, 0xFF]);
+
+        let mut in_place = source;
+        plan.apply_in_place(&mut in_place).unwrap();
+        assert_eq!(in_place, cloned.as_slice());
+
+        // Overlapping edit leaves buffer untouched.
+        let mut overlapping = EditPlan::new();
+        overlapping.patch(2, &[1, 2, 3]);
+        overlapping.patch(4, &[9, 9]);
+        let mut untouched = source;
+        assert!(matches!(
+            overlapping.apply_in_place(&mut untouched),
+            Err(LayoutError::Overlap {
+                previous_index: 0,
+                previous_end: 5,
+                index: 1,
+                start: 4,
+            })
+        ));
+        assert_eq!(untouched, source);
     }
 
     #[test]

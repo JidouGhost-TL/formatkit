@@ -5,36 +5,9 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{Error, SourceRange};
+use formatkit_core::SourceRange;
 
-/// Failure while decoding the strict first-word offset-table language.
-#[derive(Debug, PartialEq, Eq)]
-pub enum FirstWordOffsetError {
-    /// A checked primitive read failed.
-    Core(Error),
-    /// The first word was not a positive, bounded multiple of four.
-    InvalidTableLength,
-    /// The declared table left no room for a nonempty first member.
-    TableAtOrPastEof,
-    /// The resident table slice does not contain its complete declaration.
-    TableUnavailable {
-        /// Complete encoded table length.
-        needed: usize,
-        /// Resident bytes supplied by the caller.
-        available: usize,
-    },
-    /// An offset violated the first-offset, strict-order, or carrier bound.
-    InvalidOffset {
-        /// Zero-based position of the invalid offset word.
-        index: usize,
-    },
-}
-
-impl From<Error> for FirstWordOffsetError {
-    fn from(error: Error) -> Self {
-        Self::Core(error)
-    }
-}
+use crate::spec::LayoutError;
 
 /// A strict little-endian table whose first word is also its byte length.
 ///
@@ -65,14 +38,15 @@ impl FirstWordOffsetTable {
     }
 
     /// Validate and return the table byte length relative to a carrier.
-    pub fn table_bytes(
-        self,
-        prefix: &[u8],
-        source_len: u64,
-    ) -> Result<usize, FirstWordOffsetError> {
+    pub fn table_bytes(self, prefix: &[u8], source_len: u64) -> Result<usize, LayoutError> {
         let bytes = self.declared_table_bytes(prefix)?;
         if bytes as u64 >= source_len {
-            return Err(FirstWordOffsetError::TableAtOrPastEof);
+            return Err(LayoutError::OutOfBounds {
+                index: 0,
+                offset: bytes as u64,
+                size: 0,
+                data_len: source_len,
+            });
         }
         Ok(bytes)
     }
@@ -80,23 +54,24 @@ impl FirstWordOffsetTable {
     /// Validate the encoded table size without requiring it to precede EOF.
     ///
     /// Source adapters use this before issuing their owner-controlled read.
-    pub fn declared_table_bytes(self, prefix: &[u8]) -> Result<usize, FirstWordOffsetError> {
+    pub fn declared_table_bytes(self, prefix: &[u8]) -> Result<usize, LayoutError> {
         let bytes = u64::from(formatkit_core::u32_at(prefix, 0)?);
         if bytes < 4 || !bytes.is_multiple_of(4) || bytes > u64::from(self.max_table_bytes) {
-            return Err(FirstWordOffsetError::InvalidTableLength);
+            return Err(LayoutError::InvalidTableEnd {
+                first_offset: bytes,
+                table_offset: 0,
+                stride: 4,
+            });
         }
         Ok(bytes as usize)
     }
 
     /// Decode the complete table into strictly ordered carrier ranges.
-    pub fn ranges(
-        self,
-        table: &[u8],
-        source_len: u64,
-    ) -> Result<Vec<SourceRange>, FirstWordOffsetError> {
+    pub fn ranges(self, table: &[u8], source_len: u64) -> Result<Vec<SourceRange>, LayoutError> {
         let bytes = self.table_bytes(table, source_len)?;
         if table.len() < bytes {
-            return Err(FirstWordOffsetError::TableUnavailable {
+            return Err(LayoutError::Truncated {
+                offset: 0,
                 needed: bytes,
                 available: table.len(),
             });
@@ -106,8 +81,20 @@ impl FirstWordOffsetTable {
         let mut previous = bytes as u64;
         for index in 1..count {
             let offset = u64::from(formatkit_core::u32_at(table, index * 4)?);
-            if offset <= previous || offset >= source_len {
-                return Err(FirstWordOffsetError::InvalidOffset { index });
+            if offset <= previous {
+                return Err(LayoutError::NonMonotonic {
+                    index,
+                    previous,
+                    current: offset,
+                });
+            }
+            if offset >= source_len {
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset,
+                    size: 0,
+                    data_len: source_len,
+                });
             }
             ranges.push(SourceRange::new(previous, offset - previous));
             previous = offset;
@@ -130,20 +117,27 @@ mod tests {
             .collect()
     }
 
-    fn legacy_ranges(
-        table: &[u8],
-        source_len: u64,
-    ) -> Result<Vec<SourceRange>, FirstWordOffsetError> {
+    fn legacy_ranges(table: &[u8], source_len: u64) -> Result<Vec<SourceRange>, LayoutError> {
         let bytes = u64::from(formatkit_core::u32_at(table, 0)?);
         if bytes < 4 || !bytes.is_multiple_of(4) || bytes > 16 {
-            return Err(FirstWordOffsetError::InvalidTableLength);
+            return Err(LayoutError::InvalidTableEnd {
+                first_offset: bytes,
+                table_offset: 0,
+                stride: 4,
+            });
         }
         if bytes >= source_len {
-            return Err(FirstWordOffsetError::TableAtOrPastEof);
+            return Err(LayoutError::OutOfBounds {
+                index: 0,
+                offset: bytes,
+                size: 0,
+                data_len: source_len,
+            });
         }
         let bytes = bytes as usize;
         if table.len() < bytes {
-            return Err(FirstWordOffsetError::TableUnavailable {
+            return Err(LayoutError::Truncated {
+                offset: 0,
                 needed: bytes,
                 available: table.len(),
             });
@@ -151,11 +145,22 @@ mod tests {
         let mut offsets = Vec::with_capacity(bytes / 4);
         for index in 0..bytes / 4 {
             let offset = u64::from(formatkit_core::u32_at(table, index * 4)?);
-            if (index == 0 && offset != bytes as u64)
-                || offsets.last().is_some_and(|&prior| offset <= prior)
-                || offset >= source_len
-            {
-                return Err(FirstWordOffsetError::InvalidOffset { index });
+            if let Some(&prior) = offsets.last() {
+                if offset <= prior {
+                    return Err(LayoutError::NonMonotonic {
+                        index,
+                        previous: prior,
+                        current: offset,
+                    });
+                }
+            }
+            if offset >= source_len {
+                return Err(LayoutError::OutOfBounds {
+                    index,
+                    offset,
+                    size: 0,
+                    data_len: source_len,
+                });
             }
             offsets.push(offset);
         }
@@ -184,25 +189,31 @@ mod tests {
     fn table_length_and_availability_are_distinct() {
         assert_eq!(
             TABLE.table_bytes(&[], 12),
-            Err(FirstWordOffsetError::Core(Error::Truncated {
+            Err(LayoutError::Truncated {
                 offset: 0,
                 needed: 4,
                 available: 0
-            }))
+            })
         );
         for value in [0, 1, 3, 5, 20] {
-            assert_eq!(
+            assert!(matches!(
                 TABLE.table_bytes(&words(&[value]), 21),
-                Err(FirstWordOffsetError::InvalidTableLength)
-            );
+                Err(LayoutError::InvalidTableEnd { .. })
+            ));
         }
         assert_eq!(
             TABLE.table_bytes(&words(&[12]), 12),
-            Err(FirstWordOffsetError::TableAtOrPastEof)
+            Err(LayoutError::OutOfBounds {
+                index: 0,
+                offset: 12,
+                size: 0,
+                data_len: 12,
+            })
         );
         assert_eq!(
             TABLE.ranges(&words(&[12, 16]), 20),
-            Err(FirstWordOffsetError::TableUnavailable {
+            Err(LayoutError::Truncated {
+                offset: 0,
                 needed: 12,
                 available: 8
             })
@@ -219,17 +230,16 @@ mod tests {
 
     #[test]
     fn offsets_are_exactly_the_strict_family_contract() {
-        for (values, bad_index) in [
-            (vec![8, 8], 1),
-            (vec![8, 7], 1),
-            (vec![8, 4], 1),
-            (vec![8, 20], 1),
-        ] {
-            assert_eq!(
+        for values in [vec![8, 8], vec![8, 7], vec![8, 4]] {
+            assert!(matches!(
                 TABLE.ranges(&words(&values), 20),
-                Err(FirstWordOffsetError::InvalidOffset { index: bad_index })
-            );
+                Err(LayoutError::NonMonotonic { index: 1, .. })
+            ));
         }
+        assert!(matches!(
+            TABLE.ranges(&words(&[8, 20]), 20),
+            Err(LayoutError::OutOfBounds { index: 1, .. })
+        ));
     }
 
     proptest::proptest! {

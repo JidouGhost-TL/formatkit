@@ -17,7 +17,7 @@ default = ["std"]
 std = ["formatkit-core/std"]
 
 [dependencies]
-formatkit-core = { workspace = true, features = ["shift-jis"] }
+formatkit-core = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"

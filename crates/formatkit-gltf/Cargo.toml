@@ -14,12 +14,13 @@ categories = ["encoding", "graphics", "parsing"]
 default = ["std", "png"]
 # Host services (`std::io`, files, process-wide caches). Without it the crate
 # is `no_std` + `alloc`.
-std = ["formatkit-core/std", "formatkit-codec?/std", "formatkit-codec?/lzma"]
-png = ["dep:formatkit-codec"]
+std = ["formatkit-core/std", "formatkit-image?/std"]
+# PNG texture embedding via `formatkit-image/png` (stored PNG works without `deflate`).
+png = ["dep:formatkit-image", "formatkit-image/png"]
 # `transform` without `std`, through the pure-Rust `libm`.
 libm = ["dep:libm", "formatkit-core/libm"]
 
 [dependencies]
-formatkit-core = { workspace = true, features = ["shift-jis"] }
-formatkit-codec = { workspace = true, optional = true, features = ["dds"] }
+formatkit-core = { workspace = true }
+formatkit-image = { workspace = true, optional = true }
 libm = { version = "0.2", optional = true }

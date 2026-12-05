@@ -43,14 +43,8 @@ impl FlagWidth {
     }
 }
 
-/// Bit consumption order within each control flag word.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlagBitOrder {
-    /// Consume bit 0 (least-significant bit) first.
-    LsbFirst,
-    /// Consume the most-significant bit of the flag word first.
-    MsbFirst,
-}
+/// Bit consumption order within each control flag word (re-exported from `formatkit-core`).
+pub use formatkit_core::BitOrder;
 
 /// Meaning of each control flag bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +71,7 @@ pub struct FlagLzssConfig {
     /// Width of each interleaved flag word.
     pub flag_width: FlagWidth,
     /// Order in which bits are consumed from each flag word.
-    pub bit_order: FlagBitOrder,
+    pub bit_order: BitOrder,
     /// Which bit value denotes a literal byte versus a back-reference match.
     pub polarity: FlagPolarity,
     /// How to handle a match whose length exceeds the remaining output size.
@@ -87,11 +81,7 @@ pub struct FlagLzssConfig {
 impl FlagLzssConfig {
     /// Construct a [`FlagLzssConfig`] with [`OvershootPolicy::Reject`].
     #[must_use]
-    pub const fn new(
-        flag_width: FlagWidth,
-        bit_order: FlagBitOrder,
-        polarity: FlagPolarity,
-    ) -> Self {
+    pub const fn new(flag_width: FlagWidth, bit_order: BitOrder, polarity: FlagPolarity) -> Self {
         Self {
             flag_width,
             bit_order,
@@ -109,7 +99,7 @@ impl FlagLzssConfig {
 
     /// Set [`FlagLzssConfig::bit_order`].
     #[must_use]
-    pub const fn with_bit_order(mut self, bit_order: FlagBitOrder) -> Self {
+    pub const fn with_bit_order(mut self, bit_order: BitOrder) -> Self {
         self.bit_order = bit_order;
         self
     }
@@ -295,8 +285,8 @@ fn load_flag_word(src: &[u8], pos: &mut usize, config: FlagLzssConfig) -> Result
     };
     let remaining_bits = config.flag_width.bits();
     let flag_word = match config.bit_order {
-        FlagBitOrder::LsbFirst => raw,
-        FlagBitOrder::MsbFirst => raw << (32 - u32::from(remaining_bits)),
+        BitOrder::LsbFirst => raw,
+        BitOrder::MsbFirst => raw << (32 - u32::from(remaining_bits)),
     };
     Ok((flag_word, remaining_bits))
 }
@@ -308,12 +298,12 @@ fn next_flag_is_literal(
     config: FlagLzssConfig,
 ) -> bool {
     let bit = match config.bit_order {
-        FlagBitOrder::LsbFirst => {
+        BitOrder::LsbFirst => {
             let b = (*flag_word & 1) != 0;
             *flag_word >>= 1;
             b
         }
-        FlagBitOrder::MsbFirst => {
+        BitOrder::MsbFirst => {
             let b = (*flag_word & 0x8000_0000) != 0;
             *flag_word <<= 1;
             b
@@ -423,18 +413,18 @@ where
             };
             remaining_bits = config.flag_width.bits();
             flag_word = match config.bit_order {
-                FlagBitOrder::LsbFirst => raw,
-                FlagBitOrder::MsbFirst => raw << (32 - u32::from(remaining_bits)),
+                BitOrder::LsbFirst => raw,
+                BitOrder::MsbFirst => raw << (32 - u32::from(remaining_bits)),
             };
         }
 
         let bit = match config.bit_order {
-            FlagBitOrder::LsbFirst => {
+            BitOrder::LsbFirst => {
                 let b = (flag_word & 1) != 0;
                 flag_word >>= 1;
                 b
             }
-            FlagBitOrder::MsbFirst => {
+            BitOrder::MsbFirst => {
                 let b = (flag_word & 0x8000_0000) != 0;
                 flag_word <<= 1;
                 b
@@ -696,13 +686,13 @@ where
 ///
 /// ```
 /// use formatkit_codec::flag_lzss::{
-///     decode_flag_lzss_actions, FlagAction, FlagBitOrder, FlagLzssConfig, FlagPolarity,
+///     decode_flag_lzss_actions, FlagAction, BitOrder, FlagLzssConfig, FlagPolarity,
 ///     FlagWidth, OvershootPolicy,
 /// };
 ///
 /// let config = FlagLzssConfig::new(
 ///     FlagWidth::U8,
-///     FlagBitOrder::LsbFirst,
+///     BitOrder::LsbFirst,
 ///     FlagPolarity::LiteralIsOne,
 /// )
 /// .with_overshoot(OvershootPolicy::Reject);
@@ -896,8 +886,8 @@ pub fn encode_flag_lzss(
         let bit_val = if is_lit { literal_bit } else { !literal_bit };
         if bit_val {
             let bit_idx = match config.flag.bit_order {
-                FlagBitOrder::LsbFirst => u32::from(group_count),
-                FlagBitOrder::MsbFirst => u32::from(group_bits - 1 - group_count),
+                BitOrder::LsbFirst => u32::from(group_count),
+                BitOrder::MsbFirst => u32::from(group_bits - 1 - group_count),
             };
             flag_word |= 1u32 << bit_idx;
         }
@@ -945,8 +935,8 @@ mod tests {
                 };
                 if bit_set {
                     match config.bit_order {
-                        FlagBitOrder::LsbFirst => flags |= 1u32 << i,
-                        FlagBitOrder::MsbFirst => flags |= 1u32 << (width_bits - 1 - i),
+                        BitOrder::LsbFirst => flags |= 1u32 << i,
+                        BitOrder::MsbFirst => flags |= 1u32 << (width_bits - 1 - i),
                     }
                 }
                 match *token {
@@ -985,7 +975,7 @@ mod tests {
     fn empty_decoded_size_consumes_nothing() {
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1005,7 +995,7 @@ mod tests {
     fn rejects_decoded_size_over_max_output_before_allocating() {
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1046,7 +1036,7 @@ mod tests {
             FlagWidth::U32Le,
             FlagWidth::U32Be,
         ];
-        let orders = [FlagBitOrder::LsbFirst, FlagBitOrder::MsbFirst];
+        let orders = [BitOrder::LsbFirst, BitOrder::MsbFirst];
         let polarities = [FlagPolarity::LiteralIsOne, FlagPolarity::LiteralIsZero];
 
         for flag_width in widths {
@@ -1087,7 +1077,7 @@ mod tests {
     fn exact_group_boundary_reports_zero_remaining_flag_bits() {
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1106,7 +1096,7 @@ mod tests {
     fn pre_seeded_history_and_self_overlapping_matches() {
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U16Le,
-            bit_order: FlagBitOrder::MsbFirst,
+            bit_order: BitOrder::MsbFirst,
             polarity: FlagPolarity::LiteralIsZero,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1127,7 +1117,7 @@ mod tests {
         // high nibble = length - 3, low 12 bits = distance - 1; overshoot clamped.
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::MsbFirst,
+            bit_order: BitOrder::MsbFirst,
             polarity: FlagPolarity::LiteralIsZero,
             overshoot: OvershootPolicy::ClampToDecodedSize,
         };
@@ -1161,7 +1151,7 @@ mod tests {
         // 8-bit LSB-first, 1 = literal / 0 = match, strict overshoot rejection.
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1187,7 +1177,7 @@ mod tests {
     fn overshoot_handles_usize_max_length_without_overflow() {
         let reject_cfg = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1227,7 +1217,7 @@ mod tests {
         ] {
             let cfg = FlagLzssConfig {
                 flag_width,
-                bit_order: FlagBitOrder::LsbFirst,
+                bit_order: BitOrder::LsbFirst,
                 polarity: FlagPolarity::LiteralIsOne,
                 overshoot: OvershootPolicy::Reject,
             };
@@ -1246,7 +1236,7 @@ mod tests {
         // Truncated literal byte.
         let cfg = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1297,7 +1287,7 @@ mod tests {
     fn invalid_match_distances_rejected() {
         let cfg = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1376,7 +1366,7 @@ mod tests {
     fn ring_executor_runs_every_ring_action_and_stops_at_end_of_stream() {
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsZero,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1438,7 +1428,7 @@ mod tests {
     fn ring_executor_enforces_limits_and_parameters() {
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsZero,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1524,7 +1514,7 @@ mod tests {
     fn linear_action_executor_with_declared_and_open_sizes() {
         let config = FlagLzssConfig {
             flag_width: FlagWidth::U8,
-            bit_order: FlagBitOrder::LsbFirst,
+            bit_order: BitOrder::LsbFirst,
             polarity: FlagPolarity::LiteralIsOne,
             overshoot: OvershootPolicy::Reject,
         };
@@ -1637,7 +1627,7 @@ mod tests {
             FlagWidth::U32Le,
             FlagWidth::U32Be,
         ] {
-            for order in [FlagBitOrder::LsbFirst, FlagBitOrder::MsbFirst] {
+            for order in [BitOrder::LsbFirst, BitOrder::MsbFirst] {
                 for polarity in [FlagPolarity::LiteralIsOne, FlagPolarity::LiteralIsZero] {
                     let flag = FlagLzssConfig::new(width, order, polarity);
                     let enc_cfg = FlagLzssEncodeConfig::new(flag, 4096, 3, 18);

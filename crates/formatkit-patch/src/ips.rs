@@ -100,15 +100,13 @@ pub enum GrowthPolicy {
     ZeroFill,
 }
 
-/// Explicit policy and size bounds for validating and applying an IPS [`Patch`].
+/// Explicit policy for validating and applying an IPS [`Patch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApplyOptions {
     /// How overlapping records are handled.
     pub overlaps: OverlapPolicy,
     /// How writes extending past the input length are handled.
     pub growth: GrowthPolicy,
-    /// Bounds both the intermediate record extent and the final image size.
-    pub max_output_size: usize,
 }
 
 impl Default for ApplyOptions {
@@ -116,7 +114,6 @@ impl Default for ApplyOptions {
         Self {
             overlaps: OverlapPolicy::Reject,
             growth: GrowthPolicy::Reject,
-            max_output_size: DEFAULT_MAX_OUTPUT_SIZE,
         }
     }
 }
@@ -203,8 +200,13 @@ impl<'a> Patch<'a> {
         }
     }
 
-    /// Validate this patch against `input_size` and `options` without modifying data.
-    pub fn validate(&self, input_size: usize, options: ApplyOptions) -> Result<Validation> {
+    /// Validate this patch against `input_size`, `options`, and explicit `max_output` without modifying data.
+    pub fn validate(
+        &self,
+        input_size: usize,
+        options: ApplyOptions,
+        max_output: usize,
+    ) -> Result<Validation> {
         if self.truncate_to.is_some_and(|size| size > MAX_OFFSET) {
             return Err(Error::InvalidField {
                 what: "IPS EOF size",
@@ -220,11 +222,11 @@ impl<'a> Patch<'a> {
         }
         let output_size = self.truncate_to.map_or(working_size, |size| size as usize);
         working_size = working_size.max(output_size);
-        if working_size > options.max_output_size {
+        if working_size > max_output {
             return Err(Error::ResourceLimit {
                 resource: "IPS output bytes",
                 requested: working_size as u64,
-                limit: options.max_output_size as u64,
+                limit: max_output as u64,
             });
         }
         if working_size > input_size && options.growth == GrowthPolicy::Reject {
@@ -263,9 +265,9 @@ impl<'a> Patch<'a> {
         })
     }
 
-    /// Validate before allocating; the input image is never mutated.
-    pub fn apply(&self, image: &[u8], options: ApplyOptions) -> Result<Vec<u8>> {
-        let validation = self.validate(image.len(), options)?;
+    /// Validate against `options` and explicit `max_output` before allocating; the input image is never mutated.
+    pub fn apply(&self, image: &[u8], options: ApplyOptions, max_output: usize) -> Result<Vec<u8>> {
+        let validation = self.validate(image.len(), options, max_output)?;
         let mut output = Vec::new();
         output
             .try_reserve_exact(validation.output_size)

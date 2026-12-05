@@ -499,6 +499,64 @@ impl<const N: usize> RingBuffer<N> {
     pub const fn as_slice(&self) -> &[u8] {
         &self.buf
     }
+
+    /// Find the longest match in this ring buffer for `needle`, returning
+    /// `Some((ring_pos, length))` with `min_len <= length <= max_len`.
+    ///
+    /// Designed for small rings (`N <= 256`) where an `O(N * max_len)` scan is
+    /// fast and allocation-free. Ties are broken in favor of the smallest ring
+    /// index (`0..N`). Matches naturally observe the ring's initial fill bytes
+    /// and support self-overlapping copies (when a match reads through the
+    /// advancing write cursor).
+    ///
+    /// Returns `None` if `min_len == 0`, `min_len > max_len`, or `needle.len() < min_len`.
+    #[must_use]
+    pub fn find_longest_match(
+        &self,
+        needle: &[u8],
+        min_len: usize,
+        max_len: usize,
+    ) -> Option<(usize, usize)> {
+        if min_len == 0 || min_len > max_len {
+            return None;
+        }
+        let limit = max_len.min(needle.len());
+        if limit < min_len {
+            return None;
+        }
+
+        let mut best_pos = 0usize;
+        let mut best_len = 0usize;
+
+        for pos in 0..N {
+            let gap = if pos == self.cursor {
+                N
+            } else {
+                (self.cursor + N - pos) % N
+            };
+            let mut len = 0usize;
+            while len < limit {
+                let candidate = if len < gap {
+                    self.buf[(pos + len) % N]
+                } else {
+                    needle[len - gap]
+                };
+                if candidate != needle[len] {
+                    break;
+                }
+                len += 1;
+            }
+            if len >= min_len && len > best_len {
+                best_pos = pos;
+                best_len = len;
+                if best_len == limit {
+                    break;
+                }
+            }
+        }
+
+        (best_len >= min_len).then_some((best_pos, best_len))
+    }
 }
 
 #[cfg(test)]
@@ -701,5 +759,34 @@ mod tests {
         let words = [0x11u8, 0x22, 0x33, 0x44, 0x99, 0x88, 0x11, 0x22, 0x33, 0x44];
         let mut mw = HashMatcher::with_mode(64, HashIndexMode::Word16Pair);
         assert_eq!(mw.find_longest_match(&words, 6, 2, 4, 16), Some((6, 4)));
+    }
+
+    #[test]
+    fn ring_buffer_find_longest_match_initial_fill_overlap_and_tie_break() {
+        // Initial fill match with smallest-index tie-break (pos 0).
+        let ring = RingBuffer::<16>::new(0x20, 0);
+        assert_eq!(ring.find_longest_match(b"    abc", 2, 10), Some((0, 4)));
+        assert_eq!(ring.find_longest_match(b"  ", 3, 10), None);
+        assert_eq!(ring.find_longest_match(b"    ", 0, 4), None);
+
+        // Self-overlapping periodic copy: seed "AB" at 14..16 (cursor wraps to 0).
+        let mut ring = RingBuffer::<16>::new(0x00, 14);
+        ring.push(b'A');
+        ring.push(b'B');
+        assert_eq!(ring.cursor(), 0);
+        // Searching for "ABABAB" starting at pos=14 wraps through cursor=0 and self-overlaps!
+        assert_eq!(ring.find_longest_match(b"ABABAB", 2, 6), Some((14, 6)));
+
+        // Verify copy_match produces the exact matched bytes.
+        let mut out = Vec::new();
+        ring.copy_match(14, 6, &mut out, 6).unwrap();
+        assert_eq!(out, b"ABABAB");
+
+        // Tie-break prefers smallest ring index.
+        let mut ring2 = RingBuffer::<16>::new(0x00, 0);
+        for &b in b"XY__XY" {
+            ring2.push(b);
+        }
+        assert_eq!(ring2.find_longest_match(b"XY", 2, 4), Some((0, 2)));
     }
 }

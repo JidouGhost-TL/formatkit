@@ -26,9 +26,6 @@ use crate::vli::{decode_vli, encode_vli};
 /// Magic header bytes for the BPS1 format.
 pub const BPS_MAGIC: &[u8; 4] = b"BPS1";
 
-/// Default upper bound on target output size in bytes (64 MiB).
-pub const DEFAULT_MAX_OUTPUT_SIZE: usize = 64 * 1024 * 1024;
-
 const MIN_PATCH_LEN: usize = 19;
 const TRAILER_LEN: usize = 12;
 
@@ -221,19 +218,14 @@ impl BpsPatch {
         })
     }
 
-    /// Apply this patch to `source` using [`DEFAULT_MAX_OUTPUT_SIZE`].
-    pub fn apply(&self, source: &[u8]) -> Result<Vec<u8>> {
-        self.apply_with_limit(source, DEFAULT_MAX_OUTPUT_SIZE)
-    }
-
-    /// Apply this patch to `source`, enforcing `max_output_size` before allocating
+    /// Apply this patch to `source`, enforcing `max_output` before allocating
     /// and validating both source and target CRC-32 checksums.
-    pub fn apply_with_limit(&self, source: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
-        if self.target_size > max_output_size {
+    pub fn apply(&self, source: &[u8], max_output: usize) -> Result<Vec<u8>> {
+        if self.target_size > max_output {
             return Err(Error::ResourceLimit {
                 resource: "BPS output bytes",
                 requested: self.target_size as u64,
-                limit: max_output_size as u64,
+                limit: max_output as u64,
             });
         }
 
@@ -550,7 +542,7 @@ mod tests {
         assert_eq!(patch.source_size, source.len());
         assert_eq!(patch.target_size, target.len());
 
-        let applied = patch.apply(source).expect("apply identical");
+        let applied = patch.apply(source, target.len()).expect("apply identical");
         assert_eq!(applied, target);
     }
 
@@ -567,7 +559,7 @@ mod tests {
         let patch = BpsPatch::parse(&patch_bytes).expect("parse bps");
         assert_eq!(patch.metadata, b"<meta>Synthetic</meta>");
 
-        let applied = patch.apply(&source).expect("apply bps");
+        let applied = patch.apply(&source, target.len()).expect("apply bps");
         assert_eq!(applied, target);
     }
 
@@ -614,7 +606,9 @@ mod tests {
         let parsed = BpsPatch::parse(&patch_bytes).expect("parse 4-action patch");
         assert_eq!(parsed.actions.len(), 5);
 
-        let applied = parsed.apply(source).expect("apply 4-action patch");
+        let applied = parsed
+            .apply(source, target_expected.len())
+            .expect("apply 4-action patch");
         assert_eq!(applied, target_expected);
     }
 
@@ -651,7 +645,7 @@ mod tests {
 
         // Output limit exceeded
         assert!(matches!(
-            patch.apply_with_limit(source, target.len() - 1),
+            patch.apply(source, target.len() - 1),
             Err(Error::ResourceLimit {
                 resource: "BPS output bytes",
                 ..
@@ -660,18 +654,21 @@ mod tests {
 
         // Wrong source CRC
         assert!(matches!(
-            patch.apply(b"Beta_Image"),
+            patch.apply(b"Beta_Image", target.len()),
             Err(Error::Malformed(_))
         ));
 
         // Wrong source size
-        assert!(matches!(patch.apply(b"Alpha"), Err(Error::Malformed(_))));
+        assert!(matches!(
+            patch.apply(b"Alpha", target.len()),
+            Err(Error::Malformed(_))
+        ));
 
         // Wrong target CRC
         let mut bad_target_crc = patch.clone();
         bad_target_crc.target_crc32 ^= 1;
         assert!(matches!(
-            bad_target_crc.apply(source),
+            bad_target_crc.apply(source, target.len()),
             Err(Error::Malformed(_))
         ));
     }

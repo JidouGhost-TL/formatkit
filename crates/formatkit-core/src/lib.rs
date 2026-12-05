@@ -6,7 +6,7 @@
 //! - **Sources & namespaces**: [`RangeSource`], [`SourceBindings`], [`IndexedNamespace`],
 //!   [`WorkBudget`], [`ResidentReservation`], and [`copy_source_range`].
 //! - **Modules**:
-//!   - [`audio`]: PCM buffers, WAV header helpers, and `smpl` loop chunks
+//!   - [`audio`]: shared [`Pcm`] audio buffers
 //!   - [`bcd`]: binary-coded decimal conversion
 //!   - [`checksum`]: CRC-16, CRC-32, Adler-32, and configurable fold checksums
 //!   - [`math`]: fixed-point 3-D transform arithmetic
@@ -92,14 +92,15 @@ mod bit_cursor;
 pub use bit_cursor::{
     bit_table_byte_len, pack_lsb_bit_table, pack_lsb_bit_table_into, pack_msb_bit_table,
     pack_msb_bit_table_into, unpack_lsb_bit_table, unpack_lsb_bit_table_into, unpack_msb_bit_table,
-    unpack_msb_bit_table_into, BitOrder, LsbBitCursor, LsbBitWriter, MsbBitCursor, MsbBitWriter,
-    WordBitReader, WordBitWidth, WordBitWriter,
+    unpack_msb_bit_table_into, BitOrder, EliasPolarity, LsbBitCursor, LsbBitWriter, MsbBitCursor,
+    MsbBitWriter, WordBitReader, WordBitWidth, WordBitWriter,
 };
 
 mod interleaved_bits;
 pub use interleaved_bits::{
-    InterleavedBitReader, InterleavedBitWriter, LsbInterleavedBitReader, LsbInterleavedBitWriter,
-    MsbInterleavedBitReader, MsbInterleavedBitWriter,
+    InterleavedBitReader, InterleavedBitWriter, InterleavedWordReader, InterleavedWordWidth,
+    InterleavedWordWriter, LsbInterleavedBitReader, LsbInterleavedBitWriter,
+    MsbInterleavedBitReader, MsbInterleavedBitWriter, RefillPolicy,
 };
 
 mod scalar;
@@ -136,14 +137,16 @@ pub use source_metadata::{SourceMetadataReader, SourceMetadataWindow};
 mod range_source;
 #[cfg(feature = "std")]
 pub use range_source::FileRangeSource;
+#[allow(deprecated)]
+pub use range_source::ReadBudget;
 pub use range_source::{
     read_exact_at, read_shared_exact_at, validate_exact_read_length, ArchiveMemberRangeSource,
     CompositeRangeSource, CompositeSegment, CoordinateMappingDescription,
     CoordinateSpaceDescription, ExactReadLengthMismatch, ExactReadLengthMismatchKind,
     ExactReadRoute, MappingPrecision, MaterializationPolicy, MaterializedContent,
-    MemoryRangeSource, ObjectPackRangeSource, RangeSource, ReadBudget,
-    RevalidatedExactSliceErrorPolicy, RevalidatedExactSliceSource, SharedBytes, SliceRangeSource,
-    SourceRange, StridedRangeSource, TransformedRangeSource,
+    MemoryRangeSource, ObjectPackRangeSource, RangeSource, RevalidatedExactSliceErrorPolicy,
+    RevalidatedExactSliceSource, SharedBytes, SliceRangeSource, SourceRange, StridedRangeSource,
+    TransformedRangeSource,
 };
 
 #[cfg(feature = "std")]
@@ -183,12 +186,9 @@ pub use bounded_cstr::{
     BoundedCstrReport,
 };
 
-/// Shared PCM audio buffers, WAV header/container encoding and parsing, and RIFF `smpl` loop chunks.
+/// Shared PCM audio buffers.
 pub mod audio;
-pub use audio::{
-    parse_wav, parse_wav_smpl_loops, wav_bytes_pcm_with_loops, wav_header_pcm, wav_smpl_chunk,
-    ParsedWav, Pcm, WavFmt, WavFormatTag, WavLoop, WavLoopKind,
-};
+pub use audio::Pcm;
 
 mod bit_rows;
 pub use bit_rows::MsbFirst1bppRows;

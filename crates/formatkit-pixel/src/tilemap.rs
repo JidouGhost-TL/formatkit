@@ -132,44 +132,46 @@ pub fn encode_text_tilemap_le(entries: &[TextTilemapEntry]) -> Vec<u8> {
 #[doc(alias = "tilemap order")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScreenBlockLayout {
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
 }
 
 impl ScreenBlockLayout {
     /// Block edge length in entries.
-    pub const BLOCK: usize = 32;
+    pub const BLOCK: u32 = 32;
 
     /// A layout for a `width` × `height` tile map. Rejects zero dimensions
     /// and entry counts that overflow `usize`.
-    pub fn new(width: usize, height: usize) -> Result<Self, PackError> {
+    pub fn new(width: u32, height: u32) -> Result<Self, PackError> {
         if width == 0 || height == 0 {
             return Err(PackError::InvalidLayout {
                 reason: "tilemap dimensions must be non-zero",
             });
         }
-        width.checked_mul(height).ok_or(PackError::InvalidLayout {
-            reason: "tilemap entry count overflows usize",
-        })?;
+        (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(PackError::InvalidLayout {
+                reason: "tilemap entry count overflows usize",
+            })?;
         Ok(Self { width, height })
     }
 
     /// Map width in tiles.
     #[must_use]
-    pub const fn width(&self) -> usize {
+    pub const fn width(&self) -> u32 {
         self.width
     }
 
     /// Map height in tiles.
     #[must_use]
-    pub const fn height(&self) -> usize {
+    pub const fn height(&self) -> u32 {
         self.height
     }
 
     /// Total entry count.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.width * self.height
+        (self.width as usize) * (self.height as usize)
     }
 
     /// Always `false`: dimensions are non-zero.
@@ -180,16 +182,20 @@ impl ScreenBlockLayout {
 
     /// Stored entry index of tile (`x`, `y`), or `None` outside the map.
     #[must_use]
-    pub fn index(&self, x: usize, y: usize) -> Option<usize> {
+    pub fn index(&self, x: u32, y: u32) -> Option<usize> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let b = Self::BLOCK;
-        let band = y / b;
-        let rows = b.min(self.height - band * b);
-        let column = x / b;
-        let cols = b.min(self.width - column * b);
-        Some(band * b * self.width + column * b * rows + (y % b) * cols + x % b)
+        let b = Self::BLOCK as usize;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let xu = x as usize;
+        let yu = y as usize;
+        let band = yu / b;
+        let rows = b.min(h - band * b);
+        let column = xu / b;
+        let cols = b.min(w - column * b);
+        Some(band * b * w + column * b * rows + (yu % b) * cols + xu % b)
     }
 
     /// Reorder entries from this block order into row-major order.
@@ -208,9 +214,11 @@ impl ScreenBlockLayout {
     pub fn row_major_to_blocks<T: Copy>(&self, row_major: &[T]) -> Result<Vec<T>, PackError> {
         self.check_len(row_major.len())?;
         let mut out = row_major.to_vec();
+        let w = self.width as usize;
         for y in 0..self.height {
             for x in 0..self.width {
-                out[self.index(x, y).expect("in bounds")] = row_major[y * self.width + x];
+                out[self.index(x, y).expect("in bounds")] =
+                    row_major[(y as usize) * w + (x as usize)];
             }
         }
         Ok(out)
@@ -369,9 +377,9 @@ mod tests {
         // Narrow maps reduce to row-major; a short last block column is
         // packed to its own width.
         let narrow = ScreenBlockLayout::new(20, 50).unwrap();
-        for y in 0..50 {
-            for x in 0..20 {
-                assert_eq!(narrow.index(x, y), Some(y * 20 + x));
+        for y in 0..50u32 {
+            for x in 0..20u32 {
+                assert_eq!(narrow.index(x, y), Some((y as usize) * 20 + (x as usize)));
             }
         }
         let ragged = ScreenBlockLayout::new(40, 8).unwrap();

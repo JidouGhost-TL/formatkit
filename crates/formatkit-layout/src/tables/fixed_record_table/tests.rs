@@ -3,6 +3,93 @@ use formatkit_core::Endian;
 use super::*;
 use crate::spec::{IntFieldSpec, IntWidth, LayoutError, OffsetBase, PackPolicy};
 
+fn parse_fixed_record_table(
+    data: &[u8],
+    spec: &FixedRecordTableSpec,
+) -> Result<Vec<FixedRecordEntry>, LayoutError> {
+    spec.parse(data)
+}
+
+fn parse_fixed_record_table_with_extent(
+    data: &[u8],
+    spec: &FixedRecordTableSpec,
+) -> Result<FixedRecordTableResult, LayoutError> {
+    spec.parse_with_extent(data, TableParseOptions::new())
+}
+
+fn parse_fixed_record_table_bounded(
+    data: &[u8],
+    spec: &FixedRecordTableSpec,
+    max_entries: usize,
+) -> Result<Vec<FixedRecordEntry>, LayoutError> {
+    spec.parse_with(data, TableParseOptions::new().with_max_entries(max_entries))
+}
+
+fn parse_fixed_record_table_metadata(
+    data: &[u8],
+    spec: &FixedRecordTableSpec,
+    carrier_len: u64,
+) -> Result<Vec<FixedRecordEntry>, LayoutError> {
+    spec.parse_with(data, TableParseOptions::new().with_carrier_len(carrier_len))
+}
+
+fn parse_fixed_record_table_with_name_pool(
+    table_data: &[u8],
+    name_pool_data: &[u8],
+    spec: &FixedRecordTableSpec,
+    carrier_len: u64,
+) -> Result<Vec<FixedRecordEntry>, LayoutError> {
+    spec.parse_with(
+        table_data,
+        TableParseOptions::new()
+            .with_name_pool(name_pool_data)
+            .with_carrier_len(carrier_len),
+    )
+}
+
+fn parse_fixed_record_table_counted(
+    data: &[u8],
+    spec: &FixedRecordTableSpec,
+    count: usize,
+) -> Result<Vec<FixedRecordEntry>, LayoutError> {
+    spec.parse_with(data, TableParseOptions::new().with_count(count))
+}
+
+fn parse_fixed_record_table_counted_metadata(
+    data: &[u8],
+    spec: &FixedRecordTableSpec,
+    count: usize,
+    carrier_len: u64,
+) -> Result<Vec<FixedRecordEntry>, LayoutError> {
+    spec.parse_with(
+        data,
+        TableParseOptions::new()
+            .with_count(count)
+            .with_carrier_len(carrier_len),
+    )
+}
+
+fn iter_fixed_record_table<'a>(
+    data: &'a [u8],
+    spec: &FixedRecordTableSpec,
+) -> Result<FixedRecordTableIter<'a>, LayoutError> {
+    spec.iter(data)
+}
+
+fn iter_fixed_record_table_counted_metadata<'a>(
+    data: &'a [u8],
+    spec: &FixedRecordTableSpec,
+    count: usize,
+    carrier_len: u64,
+) -> Result<FixedRecordTableIter<'a>, LayoutError> {
+    spec.iter_with(
+        data,
+        TableParseOptions::new()
+            .with_count(count)
+            .with_carrier_len(carrier_len),
+    )
+}
+
 #[test]
 fn parses_counted_stored_be_u24_and_sector_units() {
     const SPEC: FixedRecordTableSpec = FixedRecordTableSpec::new(

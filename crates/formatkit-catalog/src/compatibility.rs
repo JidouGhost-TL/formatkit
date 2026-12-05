@@ -8,6 +8,7 @@ use crate::{Category, FormatId, Method};
 /// native admission, decoding, or dispatch authority. The optional guard is
 /// called by a consumer over the complete byte slice supplied to that
 /// consumer; this type does not define truncation or prefix behavior.
+#[deprecated(since = "0.2.0", note = "scheduled for removal in 0.3.0")]
 #[derive(Clone, Copy)]
 pub struct CompatibilityRecognitionRule {
     /// Owner-declared identity for this recognition result.
@@ -29,6 +30,8 @@ pub struct CompatibilityRecognitionRule {
 ///
 /// The label is descriptive data only; it does not authorize execution,
 /// native admission, or dispatch.
+#[deprecated(since = "0.2.0", note = "scheduled for removal in 0.3.0")]
+#[allow(deprecated)]
 #[derive(Clone, Copy)]
 pub struct CompatibilityRecognitionContribution {
     /// Recognition evidence supplied by the owner.

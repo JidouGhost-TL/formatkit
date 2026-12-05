@@ -791,6 +791,7 @@ impl SupportCatalog {
             .map(|index| &self.namespace_providers[index])
     }
 
+    #[allow(deprecated)]
     pub fn mount_namespace_single(
         &self,
         id: FormatId,
@@ -848,6 +849,7 @@ impl SupportCatalog {
             .mount_single_work(source, budget)
     }
 
+    #[allow(deprecated)]
     pub fn mount_namespace_selected_single(
         &self,
         id: FormatId,
@@ -867,6 +869,7 @@ impl SupportCatalog {
             .mount_selected_single(source, selector, budget)
     }
 
+    #[allow(deprecated)]
     pub fn mount_namespace_pair(
         &self,
         id: FormatId,
@@ -885,6 +888,7 @@ impl SupportCatalog {
             .mount_pair(sources, budget)
     }
 
+    #[allow(deprecated)]
     pub fn identify_and_mount_namespace_source(
         &self,
         source: alloc::sync::Arc<dyn formatkit_core::RangeSource>,

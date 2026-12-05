@@ -7,6 +7,8 @@
 //! example would pollute the production API. Allocation-free lookup is locked
 //! independently by `tests/no_alloc_lookup.rs`.
 
+#![allow(deprecated)]
+
 use formatkit_catalog::catalog::{
     ByteRole, CargoTestOracle, Confidence, DecoderRequirement, FormatCapabilities,
     FormatDescriptor, InputForm, InputSchema, LeafDecodeLimits, LeafDecodeRequest,

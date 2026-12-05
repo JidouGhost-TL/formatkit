@@ -124,15 +124,17 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "formatkit"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-archive",
+ "formatkit-audio",
  "formatkit-catalog",
  "formatkit-codec",
  "formatkit-core",
  "formatkit-corpus",
  "formatkit-corpus-test",
  "formatkit-gltf",
+ "formatkit-image",
  "formatkit-layout",
  "formatkit-patch",
  "formatkit-pixel",
@@ -141,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "formatkit-archive"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-catalog",
  "formatkit-core",
@@ -150,8 +152,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "formatkit-audio"
+version = "0.2.0"
+dependencies = [
+ "formatkit-core",
+]
+
+[[package]]
 name = "formatkit-catalog"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-core",
  "proptest",
@@ -161,17 +170,16 @@ dependencies = [
 
 [[package]]
 name = "formatkit-codec"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-core",
- "formatkit-pixel",
  "lzma-rs",
  "miniz_oxide",
 ]
 
 [[package]]
 name = "formatkit-core"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "libm",
  "sha2",
@@ -181,11 +189,11 @@ dependencies = [
 
 [[package]]
 name = "formatkit-corpus"
-version = "0.1.20"
+version = "0.2.0"
 
 [[package]]
 name = "formatkit-corpus-test"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-core",
  "formatkit-corpus",
@@ -198,16 +206,25 @@ dependencies = [
 
 [[package]]
 name = "formatkit-gltf"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
- "formatkit-codec",
  "formatkit-core",
+ "formatkit-image",
  "libm",
 ]
 
 [[package]]
+name = "formatkit-image"
+version = "0.2.0"
+dependencies = [
+ "formatkit-codec",
+ "formatkit-core",
+ "formatkit-pixel",
+]
+
+[[package]]
 name = "formatkit-layout"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-core",
  "proptest",
@@ -215,21 +232,21 @@ dependencies = [
 
 [[package]]
 name = "formatkit-patch"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-core",
 ]
 
 [[package]]
 name = "formatkit-pixel"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-core",
 ]
 
 [[package]]
 name = "formatkit-runtime"
-version = "0.1.20"
+version = "0.2.0"
 dependencies = [
  "formatkit-catalog",
  "formatkit-core",

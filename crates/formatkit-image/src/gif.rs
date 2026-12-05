@@ -6,7 +6,7 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{Error, Result};
+use formatkit_core::{Error, Image, Result};
 
 /// GIF format revision from the 6-byte file signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +347,7 @@ fn deinterlace_row(y: usize, height: usize) -> usize {
 fn decode_gif_inner(
     bytes: &[u8],
     max_output_bytes: usize,
+    max_pixels: Option<u64>,
     first_frame_only: bool,
 ) -> Result<GifImage> {
     let mut pos = 0usize;
@@ -370,6 +371,17 @@ fn decode_gif_inner(
             what: "GIF logical screen dimensions",
             value: 0,
         });
+    }
+
+    if let Some(limit) = max_pixels {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > limit {
+            return Err(Error::ResourceLimit {
+                resource: "GIF pixels",
+                requested: pixels,
+                limit,
+            });
+        }
     }
 
     let canvas_bytes = usize::from(width)
@@ -595,54 +607,88 @@ fn decode_gif_inner(
 /// Enforces `max_output_bytes` across the cumulative working canvas and all
 /// emitted frame buffers to prevent multi-frame GIF memory bombs.
 pub fn decode_gif(bytes: &[u8], max_output_bytes: usize) -> Result<GifImage> {
-    decode_gif_inner(bytes, max_output_bytes, false)
+    decode_gif_inner(bytes, max_output_bytes, None, false)
 }
 
-/// Decode only the first frame of a GIF87a/89a stream into `(width, height, rgba)`.
-pub fn decode_gif_first_frame_rgba(
-    bytes: &[u8],
-    max_output_bytes: usize,
-) -> Result<(u32, u32, Vec<u8>)> {
-    let mut img = decode_gif_inner(bytes, max_output_bytes, true)?;
+/// Decode only the first frame of a GIF87a/89a stream into an RGBA8888 [`Image`],
+/// enforcing `max_pixels` before allocating.
+pub fn decode_gif_first_frame_rgba(bytes: &[u8], max_pixels: u64) -> Result<Image> {
+    let max_output_bytes = usize::try_from(max_pixels.saturating_mul(4)).unwrap_or(usize::MAX);
+    let mut img = decode_gif_inner(bytes, max_output_bytes, Some(max_pixels), true)?;
     let frame = img.frames.swap_remove(0);
-    Ok((u32::from(img.width), u32::from(img.height), frame.rgba))
+    Image::try_new(u32::from(img.width), u32::from(img.height), frame.rgba)
+}
+
+fn check_gif_output_limit(current: usize, add: usize, max_bytes: usize) -> Result<usize> {
+    let next = current.checked_add(add).ok_or(Error::ResourceLimit {
+        resource: "GIF output bytes",
+        requested: u64::MAX,
+        limit: max_bytes as u64,
+    })?;
+    if next > max_bytes {
+        return Err(Error::ResourceLimit {
+            resource: "GIF output bytes",
+            requested: next as u64,
+            limit: max_bytes as u64,
+        });
+    }
+    Ok(next)
 }
 
 struct LzwBitWriter {
     bytes: Vec<u8>,
     bit_buf: u32,
     bit_count: u32,
+    base_out_len: usize,
+    max_bytes: usize,
 }
 
 impl LzwBitWriter {
-    fn new() -> Self {
+    fn new(base_out_len: usize, max_bytes: usize) -> Self {
         Self {
             bytes: Vec::new(),
             bit_buf: 0,
             bit_count: 0,
+            base_out_len,
+            max_bytes,
         }
     }
 
     #[inline]
-    fn write_code(&mut self, code: u16, width: u32) {
+    fn push_byte(&mut self, byte: u8) -> Result<()> {
+        let next_lzw_len = self.bytes.len() + 1;
+        let sub_block_bytes = next_lzw_len.saturating_add(next_lzw_len.div_ceil(255));
+        check_gif_output_limit(self.base_out_len, sub_block_bytes, self.max_bytes)?;
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_code(&mut self, code: u16, width: u32) -> Result<()> {
         self.bit_buf |= u32::from(code) << self.bit_count;
         self.bit_count += width;
         while self.bit_count >= 8 {
-            self.bytes.push((self.bit_buf & 0xFF) as u8);
+            self.push_byte((self.bit_buf & 0xFF) as u8)?;
             self.bit_buf >>= 8;
             self.bit_count -= 8;
         }
+        Ok(())
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self) -> Result<Vec<u8>> {
         if self.bit_count > 0 {
-            self.bytes.push((self.bit_buf & 0xFF) as u8);
+            self.push_byte((self.bit_buf & 0xFF) as u8)?;
         }
-        self.bytes
+        Ok(self.bytes)
     }
 }
 
-fn encode_gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+fn encode_gif_lzw(
+    indices: &[u8],
+    min_code_size: u8,
+    base_out_len: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     const TABLE_SIZE: usize = 8192;
     const EMPTY: u32 = u32::MAX;
 
@@ -656,11 +702,11 @@ fn encode_gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
     let mut keys = vec![EMPTY; TABLE_SIZE];
     let mut vals = vec![0u16; TABLE_SIZE];
 
-    let mut writer = LzwBitWriter::new();
-    writer.write_code(clear_code, code_size);
+    let mut writer = LzwBitWriter::new(base_out_len, max_bytes);
+    writer.write_code(clear_code, code_size)?;
 
     if indices.is_empty() {
-        writer.write_code(eoi_code, code_size);
+        writer.write_code(eoi_code, code_size)?;
         return writer.finish();
     }
 
@@ -684,7 +730,7 @@ fn encode_gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
         if let Some(code) = found {
             prefix = code;
         } else {
-            writer.write_code(prefix, code_size);
+            writer.write_code(prefix, code_size)?;
             if next_code < 4096 {
                 keys[slot] = key;
                 vals[slot] = next_code;
@@ -693,7 +739,7 @@ fn encode_gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
                     code_size += 1;
                 }
             } else {
-                writer.write_code(clear_code, code_size);
+                writer.write_code(clear_code, code_size)?;
                 keys.fill(EMPTY);
                 code_size = u32::from(min_code_size) + 1;
                 next_code = eoi_code + 1;
@@ -702,12 +748,13 @@ fn encode_gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
         }
     }
 
-    writer.write_code(prefix, code_size);
-    writer.write_code(eoi_code, code_size);
+    writer.write_code(prefix, code_size)?;
+    writer.write_code(eoi_code, code_size)?;
     writer.finish()
 }
 
-/// Encode indexed frames with a global RGB palette into a standard GIF89a byte stream.
+/// Encode indexed frames with a global RGB palette into a standard GIF89a byte stream,
+/// enforcing `max_bytes`.
 ///
 /// Inverse of [`decode_gif`] for indexed inputs.
 pub fn encode_gif(
@@ -715,6 +762,7 @@ pub fn encode_gif(
     height: u16,
     global_palette: &[[u8; 3]],
     frames: &[GifEncodeFrame<'_>],
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
         return Err(Error::InvalidField {
@@ -739,6 +787,9 @@ pub fn encode_gif(
     let table_bits = table_entries.trailing_zeros() as u8; // 1..=8
     let gct_size_exp = table_bits - 1; // 0..=7
     let min_code_size = table_bits.max(2); // 2..=8
+
+    let header_and_gct_len = 13usize + table_entries * 3;
+    check_gif_output_limit(0, header_and_gct_len, max_bytes)?;
 
     let mut out = Vec::new();
     // Header
@@ -791,10 +842,13 @@ pub fn encode_gif(
             }
         }
 
-        if frame.delay_cs > 0
+        let has_gce = frame.delay_cs > 0
             || frame.transparent_index.is_some()
-            || frame.disposal != GifDisposal::Unspecified
-        {
+            || frame.disposal != GifDisposal::Unspecified;
+        let frame_header_len = if has_gce { 8 } else { 0 } + 10 + 1;
+        check_gif_output_limit(out.len(), frame_header_len, max_bytes)?;
+
+        if has_gce {
             out.extend_from_slice(&[0x21, 0xF9, 0x04]);
             let trans_flag = u8::from(frame.transparent_index.is_some());
             out.push((frame.disposal.to_bits() << 2) | trans_flag);
@@ -813,14 +867,17 @@ pub fn encode_gif(
 
         // LZW Image Data
         out.push(min_code_size);
-        let lzw = encode_gif_lzw(frame.indices, min_code_size);
+        let lzw = encode_gif_lzw(frame.indices, min_code_size, out.len(), max_bytes)?;
         for sub in lzw.chunks(255) {
+            check_gif_output_limit(out.len(), 1 + sub.len(), max_bytes)?;
             out.push(sub.len() as u8);
             out.extend_from_slice(sub);
         }
+        check_gif_output_limit(out.len(), 1, max_bytes)?;
         out.push(0x00); // block terminator
     }
 
+    check_gif_output_limit(out.len(), 1, max_bytes)?;
     out.push(0x3B); // GIF trailer
     Ok(out)
 }
@@ -856,6 +913,7 @@ mod tests {
                     .with_disposal(GifDisposal::RestoreBackground)
                     .with_transparent_index(Some(0)),
             ],
+            4096,
         )
         .unwrap();
 
@@ -877,10 +935,14 @@ mod tests {
         assert_eq!(&decoded.frames[1].rgba[p11..p11 + 4], &[0, 255, 0, 255]);
         assert_eq!(&decoded.frames[1].rgba[p21..p21 + 4], &[0, 0, 255, 255]);
 
-        // First-frame helper succeeds with budget for just 1 frame.
-        let (w, h, first) = decode_gif_first_frame_rgba(&encoded, 4 * 4 * 4).unwrap();
-        assert_eq!((w, h), (4, 4));
-        assert_eq!(first, decoded.frames[0].rgba);
+        // First-frame helper succeeds with budget for 16 pixels and returns Image.
+        let first = decode_gif_first_frame_rgba(&encoded, 16).unwrap();
+        assert_eq!((first.width, first.height), (4, 4));
+        assert_eq!(first.rgba, decoded.frames[0].rgba);
+        assert!(matches!(
+            decode_gif_first_frame_rgba(&encoded, 15),
+            Err(Error::ResourceLimit { .. })
+        ));
     }
 
     #[test]
@@ -892,7 +954,11 @@ mod tests {
             GifEncodeFrame::new(8, 8, &idx),
             GifEncodeFrame::new(8, 8, &idx),
         ];
-        let encoded = encode_gif(8, 8, &palette, &frames).unwrap();
+        let encoded = encode_gif(8, 8, &palette, &frames, 4096).unwrap();
+        assert!(matches!(
+            encode_gif(8, 8, &palette, &frames, encoded.len() - 1),
+            Err(Error::ResourceLimit { .. })
+        ));
         // 1 canvas (256) + 3 frames (768) = 1024 bytes; budget 512 must reject.
         assert!(matches!(
             decode_gif(&encoded, 512),
@@ -901,13 +967,53 @@ mod tests {
         assert!(decode_gif(&encoded, 1024).is_ok());
 
         // Bad min_code_size (9 > 8) rejected.
-        let mut bad_lzw =
-            encode_gif(2, 2, &palette, &[GifEncodeFrame::new(2, 2, &[0, 1, 0, 1])]).unwrap();
+        let mut bad_lzw = encode_gif(
+            2,
+            2,
+            &palette,
+            &[GifEncodeFrame::new(2, 2, &[0, 1, 0, 1])],
+            1024,
+        )
+        .unwrap();
         // Signature(6) + LSD(7) + GCT(6) + ImageDesc(10) = 29 is min_code_size.
         bad_lzw[29] = 9;
         assert!(matches!(
             decode_gif(&bad_lzw, 1024),
             Err(Error::InvalidField { .. })
+        ));
+    }
+
+    #[test]
+    fn gif_first_frame_rejects_oversized_logical_screen_before_allocating() {
+        // Minimal GIF89a header declaring 10000x10000 logical screen with no frames.
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GIF89a");
+        header.extend_from_slice(&10_000u16.to_le_bytes());
+        header.extend_from_slice(&10_000u16.to_le_bytes());
+        header.extend_from_slice(&[0x00, 0x00, 0x00]); // packed, bg, aspect
+        let err = decode_gif_first_frame_rgba(&header, 1024).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ResourceLimit {
+                resource: "GIF pixels",
+                requested: 100_000_000,
+                limit: 1024
+            }
+        ));
+    }
+
+    #[test]
+    fn gif_encode_enforces_max_bytes_incrementally() {
+        let palette = [[0, 0, 0], [255, 255, 255]];
+        let idx = vec![0u8; 4 * 4];
+        let frames = [GifEncodeFrame::new(4, 4, &idx)];
+        // Even a limit smaller than header+GCT (19 bytes) fails immediately.
+        assert!(matches!(
+            encode_gif(4, 4, &palette, &frames, 10),
+            Err(Error::ResourceLimit {
+                resource: "GIF output bytes",
+                ..
+            })
         ));
     }
 }

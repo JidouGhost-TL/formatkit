@@ -1,15 +1,11 @@
 //! Bounded deterministic PNG encoder and decoder for RGBA8 images.
 //!
-//! [`encode_rgba_png`] emits a minimal, deterministic PNG stream using filter
-//! type 0 (`None`) and stored zlib blocks (`IDAT`), checking `max_bytes` before
-//! allocating. Its output is byte-stable across releases.
-//!
-//! [`encode_rgba_png_with`] takes [`PngEncodeOptions`] and can instead emit
-//! real DEFLATE-compressed image data (RFC 1950 zlib framing around RFC 1951
-//! coded blocks) with per-scanline adaptive filter selection, using the
-//! minimum-sum-of-absolute-differences heuristic recommended by the PNG
-//! specification (ISO/IEC 15948, section 12.8). Flat or repetitive sheets such
-//! as glyph atlases typically shrink by one to two orders of magnitude.
+//! [`encode_png_rgba`] takes [`PngEncodeOptions`] and emits either stored zlib
+//! blocks ([`PngEncodeOptions::STORED`], which works without the `deflate`
+//! feature) or DEFLATE-compressed image data ([`PngEncodeOptions::COMPRESSED`],
+//! requiring the `deflate` feature) with per-scanline adaptive filter
+//! selection, using the minimum-sum-of-absolute-differences heuristic
+//! recommended by the PNG specification (ISO/IEC 15948, section 12.8).
 //!
 //! Decoding validates the PNG signature, `IHDR`, chunk CRCs, consecutive
 //! `IDAT` payloads, and standard scanline filter types `0..=4`, returning an
@@ -35,12 +31,7 @@ fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.finish().to_be_bytes());
 }
 
-/// Encode an RGBA8 [`Image`] into a deterministic PNG byte stream.
-///
-/// Uses 8-bit RGBA (`IHDR` color type 6), filter type 0 (`None`) on every
-/// scanline, and stored DEFLATE blocks via [`crate::zlib_store`]. Enforces
-/// `max_bytes` before allocating output buffers.
-pub fn encode_rgba_png(image: &Image, max_bytes: usize) -> Result<Vec<u8>> {
+fn encode_rgba_png_stored_none(image: &Image, max_bytes: usize) -> Result<Vec<u8>> {
     image.validate()?;
     if image.width == 0
         || image.height == 0
@@ -112,7 +103,7 @@ pub fn encode_rgba_png(image: &Image, max_bytes: usize) -> Result<Vec<u8>> {
         raw.extend_from_slice(row);
     }
 
-    let idat = crate::zlib_store(&raw);
+    let idat = formatkit_codec::zlib_store(&raw);
     debug_assert_eq!(idat.len(), zlib_len);
 
     let mut ihdr = [0u8; 13];
@@ -133,23 +124,23 @@ pub fn encode_rgba_png(image: &Image, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Zlib payload strategy for [`encode_rgba_png_with`].
+/// Zlib payload strategy for [`encode_png_rgba`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PngCompression {
-    /// Stored (uncompressed) DEFLATE blocks via [`crate::zlib_store`].
-    ///
-    /// Combined with [`PngFilter::None`] this reproduces [`encode_rgba_png`]
-    /// byte for byte.
+    /// Stored (uncompressed) DEFLATE blocks via [`formatkit_codec::zlib_store`].
     Stored,
     /// Real DEFLATE compression at `level` (`1..=10`, where `9` is the usual
     /// maximum and `10` enables the encoder's slowest exhaustive search).
+    ///
+    /// Requires the `deflate` feature; returns [`Error::Unsupported`] if the
+    /// crate was built without `deflate`.
     Deflate {
         /// Compression level in `1..=10`.
         level: u8,
     },
 }
 
-/// Scanline filter selection for [`encode_rgba_png_with`].
+/// Scanline filter selection for [`encode_png_rgba`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PngFilter {
     /// Filter type 0 (`None`) on every scanline.
@@ -159,7 +150,7 @@ pub enum PngFilter {
     Adaptive,
 }
 
-/// Encoder settings for [`encode_rgba_png_with`].
+/// Encoder settings for [`encode_png_rgba`].
 ///
 /// [`Default`] is [`PngEncodeOptions::COMPRESSED`].
 #[doc(alias = "png compression")]
@@ -173,7 +164,7 @@ pub struct PngEncodeOptions {
 }
 
 impl PngEncodeOptions {
-    /// Stored blocks with filter `None`: identical output to [`encode_rgba_png`].
+    /// Stored blocks with filter `None` (no `deflate` feature required).
     pub const STORED: Self = Self {
         compression: PngCompression::Stored,
         filter: PngFilter::None,
@@ -285,35 +276,30 @@ fn filter_scanline_into(
 }
 
 /// Encode an RGBA8 [`Image`] into a deterministic PNG byte stream using
-/// explicit [`PngEncodeOptions`].
+/// explicit [`PngEncodeOptions`], enforcing `max_bytes`.
 ///
 /// Output is 8-bit RGBA (`IHDR` color type 6), non-interlaced, with a single
-/// `IDAT` chunk. With [`PngEncodeOptions::STORED`] the result equals
-/// [`encode_rgba_png`]. With DEFLATE compression the filtered scanlines
-/// (`height * (1 + 4 * width)` bytes, about the size of the input image) are
-/// built before compressing, and `max_bytes` bounds the final PNG length;
-/// compressed output larger than `max_bytes` is rejected with
-/// [`Error::ResourceLimit`]. Given the same build and input, output is
-/// deterministic.
+/// `IDAT` chunk. Stored encoding ([`PngEncodeOptions::STORED`]) checks
+/// `max_bytes` before allocating and works without the `deflate` feature.
+/// Compressed encoding ([`PngEncodeOptions::COMPRESSED`]) requires the
+/// `deflate` feature and returns [`Error::Unsupported`] when built without it.
 ///
 /// ```
-/// use formatkit_codec::png::{decode_png_rgba, encode_rgba_png, encode_rgba_png_with, PngEncodeOptions};
 /// use formatkit_core::Image;
+/// use formatkit_image::png::{decode_png_rgba, encode_png_rgba, PngEncodeOptions};
 ///
 /// let image = Image::try_new(64, 64, vec![0x40; 64 * 64 * 4]).unwrap();
-/// let small = encode_rgba_png_with(&image, 1 << 20, &PngEncodeOptions::COMPRESSED).unwrap();
-/// let stored = encode_rgba_png(&image, 1 << 20).unwrap();
-/// assert!(small.len() * 20 < stored.len());
-/// assert_eq!(decode_png_rgba(&small, 64 * 64).unwrap(), image);
+/// let stored = encode_png_rgba(&image, PngEncodeOptions::STORED, 1 << 20).unwrap();
+/// assert_eq!(decode_png_rgba(&stored, 64 * 64).unwrap(), image);
 /// ```
-pub fn encode_rgba_png_with(
+pub fn encode_png_rgba(
     image: &Image,
+    options: PngEncodeOptions,
     max_bytes: usize,
-    options: &PngEncodeOptions,
 ) -> Result<Vec<u8>> {
-    let level = match options.compression {
+    let level: Option<u8> = match options.compression {
         PngCompression::Stored if options.filter == PngFilter::None => {
-            return encode_rgba_png(image, max_bytes);
+            return encode_rgba_png_stored_none(image, max_bytes);
         }
         PngCompression::Stored => None,
         PngCompression::Deflate { level } => {
@@ -323,6 +309,13 @@ pub fn encode_rgba_png_with(
                     value: u64::from(level),
                 });
             }
+            #[cfg(not(feature = "deflate"))]
+            {
+                return Err(Error::Unsupported(
+                    "PNG deflate compression requires the `deflate` feature".into(),
+                ));
+            }
+            #[cfg(feature = "deflate")]
             Some(level)
         }
     };
@@ -400,8 +393,11 @@ pub fn encode_rgba_png_with(
     }
 
     let idat = match level {
-        None => crate::zlib_store(&raw),
-        Some(level) => miniz_oxide::deflate::compress_to_vec_zlib(&raw, level),
+        None => formatkit_codec::zlib_store(&raw),
+        #[cfg(feature = "deflate")]
+        Some(level) => formatkit_codec::deflate::zlib_compress_level(&raw, level),
+        #[cfg(not(feature = "deflate"))]
+        Some(_) => unreachable!("validated above"),
     };
     drop(raw);
     let total_len = idat
@@ -789,8 +785,7 @@ pub fn decode_png_rgba(bytes: &[u8], max_pixels: u64) -> Result<Image> {
             })?;
 
     let idat_slice = idat_data.as_deref().unwrap_or(&[]);
-    let inflated = crate::zlib_inflate_with_limit(idat_slice, expected_raw_len)
-        .ok_or_else(|| Error::Malformed("invalid PNG IDAT zlib stream".into()))?;
+    let inflated = formatkit_codec::zlib_inflate_with_limit(idat_slice, expected_raw_len)?;
     if inflated.len() != expected_raw_len {
         return Err(Error::Malformed(format!(
             "PNG IDAT decoded to {} bytes, expected {expected_raw_len}",
@@ -942,7 +937,10 @@ mod tests {
             write_chunk(&mut out, tag, payload);
         }
 
-        let compressed = crate::zlib_compress(raw_scanlines);
+        #[cfg(feature = "deflate")]
+        let compressed = formatkit_codec::zlib_compress(raw_scanlines);
+        #[cfg(not(feature = "deflate"))]
+        let compressed = formatkit_codec::zlib_store(raw_scanlines);
         if split_idat && compressed.len() > 2 {
             let mid = compressed.len() / 2;
             write_chunk(&mut out, *b"IDAT", &compressed[..mid]);
@@ -986,14 +984,14 @@ mod tests {
         )
         .unwrap();
 
-        let png_a = encode_rgba_png(&img, 4096).unwrap();
-        let png_b = encode_rgba_png(&img, 4096).unwrap();
+        let png_a = encode_png_rgba(&img, PngEncodeOptions::STORED, 4096).unwrap();
+        let png_b = encode_png_rgba(&img, PngEncodeOptions::STORED, 4096).unwrap();
         assert_eq!(png_a, png_b);
 
         // Exact max_bytes boundary succeeds; one less fails before allocation.
-        assert!(encode_rgba_png(&img, png_a.len()).is_ok());
+        assert!(encode_png_rgba(&img, PngEncodeOptions::STORED, png_a.len()).is_ok());
         assert!(matches!(
-            encode_rgba_png(&img, png_a.len() - 1),
+            encode_png_rgba(&img, PngEncodeOptions::STORED, png_a.len() - 1),
             Err(Error::ResourceLimit {
                 resource: "PNG output bytes",
                 ..
@@ -1029,23 +1027,20 @@ mod tests {
     }
 
     #[test]
-    fn stored_options_match_legacy_encoder_byte_for_byte() {
+    fn stored_options_emit_stored_zlib_framing() {
         let img = sheet_image(37, 21);
-        let legacy = encode_rgba_png(&img, 1 << 20).unwrap();
-        assert_eq!(
-            encode_rgba_png_with(&img, 1 << 20, &PngEncodeOptions::STORED).unwrap(),
-            legacy
-        );
-        // Pin the legacy stored framing: one stored block after the zlib header.
+        let stored = encode_png_rgba(&img, PngEncodeOptions::STORED, 1 << 20).unwrap();
+        // Pin the stored framing: one stored block after the zlib header.
         let idat_data = 8 + 25 + 8;
-        assert_eq!(&legacy[idat_data..idat_data + 3], &[0x78, 0x01, 0x01]);
+        assert_eq!(&stored[idat_data..idat_data + 3], &[0x78, 0x01, 0x01]);
         assert_eq!(PngEncodeOptions::default(), PngEncodeOptions::COMPRESSED);
     }
 
+    #[cfg(feature = "deflate")]
     #[test]
     fn compressed_round_trips_and_is_much_smaller() {
         let img = sheet_image(256, 128);
-        let stored = encode_rgba_png(&img, 1 << 22).unwrap();
+        let stored = encode_png_rgba(&img, PngEncodeOptions::STORED, 1 << 22).unwrap();
         for options in [
             PngEncodeOptions::COMPRESSED,
             PngEncodeOptions {
@@ -1057,8 +1052,8 @@ mod tests {
                 filter: PngFilter::Adaptive,
             },
         ] {
-            let png = encode_rgba_png_with(&img, 1 << 22, &options).unwrap();
-            assert_eq!(png, encode_rgba_png_with(&img, 1 << 22, &options).unwrap());
+            let png = encode_png_rgba(&img, options, 1 << 22).unwrap();
+            assert_eq!(png, encode_png_rgba(&img, options, 1 << 22).unwrap());
             assert_eq!(decode_png_rgba(&png, 1 << 20).unwrap(), img);
             if matches!(options.compression, PngCompression::Deflate { .. }) {
                 assert!(png.len() * 20 < stored.len(), "{options:?}: {}", png.len());
@@ -1082,7 +1077,7 @@ mod tests {
             compression: PngCompression::Stored,
             filter: PngFilter::Adaptive,
         };
-        let png = encode_rgba_png_with(&img, 4096, &options).unwrap();
+        let png = encode_png_rgba(&img, options, 4096).unwrap();
         // Stored block data starts after zlib header (2) + block header (5).
         let raw = &png[8 + 25 + 8 + 7..];
         assert_eq!(raw[0], 1);
@@ -1094,34 +1089,44 @@ mod tests {
     fn compressed_rejects_bad_level_and_limits() {
         let img = sheet_image(16, 16);
         assert!(matches!(
-            encode_rgba_png_with(
+            encode_png_rgba(
                 &img,
-                1 << 20,
-                &PngEncodeOptions {
+                PngEncodeOptions {
                     compression: PngCompression::Deflate { level: 0 },
                     filter: PngFilter::None,
-                }
+                },
+                1 << 20,
             ),
             Err(Error::InvalidField {
                 what: "PNG deflate level",
                 value: 0
             })
         ));
-        let png = encode_rgba_png_with(&img, 1 << 20, &PngEncodeOptions::COMPRESSED).unwrap();
-        assert!(encode_rgba_png_with(&img, png.len(), &PngEncodeOptions::COMPRESSED).is_ok());
-        assert!(matches!(
-            encode_rgba_png_with(&img, png.len() - 1, &PngEncodeOptions::COMPRESSED),
-            Err(Error::ResourceLimit {
-                resource: "PNG output bytes",
-                ..
-            })
-        ));
+        #[cfg(feature = "deflate")]
+        {
+            let png = encode_png_rgba(&img, PngEncodeOptions::COMPRESSED, 1 << 20).unwrap();
+            assert!(encode_png_rgba(&img, PngEncodeOptions::COMPRESSED, png.len()).is_ok());
+            assert!(matches!(
+                encode_png_rgba(&img, PngEncodeOptions::COMPRESSED, png.len() - 1),
+                Err(Error::ResourceLimit {
+                    resource: "PNG output bytes",
+                    ..
+                })
+            ));
+        }
+        #[cfg(not(feature = "deflate"))]
+        {
+            assert!(matches!(
+                encode_png_rgba(&img, PngEncodeOptions::COMPRESSED, 1 << 20),
+                Err(Error::Unsupported(_))
+            ));
+        }
         let stored_adaptive = PngEncodeOptions {
             compression: PngCompression::Stored,
             filter: PngFilter::Adaptive,
         };
         assert!(matches!(
-            encode_rgba_png_with(&img, 100, &stored_adaptive),
+            encode_png_rgba(&img, stored_adaptive, 100),
             Err(Error::ResourceLimit { .. })
         ));
     }
@@ -1204,10 +1209,15 @@ mod tests {
 
     #[test]
     fn rejects_bad_crc_signature_and_zero_dimensions() {
-        assert!(encode_rgba_png(&Image::new(0, 1, Vec::new()), 1024).is_err());
+        assert!(encode_png_rgba(
+            &Image::new(0, 1, Vec::new()),
+            PngEncodeOptions::STORED,
+            1024
+        )
+        .is_err());
 
         let img = Image::try_new(1, 1, vec![1, 2, 3, 4]).unwrap();
-        let mut png = encode_rgba_png(&img, 1024).unwrap();
+        let mut png = encode_png_rgba(&img, PngEncodeOptions::STORED, 1024).unwrap();
 
         let mut bad_sig = png.clone();
         bad_sig[0] ^= 1;
@@ -1238,7 +1248,10 @@ mod tests {
         for &(tag, payload) in extra_chunks {
             write_chunk(&mut out, tag, payload);
         }
-        let compressed = crate::zlib_compress(raw_scanlines);
+        #[cfg(feature = "deflate")]
+        let compressed = formatkit_codec::zlib_compress(raw_scanlines);
+        #[cfg(not(feature = "deflate"))]
+        let compressed = formatkit_codec::zlib_store(raw_scanlines);
         write_chunk(&mut out, *b"IDAT", &compressed);
         write_chunk(&mut out, *b"IEND", &[]);
         out

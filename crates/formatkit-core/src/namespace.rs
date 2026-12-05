@@ -1,5 +1,7 @@
 //! Mounted, random-access namespaces shared by discs, archives, and object packs.
 
+#![allow(deprecated)]
+
 use crate::prelude::*;
 
 use alloc::sync::Arc;

@@ -395,8 +395,9 @@ pub fn quaternion_multiply(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
 ///
 /// The threshold is deliberately data, not policy hidden in this helper:
 /// console runtimes disagree on whether tiny but nonzero quaternions survive.
-/// Non-finite lengths take the fallback because the comparison is false,
-/// matching both adopted owners.
+/// Any non-finite lane (`NaN` or `±Inf`) or non-finite result returns
+/// `fallback`. The Euclidean norm is computed in `f64` so large finite lanes
+/// (such as `[f32::MAX, 0.0, 0.0, 0.0]`) normalize without overflowing `f32`.
 ///
 /// Requires the `std` or `libm` feature.
 #[cfg(any(feature = "std", feature = "libm"))]
@@ -405,19 +406,26 @@ pub fn normalize_quaternion(
     minimum_length: f32,
     fallback: [f32; 4],
 ) -> [f32; 4] {
-    let length = float::sqrtf(
-        quaternion[0] * quaternion[0]
-            + quaternion[1] * quaternion[1]
-            + quaternion[2] * quaternion[2]
-            + quaternion[3] * quaternion[3],
-    );
-    if length > minimum_length {
-        [
-            quaternion[0] / length,
-            quaternion[1] / length,
-            quaternion[2] / length,
-            quaternion[3] / length,
-        ]
+    if !quaternion.iter().all(|c| c.is_finite()) {
+        return fallback;
+    }
+    let x = f64::from(quaternion[0]);
+    let y = f64::from(quaternion[1]);
+    let z = f64::from(quaternion[2]);
+    let w = f64::from(quaternion[3]);
+    let length = float::sqrt(x * x + y * y + z * z + w * w);
+    if length > 0.0 && length > f64::from(minimum_length) {
+        let result = [
+            (x / length) as f32,
+            (y / length) as f32,
+            (z / length) as f32,
+            (w / length) as f32,
+        ];
+        if result.iter().all(|c| c.is_finite()) {
+            result
+        } else {
+            fallback
+        }
     } else {
         fallback
     }
@@ -439,11 +447,11 @@ mod float {
         x.round()
     }
     #[cfg(feature = "std")]
-    pub(super) fn sqrtf(x: f32) -> f32 {
+    pub(super) fn sqrt(x: f64) -> f64 {
         x.sqrt()
     }
     #[cfg(not(feature = "std"))]
-    pub(super) use libm::{cos, round, sin, sqrtf};
+    pub(super) use libm::{cos, round, sin, sqrt};
 }
 
 #[cfg(test)]
@@ -590,6 +598,22 @@ mod tests {
         );
         assert_eq!(
             normalize_quaternion([f32::NAN, 1.0, 0.0, 0.0], 0.0, fallback),
+            fallback
+        );
+        assert_eq!(
+            normalize_quaternion([f32::INFINITY, 0.0, 0.0, 0.0], 0.0, fallback),
+            fallback
+        );
+        assert_eq!(
+            normalize_quaternion([f32::NEG_INFINITY, 1.0, 0.0, 0.0], 0.0, fallback),
+            fallback
+        );
+        assert_eq!(
+            normalize_quaternion([f32::MAX, 0.0, 0.0, 0.0], 0.0, fallback),
+            [1.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            normalize_quaternion([0.0, 0.0, 0.0, 0.0], -1.0, fallback),
             fallback
         );
     }

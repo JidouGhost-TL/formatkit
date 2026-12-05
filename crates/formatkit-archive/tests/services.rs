@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use std::io::Write;
 use std::sync::Arc;
 

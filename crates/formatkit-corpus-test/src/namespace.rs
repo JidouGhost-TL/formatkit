@@ -6,6 +6,8 @@
 //! exposes stored members as shared ranges, and rejects a source whose identity
 //! changes while the mount is being constructed.
 
+#![allow(deprecated)]
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,

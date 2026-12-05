@@ -132,11 +132,25 @@ impl<'a> Reader<'a> {
             Endian::Big => self.u16_be(),
         }
     }
+    /// Read an `i16` in the specified byte order.
+    pub fn i16_endian(&mut self, endian: Endian) -> Result<i16> {
+        match endian {
+            Endian::Little => self.i16_le(),
+            Endian::Big => self.i16_be(),
+        }
+    }
     /// Read a `u32` in the specified byte order.
     pub fn u32_endian(&mut self, endian: Endian) -> Result<u32> {
         match endian {
             Endian::Little => self.u32_le(),
             Endian::Big => self.u32_be(),
+        }
+    }
+    /// Read an `i32` in the specified byte order.
+    pub fn i32_endian(&mut self, endian: Endian) -> Result<i32> {
+        match endian {
+            Endian::Little => self.i32_le(),
+            Endian::Big => self.i32_be(),
         }
     }
     /// Read a `u64` in the specified byte order.
@@ -145,6 +159,83 @@ impl<'a> Reader<'a> {
             Endian::Little => self.u64_le(),
             Endian::Big => self.u64_be(),
         }
+    }
+    /// Read an `i64` in the specified byte order.
+    pub fn i64_endian(&mut self, endian: Endian) -> Result<i64> {
+        match endian {
+            Endian::Little => self.i64_le(),
+            Endian::Big => self.i64_be(),
+        }
+    }
+    /// Read an unsigned 24-bit integer into the low 24 bits of a `u32` in the specified byte order.
+    pub fn u24_endian(&mut self, endian: Endian) -> Result<u32> {
+        match endian {
+            Endian::Little => self.u24_le(),
+            Endian::Big => self.u24_be(),
+        }
+    }
+    /// Read an IEEE-754 `f32` in the specified byte order.
+    pub fn f32_endian(&mut self, endian: Endian) -> Result<f32> {
+        match endian {
+            Endian::Little => self.f32_le(),
+            Endian::Big => self.f32_be(),
+        }
+    }
+    /// Read an IEEE-754 `f64` in the specified byte order.
+    pub fn f64_endian(&mut self, endian: Endian) -> Result<f64> {
+        match endian {
+            Endian::Little => self.f64_le(),
+            Endian::Big => self.f64_be(),
+        }
+    }
+    /// Verify and consume an exact magic byte sequence at the current cursor position.
+    ///
+    /// Transactional: on truncation or mismatch, leaves the cursor unchanged and
+    /// returns [`Error::Truncated`] or [`Error::BadMagic`].
+    pub fn expect_magic(&mut self, expected: &[u8]) -> Result<()> {
+        if self.remaining() < expected.len() {
+            return Err(Error::Truncated {
+                offset: self.pos,
+                needed: expected.len(),
+                available: self.remaining(),
+            });
+        }
+        let found = &self.buf[self.pos..self.pos + expected.len()];
+        if found == expected {
+            self.pos += expected.len();
+            Ok(())
+        } else {
+            let window_start = expected
+                .iter()
+                .zip(found.iter())
+                .position(|(a, b)| a != b)
+                .map_or(0, |mismatch| {
+                    if expected.len() <= 4 || mismatch < 4 {
+                        0
+                    } else {
+                        mismatch.min(expected.len() - 4)
+                    }
+                });
+            let pack = |slice: &[u8]| -> u32 {
+                let mut acc = 0u32;
+                for &b in slice.iter().skip(window_start).take(4) {
+                    acc = (acc << 8) | u32::from(b);
+                }
+                acc
+            };
+            Err(Error::BadMagic {
+                offset: self.pos,
+                expected: pack(expected),
+                found: pack(found),
+            })
+        }
+    }
+    /// Consume `len` bytes and return a bounded [`Reader`] over that subslice.
+    ///
+    /// Transactional: returns [`Error::Truncated`] without advancing if fewer
+    /// than `len` bytes remain.
+    pub fn sub_reader(&mut self, len: usize) -> Result<Reader<'a>> {
+        self.bytes(len).map(Reader::new)
     }
     /// Advance the cursor to the next multiple of `alignment`.
     ///
@@ -282,5 +373,55 @@ mod tests {
         assert_eq!(r.remaining(), 0);
         assert!(r.seek(7).is_err());
         assert_eq!(r.pos(), 6);
+    }
+
+    #[test]
+    fn expect_magic_and_sub_reader_are_transactional() {
+        let data = b"RIFF\x04\x00\x00\x00WAVE";
+        let mut r = Reader::new(data);
+        r.expect_magic(b"RIFF").unwrap();
+        assert_eq!(r.pos(), 4);
+        assert!(matches!(
+            r.expect_magic(b"NOPE"),
+            Err(Error::BadMagic { offset: 4, .. })
+        ));
+        assert_eq!(r.pos(), 4);
+
+        let mut sub = r.sub_reader(4).unwrap();
+        assert_eq!(r.pos(), 8);
+        assert_eq!(sub.u32_le().unwrap(), 4);
+        assert_eq!(sub.remaining(), 0);
+
+        r.expect_magic(b"WAVE").unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert!(matches!(
+            r.expect_magic(b"!"),
+            Err(Error::Truncated {
+                offset: 12,
+                needed: 1,
+                available: 0
+            })
+        ));
+        assert!(matches!(
+            r.sub_reader(1),
+            Err(Error::Truncated {
+                offset: 12,
+                needed: 1,
+                available: 0
+            })
+        ));
+
+        // Long magic mismatch past byte 4 still reports differing expected/found.
+        let mut long_r = Reader::new(b"ABCDEFGH");
+        let err = long_r.expect_magic(b"ABCDEFGX").unwrap_err();
+        assert!(matches!(
+            err,
+            Error::BadMagic {
+                offset: 0,
+                expected,
+                found,
+            } if expected != found
+        ));
+        assert_eq!(long_r.pos(), 0);
     }
 }

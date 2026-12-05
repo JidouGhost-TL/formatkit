@@ -2,14 +2,7 @@
 
 use formatkit_core::{bytes_at, bytes_at_mut, Error, Result};
 
-/// The arithmetic stage that overflowed while deriving a record-region end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordOverflow {
-    /// `count * WIDTH` overflowed.
-    Count,
-    /// Adding the configured region start overflowed.
-    End,
-}
+use crate::spec::LayoutError;
 
 /// A fixed-width record region.
 ///
@@ -33,9 +26,13 @@ impl<const WIDTH: usize> FixedRecords<WIDTH> {
 
     /// Return the exclusive end of `count` records.
     #[inline(always)]
-    pub fn end(self, count: usize) -> core::result::Result<usize, RecordOverflow> {
-        let size = count.checked_mul(WIDTH).ok_or(RecordOverflow::Count)?;
-        self.start.checked_add(size).ok_or(RecordOverflow::End)
+    pub fn end(self, count: usize) -> core::result::Result<usize, LayoutError> {
+        let size = count.checked_mul(WIDTH).ok_or(LayoutError::Overflow {
+            what: "record_count",
+        })?;
+        self.start
+            .checked_add(size)
+            .ok_or(LayoutError::Overflow { what: "record_end" })
     }
 
     /// Bound and iterate exactly `count` records.
@@ -128,10 +125,15 @@ mod tests {
         let layout = FixedRecords::<8>::new(4);
         assert_eq!(layout.end(0), Ok(4));
         assert_eq!(layout.end(2), Ok(20));
-        assert_eq!(layout.end(usize::MAX), Err(RecordOverflow::Count));
+        assert_eq!(
+            layout.end(usize::MAX),
+            Err(LayoutError::Overflow {
+                what: "record_count"
+            })
+        );
         assert_eq!(
             FixedRecords::<1>::new(usize::MAX).end(1),
-            Err(RecordOverflow::End)
+            Err(LayoutError::Overflow { what: "record_end" })
         );
         assert!(layout.iter(&[0; 3], 0).is_err());
         assert_eq!(layout.iter(&[0; 4], 0).unwrap().len(), 0);

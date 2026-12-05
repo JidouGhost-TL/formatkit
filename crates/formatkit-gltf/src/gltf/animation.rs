@@ -1,175 +1,231 @@
 use crate::prelude::*;
 
-use super::{GltfBuilder, GltfError, TrsPath, IDENTITY_MATRIX};
+use super::{GltfBuilder, GltfError, NodeId, NodeTransform, TimesId, IDENTITY_MATRIX};
 use crate::json::Json;
 
+/// glTF 2.0 animation sampler interpolation algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Interpolation {
+    /// Linear interpolation between keyframes (`"LINEAR"`, default).
+    #[default]
+    Linear,
+    /// Constant value until next keyframe (`"STEP"`).
+    Step,
+    /// Cubic Hermite spline (`"CUBICSPLINE"`), using `[in_tangent, value, out_tangent]` triplets.
+    CubicSpline,
+}
+
+impl Interpolation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "LINEAR",
+            Self::Step => "STEP",
+            Self::CubicSpline => "CUBICSPLINE",
+        }
+    }
+}
+
+/// Target property and keyframe output values for an [`AnimationChannel`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnimationTarget {
+    /// Node `translation` track (`VEC3`).
+    Translation(Vec<[f32; 3]>),
+    /// Node `rotation` unit-quaternion track (`VEC4`).
+    Rotation(Vec<[f32; 4]>),
+    /// Node `scale` track (`VEC3`).
+    Scale(Vec<[f32; 3]>),
+    /// Morph-target `weights` track (`SCALAR`, `keyframe_count * target_count` floats,
+    /// or `3 * keyframe_count * target_count` for `CubicSpline`).
+    Weights(Vec<f32>),
+}
+
+impl AnimationTarget {
+    fn path_str(&self) -> &'static str {
+        match self {
+            Self::Translation(_) => "translation",
+            Self::Rotation(_) => "rotation",
+            Self::Scale(_) => "scale",
+            Self::Weights(_) => "weights",
+        }
+    }
+}
+
+/// One checked channel within a glTF 2.0 [`Animation`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationChannel {
+    /// Target scene node (must not carry a non-identity `NodeTransform::Matrix`).
+    pub node: NodeId,
+    /// Shared or per-channel keyframe timestamps created via [`GltfBuilder::add_animation_times`].
+    pub times: TimesId,
+    /// Sampler interpolation algorithm.
+    pub interpolation: Interpolation,
+    /// Target property and keyframe output values.
+    pub target: AnimationTarget,
+}
+
+/// Declarative glTF 2.0 animation specification.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Animation {
+    /// Optional animation name.
+    pub name: Option<String>,
+    /// Channels composing this animation.
+    pub channels: Vec<AnimationChannel>,
+}
+
 impl GltfBuilder {
-    /// Add an animation from pre-built channels and samplers (JSON objects).
-    pub fn add_animation(&mut self, name: &str, channels: Vec<Json>, samplers: Vec<Json>) {
-        self.animations.push(Json::Obj(vec![
-            ("name", Json::Str(name.to_string())),
-            ("channels", Json::Arr(channels)),
-            ("samplers", Json::Arr(samplers)),
-        ]));
-    }
-
-    /// Append an exact-time translation track targeting a TRS node.
-    pub fn push_translation_channel(
-        &mut self,
-        channels: &mut Vec<Json>,
-        samplers: &mut Vec<Json>,
-        node: usize,
-        times: &[f32],
-        values: &[[f32; 3]],
-    ) -> Result<(), GltfError> {
-        self.push_vec3_channel(
-            channels,
-            samplers,
-            node,
-            times,
-            values,
-            TrsPath::Translation,
-        )
-    }
-
-    /// Append an exact-time scale track targeting a TRS node.
-    pub fn push_scale_channel(
-        &mut self,
-        channels: &mut Vec<Json>,
-        samplers: &mut Vec<Json>,
-        node: usize,
-        times: &[f32],
-        values: &[[f32; 3]],
-    ) -> Result<(), GltfError> {
-        self.push_vec3_channel(channels, samplers, node, times, values, TrsPath::Scale)
-    }
-
-    /// Append an exact-time quaternion rotation track targeting a TRS node.
-    pub fn push_rotation_channel(
-        &mut self,
-        channels: &mut Vec<Json>,
-        samplers: &mut Vec<Json>,
-        node: usize,
-        times: &[f32],
-        values: &[[f32; 4]],
-    ) -> Result<(), GltfError> {
-        self.validate_animation_track(node, times, values.len())?;
-        for value in values {
-            validate_quaternion(value)?;
+    /// Validate and append an [`Animation`], streaming its channel outputs into
+    /// the binary buffer without retaining raw keyframe arrays.
+    pub fn add_animation(&mut self, animation: Animation) -> Result<(), GltfError> {
+        // Validate all channels up front so errors leave the builder untouched.
+        for channel in &animation.channels {
+            self.validate_channel(channel)?;
         }
-        let input = self.try_add_scalar_times(times)?;
-        let output = self.add_anim_vec4(values);
-        push_animation_channel(
-            channels,
-            samplers,
-            input,
-            node,
-            TrsPath::Rotation.as_str(),
-            output,
-        );
+
+        let mut json_channels = Vec::with_capacity(animation.channels.len());
+        let mut json_samplers = Vec::with_capacity(animation.channels.len());
+
+        for channel in animation.channels {
+            let output_accessor = match &channel.target {
+                AnimationTarget::Translation(v) | AnimationTarget::Scale(v) => {
+                    self.add_vec3(v, None)
+                }
+                AnimationTarget::Rotation(v) => self.add_vec4(v, None),
+                AnimationTarget::Weights(v) => self.add_scalar_f32(v),
+            };
+            let sampler_idx = json_samplers.len();
+            json_samplers.push(Json::Obj(vec![
+                ("input", Json::UInt(channel.times.accessor as u64)),
+                ("output", Json::UInt(output_accessor as u64)),
+                (
+                    "interpolation",
+                    Json::Str(channel.interpolation.as_str().to_string()),
+                ),
+            ]));
+            json_channels.push(Json::Obj(vec![
+                ("sampler", Json::UInt(sampler_idx as u64)),
+                (
+                    "target",
+                    Json::Obj(vec![
+                        ("node", Json::UInt(channel.node.0 as u64)),
+                        ("path", Json::Str(channel.target.path_str().to_string())),
+                    ]),
+                ),
+            ]));
+        }
+
+        let mut fields = Vec::new();
+        if let Some(name) = animation.name {
+            fields.push(("name", Json::Str(name)));
+        }
+        fields.push(("channels", Json::Arr(json_channels)));
+        fields.push(("samplers", Json::Arr(json_samplers)));
+        self.animations.push(Json::Obj(fields));
         Ok(())
     }
 
-    /// Append an exact-time quaternion `CUBICSPLINE` track targeting a TRS node.
-    ///
-    /// `values` uses the glTF triplet layout
-    /// `[in tangent, value, out tangent]` for every input time. Tangents must
-    /// be finite; the center value of every triplet must be a unit quaternion.
-    pub fn push_rotation_cubic_spline_channel(
-        &mut self,
-        channels: &mut Vec<Json>,
-        samplers: &mut Vec<Json>,
-        node: usize,
-        times: &[f32],
-        values: &[[f32; 4]],
-    ) -> Result<(), GltfError> {
-        self.validate_animation_track(node, times, times.len())?;
-        let expected = times
-            .len()
-            .checked_mul(3)
-            .ok_or(GltfError::AttributeLength {
-                attribute: "CUBICSPLINE animation output",
-                expected: usize::MAX,
-                actual: values.len(),
-            })?;
-        if values.len() != expected {
-            return Err(GltfError::AttributeLength {
-                attribute: "CUBICSPLINE animation output",
-                expected,
-                actual: values.len(),
-            });
-        }
-        for (index, value) in values.iter().enumerate() {
-            if index % 3 == 1 {
-                validate_quaternion(value)?;
-            } else if value.iter().any(|component| !component.is_finite()) {
-                return Err(GltfError::NonFinite("rotation tangent"));
-            }
-        }
-        let input = self.try_add_scalar_times(times)?;
-        let output = self.add_anim_vec4(values);
-        let sampler = samplers.len();
-        samplers.push(Json::Obj(vec![
-            ("input", Json::UInt(input as u64)),
-            ("output", Json::UInt(output as u64)),
-            ("interpolation", Json::Str("CUBICSPLINE".to_string())),
-        ]));
-        channels.push(Json::Obj(vec![
-            ("sampler", Json::UInt(sampler as u64)),
-            (
-                "target",
-                Json::Obj(vec![
-                    ("node", Json::UInt(node as u64)),
-                    ("path", Json::Str("rotation".to_string())),
-                ]),
-            ),
-        ]));
-        Ok(())
-    }
-
-    fn push_vec3_channel(
-        &mut self,
-        channels: &mut Vec<Json>,
-        samplers: &mut Vec<Json>,
-        node: usize,
-        times: &[f32],
-        values: &[[f32; 3]],
-        path: TrsPath,
-    ) -> Result<(), GltfError> {
-        self.validate_animation_track(node, times, values.len())?;
-        let value_name = path.as_str();
-        for value in values {
-            validate_finite_vec3(value, value_name)?;
-        }
-        let input = self.try_add_scalar_times(times)?;
-        let output = self.add_anim_vec3(values);
-        push_animation_channel(channels, samplers, input, node, path.as_str(), output);
-        Ok(())
-    }
-
-    fn validate_animation_track(
-        &self,
-        node: usize,
-        times: &[f32],
-        value_count: usize,
-    ) -> Result<(), GltfError> {
+    fn validate_channel(&self, channel: &AnimationChannel) -> Result<(), GltfError> {
         let node_data = self
             .nodes
-            .get(node)
-            .ok_or(GltfError::NodeOutOfBounds(node))?;
-        if node_data
-            .matrix
-            .is_some_and(|matrix| matrix != IDENTITY_MATRIX)
-        {
-            return Err(GltfError::AnimatedNodeHasMatrix(node));
+            .get(channel.node.0)
+            .ok_or(GltfError::InvalidHandle {
+                kind: "node",
+                index: channel.node.0,
+            })?;
+        if let NodeTransform::Matrix(matrix) = node_data.transform {
+            if matrix != IDENTITY_MATRIX {
+                return Err(GltfError::AnimatedNodeHasMatrix(channel.node.0));
+            }
         }
-        validate_times(times)?;
-        if value_count != times.len() {
-            return Err(GltfError::AttributeLength {
-                attribute: "animation output",
-                expected: times.len(),
-                actual: value_count,
+        if !self
+            .times_accessors
+            .contains(&(channel.times.accessor, channel.times.count))
+        {
+            return Err(GltfError::InvalidHandle {
+                kind: "times",
+                index: channel.times.accessor,
             });
+        }
+        let mult = if channel.interpolation == Interpolation::CubicSpline {
+            3usize
+        } else {
+            1usize
+        };
+        let expected = channel
+            .times
+            .count
+            .checked_mul(mult)
+            .ok_or(GltfError::AttributeLength {
+                attribute: "animation output",
+                expected: usize::MAX,
+                actual: 0,
+            })?;
+
+        match &channel.target {
+            AnimationTarget::Translation(values) | AnimationTarget::Scale(values) => {
+                if values.len() != expected {
+                    return Err(GltfError::AttributeLength {
+                        attribute: channel.target.path_str(),
+                        expected,
+                        actual: values.len(),
+                    });
+                }
+                for value in values {
+                    validate_finite_vec3(value, channel.target.path_str())?;
+                }
+            }
+            AnimationTarget::Rotation(values) => {
+                if values.len() != expected {
+                    return Err(GltfError::AttributeLength {
+                        attribute: "rotation",
+                        expected,
+                        actual: values.len(),
+                    });
+                }
+                if channel.interpolation == Interpolation::CubicSpline {
+                    for (index, value) in values.iter().enumerate() {
+                        if index % 3 == 1 {
+                            validate_quaternion(value)?;
+                        } else if value.iter().any(|c| !c.is_finite()) {
+                            return Err(GltfError::NonFinite("rotation tangent"));
+                        }
+                    }
+                } else {
+                    for value in values {
+                        validate_quaternion(value)?;
+                    }
+                }
+            }
+            AnimationTarget::Weights(values) => {
+                let target_count = node_data
+                    .mesh
+                    .and_then(|m| self.mesh_morph_targets.get(m.0).copied())
+                    .unwrap_or(0);
+                if target_count == 0 {
+                    return Err(GltfError::AttributeLength {
+                        attribute: "weights",
+                        expected: 0,
+                        actual: values.len(),
+                    });
+                }
+                let expected_weights =
+                    expected
+                        .checked_mul(target_count)
+                        .ok_or(GltfError::AttributeLength {
+                            attribute: "weights",
+                            expected: usize::MAX,
+                            actual: values.len(),
+                        })?;
+                if values.len() != expected_weights {
+                    return Err(GltfError::AttributeLength {
+                        attribute: "weights",
+                        expected: expected_weights,
+                        actual: values.len(),
+                    });
+                }
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(GltfError::NonFinite("weights"));
+                }
+            }
         }
         Ok(())
     }
@@ -207,34 +263,4 @@ pub(super) fn validate_quaternion(value: &[f32; 4]) -> Result<(), GltfError> {
         return Err(GltfError::NonUnitQuaternion);
     }
     Ok(())
-}
-
-/// Append one LINEAR animation sampler (over `input`/`output` accessor
-/// indices) and its channel (targeting `node`'s `path` property), keeping the
-/// new sampler's index in `samplers` in agreement with the channel that
-/// references it.
-pub fn push_animation_channel(
-    channels: &mut Vec<Json>,
-    samplers: &mut Vec<Json>,
-    input: usize,
-    node: usize,
-    path: &'static str,
-    output: usize,
-) {
-    let sidx = samplers.len();
-    samplers.push(Json::Obj(vec![
-        ("input", Json::UInt(input as u64)),
-        ("output", Json::UInt(output as u64)),
-        ("interpolation", Json::Str("LINEAR".to_string())),
-    ]));
-    channels.push(Json::Obj(vec![
-        ("sampler", Json::UInt(sidx as u64)),
-        (
-            "target",
-            Json::Obj(vec![
-                ("node", Json::UInt(node as u64)),
-                ("path", Json::Str(path.to_string())),
-            ]),
-        ),
-    ]));
 }

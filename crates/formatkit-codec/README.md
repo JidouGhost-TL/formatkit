@@ -1,7 +1,7 @@
 # formatkit-codec
 
-Reusable bounded compression, audio, and image codecs with exact consumed-byte
-reporting (`DecodeOutcome`) and no platform catalog or container envelope policy.
+Reusable bounded compression codecs with exact consumed-byte reporting
+(`DecodeOutcome`) and no platform catalog or container envelope policy.
 
 ## Compression & LZSS primitives
 
@@ -32,21 +32,6 @@ exact consumed extents and `max_output` checks before allocation:
   16-bit little-endian (`0x82`) delta filters.
 - `bit_unpack` — widen packed 1/2/4/8-bit units to 1..=32 bits with a
   conditional offset.
-
-## Audio & music codecs
-
-- `ima_adpcm` — stateful IMA/DVI 4-bit ADPCM mono/interleaved decoding and encoding.
-- `smf` — Standard MIDI File (format 0/1/2) reader, writer, and VLQ helpers.
-- `sf2` — SoundFont 2.04 (`.sf2`) RIFF `sfbk` soundbank writer and structural validator.
-
-## Image codecs
-
-- `png` — PNG decoding and RGBA encoding (`encode_rgba_png` stored blocks or
-  `encode_rgba_png_with` DEFLATE-compressed with adaptive scanline filters).
-- `pcx` — PCX decoding and indexed/RGBA encoding.
-- `tga` — TGA decoding and indexed/RGBA encoding.
-- `dds` — DirectDraw Surface decoding, encoding, and rect patching (gated behind
-  the default `dds` feature, which depends on `formatkit-pixel`).
 
 ## License
 

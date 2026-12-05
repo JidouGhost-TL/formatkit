@@ -1,5 +1,7 @@
 //! Source topology, evidence contracts, and executable providers for indexed namespaces.
 
+#![allow(deprecated)]
+
 use crate::prelude::*;
 
 use core::fmt;

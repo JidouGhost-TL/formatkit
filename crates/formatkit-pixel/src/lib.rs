@@ -1,7 +1,7 @@
 //! Container-independent palette, packed-pixel, tile, swizzle, and block-codec mechanics.
 //!
 //! # Modules
-//! - [`atlas`]: RGBA cropping, blitting, and grid atlas composition.
+//! - [`atlas`]: RGBA views, cropping, blitting, and grid atlas composition.
 //! - [`chunky`]: Chunky 8×8 tiled surface packing and unpacking (arbitrary bpp and 4bpp).
 //! - [`dxt`]: S3TC / DXT1–DXT5 block decoding and arbitrary channel-mask pixel packing/unpacking.
 //! - [`glyph`]: 1bpp, 2bpp, and 4bpp packed glyph row unpacking and packing.
@@ -11,9 +11,10 @@
 //! - [`tilemap`]: 16-bit text tilemap entries, 32×32 screen-block entry order, and 8×8
 //!   indexed tile-to-RGBA blitting with palette base, flips, and index-0 transparency.
 //!
-//! Crate-root items provide allocation-free 4bpp/8bpp index packing, 16-bit color-word
-//! conversions (`RGB565`, `BGR555`, `RGBA5551`, `RGBA4444`, `RGB444`), and explicit
-//! [`NibbleOrder`], [`BitOrder`], and [`IndexPolicy`] controls.
+//! Crate-root items provide allocation-free packed-index helpers ([`PackedDepth`]),
+//! unified 2D surface tiling ([`TileLayout`]), canonical MSB-to-LSB 16-bit color-word
+//! conversion ([`Pixel16Format`] + [`ChannelRounding`]), and explicit [`NibbleOrder`],
+//! [`BitOrder`], and [`IndexPolicy`] controls.
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -71,9 +72,14 @@ mod collections {
 
 use crate::prelude::*;
 
-/// RGBA image cropping, blitting, and grid atlas composition.
+pub use formatkit_core::BitOrder;
+
+/// RGBA image views, cropping, blitting, and grid atlas composition.
 pub mod atlas;
-pub use atlas::{blit_rgba, compose_grid_atlas, crop_rgba, GridAtlasLayout};
+pub use atlas::{
+    blit_rgba, compose_grid_atlas, crop_rgba, BlitOptions, GridAtlasLayout, Rect, RgbaView,
+    RgbaViewMut,
+};
 
 /// Chunky 8×8 tiled surface packing and unpacking.
 #[doc(alias = "tile")]
@@ -86,7 +92,7 @@ pub use chunky::{
 /// S3TC / DXT1–DXT5 block decoding and arbitrary channel-mask decoding/encoding.
 pub mod dxt;
 pub use dxt::{
-    decode_dxt, decode_masked, encode_masked, is_contiguous, rgb565_to_rgba, ChannelMasks,
+    decode_dxt, decode_dxt_into, decode_masked, encode_masked, is_contiguous, ChannelMasks,
     DxtFormat,
 };
 
@@ -101,7 +107,10 @@ pub use glyph::{
 #[doc(alias = "z-order")]
 #[doc(alias = "swizzle")]
 pub mod morton;
-pub use morton::{morton_coords, morton_index, swizzle_morton, unswizzle_morton, MortonAxisOrder};
+pub use morton::{
+    morton_coords, morton_index, swizzle_morton, swizzle_morton_into, unswizzle_morton,
+    unswizzle_morton_into, MortonAxisOrder,
+};
 
 /// Palette generation, nearest-color lookup, RGBA quantization, swatch grids, and `.act` tables.
 pub mod palette;
@@ -116,7 +125,7 @@ pub use palette::{
 #[doc(alias = "tile")]
 #[doc(alias = "chr")]
 pub mod planar;
-pub use planar::{pack_planar_tile_8x8_into, unpack_planar_tile_8x8_into};
+pub use planar::{pack_planar_tile_8x8_into, unpack_planar_tile_8x8_into, PlanarPlanes};
 
 /// Text tilemap entries, 32×32 screen-block entry order, and 8×8 indexed tile blitting.
 #[doc(alias = "screen block")]
@@ -127,17 +136,8 @@ pub use tilemap::{
     ScreenBlockLayout, TextTilemapEntry,
 };
 
-/// Bits per palette index in a CLUT (paletted) image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexBits {
-    /// 4-bit indices, two per byte, packed low-nibble-first.
-    Four,
-    /// 8-bit indices, one per byte.
-    Eight,
-}
-
 /// Pixel ordering within a byte for 4-bit packed palette indices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NibbleOrder {
     /// Low nibble (`b & 0x0F`) is the first (left) pixel; high nibble (`b >> 4`) is the second.
     /// Common in little-endian 4bpp packed pixel and bitmap layouts.
@@ -147,25 +147,85 @@ pub enum NibbleOrder {
     HighFirst,
 }
 
-/// Bit ordering within a byte for 1bpp and 2bpp packed pixel rows/glyphs.
+/// Packed palette-index bit depth and sub-byte ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BitOrder {
-    /// Least-significant bit(s) hold the first (leftmost) pixel.
-    LsbFirst,
-    /// Most-significant bit(s) hold the first (leftmost) pixel.
-    MsbFirst,
+pub enum PackedDepth {
+    /// 1 bit per pixel (8 pixels per byte).
+    Bpp1(BitOrder),
+    /// 2 bits per pixel (4 pixels per byte).
+    Bpp2(BitOrder),
+    /// 4 bits per pixel (2 pixels per byte).
+    Bpp4(NibbleOrder),
+    /// 8 bits per pixel (1 pixel per byte).
+    Bpp8,
 }
 
-/// Out-of-range index handling when packing 4-bit palette indices.
+impl PackedDepth {
+    /// Number of packed bytes required for `pixel_count` pixels.
+    #[must_use]
+    pub const fn packed_len(self, pixel_count: usize) -> usize {
+        match self {
+            Self::Bpp1(_) => pixel_count.div_ceil(8),
+            Self::Bpp2(_) => pixel_count.div_ceil(4),
+            Self::Bpp4(_) => pixel_count.div_ceil(2),
+            Self::Bpp8 => pixel_count,
+        }
+    }
+
+    /// Unpack packed palette indices into `out` (one byte per pixel) without allocation.
+    pub fn unpack_into(self, packed: &[u8], out: &mut [u8]) -> Result<(), PackError> {
+        match self {
+            Self::Bpp1(order) => unpack_1bpp_into(packed, order, out),
+            Self::Bpp2(order) => unpack_2bpp_into(packed, order, out),
+            Self::Bpp4(order) => unpack_4bpp_into(packed, order, out),
+            Self::Bpp8 => {
+                if packed.len() < out.len() {
+                    return Err(PackError::LengthMismatch {
+                        expected: out.len(),
+                        actual: packed.len(),
+                    });
+                }
+                out.copy_from_slice(&packed[..out.len()]);
+                Ok(())
+            }
+        }
+    }
+
+    /// Pack unpacked palette indices into `out` without allocation.
+    pub fn pack_into(
+        self,
+        indices: &[u8],
+        policy: IndexPolicy,
+        out: &mut [u8],
+    ) -> Result<(), PackError> {
+        match self {
+            Self::Bpp1(order) => pack_1bpp_into(indices, order, policy, out),
+            Self::Bpp2(order) => pack_2bpp_into(indices, order, policy, out),
+            Self::Bpp4(order) => pack_4bpp_into(indices, order, policy, out),
+            Self::Bpp8 => {
+                if out.len() != indices.len() {
+                    return Err(PackError::LengthMismatch {
+                        expected: indices.len(),
+                        actual: out.len(),
+                    });
+                }
+                out.copy_from_slice(indices);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Out-of-range index handling when packing sub-byte palette indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexPolicy {
-    /// Mask each index to the low 4 bits (`v & 0x0F`).
+    /// Mask each index to the target bit width.
     Mask,
-    /// Return [`PackError::IndexOutOfRange`] if any index exceeds `15`.
+    /// Return [`PackError::IndexOutOfRange`] if any index exceeds the target bit width.
     Reject,
 }
 
-/// Error returned by allocation-free packed-index decode/encode helpers.
+/// Error returned by allocation-free pixel, tile, and palette helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackError {
     /// Output or input slice length did not match the required length.
@@ -181,11 +241,6 @@ pub enum PackError {
         index: usize,
         /// Out-of-range index value.
         value: u8,
-    },
-    /// A planar tile bitplane count is not supported.
-    UnsupportedPlanes {
-        /// Unsupported bitplane count.
-        planes: u8,
     },
     /// A layout parameter (dimension, stride, or scale) was invalid or overflowed.
     InvalidLayout {
@@ -213,9 +268,6 @@ impl core::fmt::Display for PackError {
             Self::IndexOutOfRange { index, value } => {
                 write!(f, "palette index out of range at pixel {index}: {value}")
             }
-            Self::UnsupportedPlanes { planes } => {
-                write!(f, "unsupported planar tile bitplane count: {planes}")
-            }
             Self::InvalidLayout { reason } => {
                 write!(f, "invalid pixel layout: {reason}")
             }
@@ -230,6 +282,258 @@ impl core::fmt::Display for PackError {
 }
 
 impl core::error::Error for PackError {}
+
+impl From<PackError> for formatkit_core::Error {
+    fn from(err: PackError) -> Self {
+        match err {
+            PackError::LengthMismatch { .. } => Self::Malformed(err.to_string()),
+            PackError::IndexOutOfRange { value, .. } => Self::InvalidField {
+                what: "palette index",
+                value: u64::from(value),
+            },
+            PackError::InvalidLayout { reason } => Self::Malformed(reason.into()),
+            PackError::LimitExceeded { requested, limit } => Self::ResourceLimit {
+                resource: "pixel buffer",
+                requested: requested as u64,
+                limit: limit as u64,
+            },
+        }
+    }
+}
+
+/// 2D surface tile/swizzle layout for [`untile_surface_into`] and [`tile_surface_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileLayout {
+    /// Row-major linear storage (direct copy).
+    Linear,
+    /// Row-major 8×8 chunky tiles.
+    Chunky8x8,
+    /// Row-major 8×8 interleaved-row planar tiles (`bytes_per_pixel` must be `1`,
+    /// producing unpacked palette indices in `out`).
+    Planar8x8 {
+        /// Number of bitplanes per 8×8 tile.
+        planes: PlanarPlanes,
+        /// Bit ordering within each plane byte.
+        bit_order: BitOrder,
+    },
+    /// Morton (Z-order) swizzled surface.
+    Morton(MortonAxisOrder),
+}
+
+/// Untile a 2D surface stored in `layout` into row-major linear pixel order in `out`.
+pub fn untile_surface_into(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    layout: TileLayout,
+    out: &mut [u8],
+) -> Result<(), PackError> {
+    match layout {
+        TileLayout::Linear => {
+            if bytes_per_pixel == 0 || width == 0 || height == 0 {
+                return Err(PackError::InvalidLayout {
+                    reason: "surface dimensions and bytes_per_pixel must be non-zero",
+                });
+            }
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(bytes_per_pixel))
+                .ok_or(PackError::InvalidLayout {
+                    reason: "linear surface byte length overflow",
+                })?;
+            if src.len() != expected {
+                return Err(PackError::LengthMismatch {
+                    expected,
+                    actual: src.len(),
+                });
+            }
+            if out.len() != expected {
+                return Err(PackError::LengthMismatch {
+                    expected,
+                    actual: out.len(),
+                });
+            }
+            out.copy_from_slice(src);
+            Ok(())
+        }
+        TileLayout::Chunky8x8 => untile_chunky_8x8_into(src, width, height, bytes_per_pixel, out),
+        TileLayout::Planar8x8 { planes, bit_order } => {
+            if bytes_per_pixel != 1 {
+                return Err(PackError::InvalidLayout {
+                    reason: "planar 8x8 surfaces require bytes_per_pixel == 1",
+                });
+            }
+            if width == 0 || height == 0 || !width.is_multiple_of(8) {
+                return Err(PackError::InvalidLayout {
+                    reason: "planar 8x8 width must be a non-zero multiple of 8 and height non-zero",
+                });
+            }
+            let w = width as usize;
+            let h = height as usize;
+            let tiles_x = w / 8;
+            let tiles_y = h.div_ceil(8);
+            let tile_bytes = planes.tile_bytes();
+            let tiled_len = tiles_x
+                .checked_mul(tiles_y)
+                .and_then(|t| t.checked_mul(tile_bytes))
+                .ok_or(PackError::InvalidLayout {
+                    reason: "planar 8x8 tiled buffer length overflow",
+                })?;
+            let linear_len = w.checked_mul(h).ok_or(PackError::InvalidLayout {
+                reason: "planar 8x8 linear buffer length overflow",
+            })?;
+            if src.len() != tiled_len {
+                return Err(PackError::LengthMismatch {
+                    expected: tiled_len,
+                    actual: src.len(),
+                });
+            }
+            if out.len() != linear_len {
+                return Err(PackError::LengthMismatch {
+                    expected: linear_len,
+                    actual: out.len(),
+                });
+            }
+            let mut tile_buf = [0u8; 64];
+            for ty in 0..tiles_y {
+                let base_y = ty * 8;
+                let rows_in_tile = (h - base_y).min(8);
+                for tx in 0..tiles_x {
+                    let tile_off = (ty * tiles_x + tx) * tile_bytes;
+                    unpack_planar_tile_8x8_into(
+                        &src[tile_off..tile_off + tile_bytes],
+                        planes,
+                        bit_order,
+                        &mut tile_buf,
+                    )?;
+                    let dst_x = tx * 8;
+                    for r in 0..rows_in_tile {
+                        let dst_off = (base_y + r) * w + dst_x;
+                        out[dst_off..dst_off + 8].copy_from_slice(&tile_buf[r * 8..(r + 1) * 8]);
+                    }
+                }
+            }
+            Ok(())
+        }
+        TileLayout::Morton(order) => {
+            unswizzle_morton_into(src, width, height, bytes_per_pixel, order, out)
+        }
+    }
+}
+
+/// Tile a row-major linear 2D surface into `layout` in `out`.
+///
+/// For [`TileLayout::Planar8x8`], `bytes_per_pixel` must be `1` and out-of-range
+/// palette indices are rejected via [`PackError::IndexOutOfRange`].
+pub fn tile_surface_into(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    layout: TileLayout,
+    out: &mut [u8],
+) -> Result<(), PackError> {
+    match layout {
+        TileLayout::Linear => {
+            if bytes_per_pixel == 0 || width == 0 || height == 0 {
+                return Err(PackError::InvalidLayout {
+                    reason: "surface dimensions and bytes_per_pixel must be non-zero",
+                });
+            }
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(bytes_per_pixel))
+                .ok_or(PackError::InvalidLayout {
+                    reason: "linear surface byte length overflow",
+                })?;
+            if src.len() != expected {
+                return Err(PackError::LengthMismatch {
+                    expected,
+                    actual: src.len(),
+                });
+            }
+            if out.len() != expected {
+                return Err(PackError::LengthMismatch {
+                    expected,
+                    actual: out.len(),
+                });
+            }
+            out.copy_from_slice(src);
+            Ok(())
+        }
+        TileLayout::Chunky8x8 => tile_chunky_8x8_into(src, width, height, bytes_per_pixel, out),
+        TileLayout::Planar8x8 { planes, bit_order } => {
+            if bytes_per_pixel != 1 {
+                return Err(PackError::InvalidLayout {
+                    reason: "planar 8x8 surfaces require bytes_per_pixel == 1",
+                });
+            }
+            if width == 0 || height == 0 || !width.is_multiple_of(8) {
+                return Err(PackError::InvalidLayout {
+                    reason: "planar 8x8 width must be a non-zero multiple of 8 and height non-zero",
+                });
+            }
+            let w = width as usize;
+            let h = height as usize;
+            let tiles_x = w / 8;
+            let tiles_y = h.div_ceil(8);
+            let tile_bytes = planes.tile_bytes();
+            let tiled_len = tiles_x
+                .checked_mul(tiles_y)
+                .and_then(|t| t.checked_mul(tile_bytes))
+                .ok_or(PackError::InvalidLayout {
+                    reason: "planar 8x8 tiled buffer length overflow",
+                })?;
+            let linear_len = w.checked_mul(h).ok_or(PackError::InvalidLayout {
+                reason: "planar 8x8 linear buffer length overflow",
+            })?;
+            if src.len() != linear_len {
+                return Err(PackError::LengthMismatch {
+                    expected: linear_len,
+                    actual: src.len(),
+                });
+            }
+            if out.len() != tiled_len {
+                return Err(PackError::LengthMismatch {
+                    expected: tiled_len,
+                    actual: out.len(),
+                });
+            }
+            let max_index = planes.max_index();
+            for (index, &value) in src.iter().enumerate() {
+                if value > max_index {
+                    return Err(PackError::IndexOutOfRange { index, value });
+                }
+            }
+            let mut tile_buf = [0u8; 64];
+            for ty in 0..tiles_y {
+                let base_y = ty * 8;
+                let rows_in_tile = (h - base_y).min(8);
+                for tx in 0..tiles_x {
+                    tile_buf.fill(0);
+                    let src_x = tx * 8;
+                    for r in 0..rows_in_tile {
+                        let src_off = (base_y + r) * w + src_x;
+                        tile_buf[r * 8..(r + 1) * 8].copy_from_slice(&src[src_off..src_off + 8]);
+                    }
+                    let tile_off = (ty * tiles_x + tx) * tile_bytes;
+                    pack_planar_tile_8x8_into(
+                        &tile_buf,
+                        planes,
+                        bit_order,
+                        IndexPolicy::Reject,
+                        &mut out[tile_off..tile_off + tile_bytes],
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        TileLayout::Morton(order) => {
+            swizzle_morton_into(src, width, height, bytes_per_pixel, order, out)
+        }
+    }
+}
 
 /// Unpack 4-bit palette indices directly into a caller-supplied output slice without allocation.
 ///
@@ -480,84 +784,8 @@ pub fn apply_palette<E>(
     Ok(())
 }
 
-/// Unpack packed CLUT indices into one `u16` palette index per pixel, truncated
-/// to `count` pixels.
-///
-/// 4-bit indices are packed **low-nibble-first**: the low nibble of each byte is
-/// the left pixel. Any pixels a short `data` buffer can't supply are simply
-/// absent from the (then shorter-than-`count`) result — the caller is expected
-/// to have validated that `data` covers `count` pixels for this depth.
-pub fn expand_indices(data: &[u8], bits: IndexBits, count: usize) -> Vec<u16> {
-    // Pre-allocate to what the data can actually yield, capped by `count`, so a
-    // caller passing a huge `count` with a tiny buffer can't drive a giant
-    // allocation (the container layer bounds-checks too, but the primitive is
-    // safe on its own).
-    let producible = match bits {
-        IndexBits::Four => data.len().saturating_mul(2),
-        IndexBits::Eight => data.len(),
-    };
-    let mut out = Vec::with_capacity(count.min(producible));
-    match bits {
-        IndexBits::Four => {
-            for &b in data {
-                if out.len() == count {
-                    break;
-                }
-                out.push((b & 0x0f) as u16); // low nibble = left pixel
-                if out.len() < count {
-                    out.push((b >> 4) as u16);
-                }
-            }
-        }
-        IndexBits::Eight => {
-            for &b in data.iter().take(count) {
-                out.push(b as u16);
-            }
-        }
-    }
-    out
-}
-
-/// Expand a 16-bit RGBA5650 texel to RGBA8888.
-///
-/// Packed channel order: red in the low 5 bits, then 6-bit green, then 5-bit blue; no
-/// alpha channel (always opaque). Each channel is bit-replicated to 8 bits.
-pub fn rgba5650_to_rgba(c: u16) -> [u8; 4] {
-    let e5 = |v: u16| (((v << 3) | (v >> 2)) & 0xff) as u8;
-    let e6 = |v: u16| (((v << 2) | (v >> 4)) & 0xff) as u8;
-    [e5(c & 0x1f), e6((c >> 5) & 0x3f), e5((c >> 11) & 0x1f), 255]
-}
-
-/// Expand a 16-bit RGBA5551 texel to RGBA8888.
-///
-/// Packed channel order: 5-bit red/green/blue in the low bits, then a 1-bit alpha in
-/// the top bit (`0` fully transparent, `1` fully opaque). RGB bit-replicated.
-pub fn rgba5551_to_rgba(c: u16) -> [u8; 4] {
-    let e5 = |v: u16| (((v << 3) | (v >> 2)) & 0xff) as u8;
-    [
-        e5(c & 0x1f),
-        e5((c >> 5) & 0x1f),
-        e5((c >> 10) & 0x1f),
-        if (c >> 15) & 1 == 1 { 255 } else { 0 },
-    ]
-}
-
-/// Expand a 16-bit RGBA4444 texel to RGBA8888.
-///
-/// Packed channel order: 4 bits each of red, green, blue, alpha, red in the low nibble.
-/// Each nibble is replicated to 8 bits (`v * 0x11`).
-pub fn rgba4444_to_rgba(c: u16) -> [u8; 4] {
-    let nib = |v: u16| (((v << 4) | v) & 0xff) as u8;
-    [
-        nib(c & 0xf),
-        nib((c >> 4) & 0xf),
-        nib((c >> 8) & 0xf),
-        nib((c >> 12) & 0xf),
-    ]
-}
-
-/// Alpha derivation policy for 15-bit BGR555 color words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Alpha derivation policy for 15-bit `555` color words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alpha555Policy {
     /// Every pixel is fully opaque (`0xFF`).
     Opaque,
@@ -567,237 +795,38 @@ pub enum Alpha555Policy {
     TopBitAlpha,
 }
 
-/// Pack 8-bit RGB channels into a 15-bit BGR555 word (bit 15 cleared).
-///
-/// Packed channel order: 5-bit red in bits `0..5`, 5-bit green in bits `5..10`,
-/// and 5-bit blue in bits `10..15`. Each channel is quantized via `c >> 3`.
-#[inline]
-pub fn rgb8_to_bgr555(r: u8, g: u8, b: u8) -> u16 {
-    u16::from(r >> 3) | (u16::from(g >> 3) << 5) | (u16::from(b >> 3) << 10)
+/// Quantization rounding mode when encoding 8-bit channels into narrower bit widths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChannelRounding {
+    /// Drop low bits (`v >> (8 - bits)`).
+    #[default]
+    Truncate,
+    /// Round to the nearest representable `bits`-bit value.
+    Nearest,
 }
 
-/// Pack an RGBA8888 pixel into a 16-bit BGR555 word using the given [`Alpha555Policy`].
-///
-/// - [`Alpha555Policy::Opaque`]: leaves bit 15 cleared (`0`).
-/// - [`Alpha555Policy::TopBitAlpha`]: sets bit 15 (`0x8000`) when `rgba[3] >= 0x80`.
-/// - [`Alpha555Policy::ZeroIsTransparent`]: returns `0x0000` when `rgba[3] < 0x80`;
-///   otherwise packs RGB with bit 15 cleared.
 #[inline]
-pub fn rgba8_to_bgr555(rgba: [u8; 4], alpha: Alpha555Policy) -> u16 {
-    let rgb = rgb8_to_bgr555(rgba[0], rgba[1], rgba[2]);
-    match alpha {
-        Alpha555Policy::Opaque => rgb,
-        Alpha555Policy::TopBitAlpha => {
-            if rgba[3] >= 0x80 {
-                rgb | 0x8000
-            } else {
-                rgb
-            }
-        }
-        Alpha555Policy::ZeroIsTransparent => {
-            if rgba[3] < 0x80 {
-                0
-            } else {
-                rgb
-            }
-        }
+const fn quantize5(v: u8, rounding: ChannelRounding) -> u16 {
+    match rounding {
+        ChannelRounding::Truncate => (v >> 3) as u16,
+        ChannelRounding::Nearest => (((v as u16) * 31) + 127) / 255,
     }
 }
 
-/// Expand a 16-bit BGR555 word to RGBA8888 using the given [`Alpha555Policy`].
-///
-/// Packed channel order: 5-bit red in bits `0..5`, 5-bit green in bits `5..10`,
-/// 5-bit blue in bits `10..15`, and optional alpha/flag bit in bit `15`.
-/// Each 5-bit channel is bit-replicated to 8 bits.
-pub fn bgr555_to_rgba(c: u16, alpha: Alpha555Policy) -> [u8; 4] {
-    let e5 = |v: u16| (((v << 3) | (v >> 2)) & 0xff) as u8;
-    let a = match alpha {
-        Alpha555Policy::Opaque => 255,
-        Alpha555Policy::ZeroIsTransparent => {
-            if c == 0 {
-                0
-            } else {
-                255
-            }
-        }
-        Alpha555Policy::TopBitAlpha => {
-            if (c & 0x8000) != 0 {
-                255
-            } else {
-                0
-            }
-        }
-    };
-    [e5(c & 0x1f), e5((c >> 5) & 0x1f), e5((c >> 10) & 0x1f), a]
-}
-
-/// Decode little-endian 16-bit BGR555 words into a caller-supplied RGBA8888 byte buffer.
-///
-/// `bytes.len()` must be even, and `out.len()` must equal `(bytes.len() / 2) * 4`.
-pub fn bgr555_le_words_to_rgba(
-    bytes: &[u8],
-    alpha: Alpha555Policy,
-    out: &mut [u8],
-) -> Result<(), PackError> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err(PackError::LengthMismatch {
-            expected: bytes.len() + 1,
-            actual: bytes.len(),
-        });
-    }
-    let expected_out = (bytes.len() / 2).saturating_mul(4);
-    if out.len() != expected_out {
-        return Err(PackError::LengthMismatch {
-            expected: expected_out,
-            actual: out.len(),
-        });
-    }
-    for (src, dst) in bytes.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
-        let word = u16::from_le_bytes([src[0], src[1]]);
-        dst.copy_from_slice(&bgr555_to_rgba(word, alpha));
-    }
-    Ok(())
-}
-
-/// Expand a 12-bit RGB444 word (`0x0RGB`) to opaque RGBA8888.
-///
-/// Packed channel order: 4-bit red in bits `8..12`, 4-bit green in bits `4..8`,
-/// 4-bit blue in bits `0..4`. Each nibble is replicated to 8 bits (`v * 0x11`).
-pub fn rgb444_to_rgba(c: u16) -> [u8; 4] {
-    let nib = |v: u16| (((v << 4) | v) & 0xff) as u8;
-    [nib((c >> 8) & 0xf), nib((c >> 4) & 0xf), nib(c & 0xf), 0xff]
-}
-
-/// Expand a 12-bit BGR444 word (`0x0BGR`) to opaque RGBA8888.
-///
-/// Packed channel order: 4-bit red in bits `0..4`, 4-bit green in bits `4..8`,
-/// 4-bit blue in bits `8..12`. Each nibble is replicated to 8 bits (`v * 0x11`).
-pub fn bgr444_to_rgba(c: u16) -> [u8; 4] {
-    let nib = |v: u16| (((v << 4) | v) & 0xff) as u8;
-    [nib(c & 0xf), nib((c >> 4) & 0xf), nib((c >> 8) & 0xf), 0xff]
-}
-
-/// Pack an RGBA8888 pixel into a 16-bit RGB565 word (`0bRRRRR_GGGGGG_BBBBB`).
-///
-/// Inverse of [`rgb565_to_rgba`]: red occupies the high 5 bits, green occupies
-/// the middle 6 bits, and blue occupies the low 5 bits. Alpha is ignored.
 #[inline]
-pub fn rgba8_to_rgb565(rgba: [u8; 4]) -> u16 {
-    (u16::from(rgba[0] >> 3) << 11) | (u16::from(rgba[1] >> 2) << 5) | u16::from(rgba[2] >> 3)
-}
-
-/// Pack an RGBA8888 pixel into a 16-bit RGBA5650 word (`0bBBBBB_GGGGGG_RRRRR`).
-///
-/// Inverse of [`rgba5650_to_rgba`]: red occupies the low 5 bits, green occupies
-/// the middle 6 bits, and blue occupies the high 5 bits. Alpha is ignored.
-#[inline]
-pub fn rgba8_to_rgba5650(rgba: [u8; 4]) -> u16 {
-    u16::from(rgba[0] >> 3) | (u16::from(rgba[1] >> 2) << 5) | (u16::from(rgba[2] >> 3) << 11)
-}
-
-/// Pack an RGBA8888 pixel into a 16-bit RGBA5551 word.
-///
-/// Inverse of [`rgba5551_to_rgba`]: 5-bit red/green/blue in bits `0..15`, and
-/// 1-bit alpha in bit `15` (`1` when `rgba[3] >= 0x80`, else `0`).
-#[inline]
-pub fn rgba8_to_rgba5551(rgba: [u8; 4]) -> u16 {
-    u16::from(rgba[0] >> 3)
-        | (u16::from(rgba[1] >> 3) << 5)
-        | (u16::from(rgba[2] >> 3) << 10)
-        | if rgba[3] >= 0x80 { 0x8000 } else { 0 }
-}
-
-/// Pack an RGBA8888 pixel into a 16-bit RGBA4444 word.
-///
-/// Inverse of [`rgba4444_to_rgba`]: 4 bits each of red, green, blue, and alpha,
-/// with red in the low nibble.
-#[inline]
-pub fn rgba8_to_rgba4444(rgba: [u8; 4]) -> u16 {
-    u16::from(rgba[0] >> 4)
-        | (u16::from(rgba[1] >> 4) << 4)
-        | (u16::from(rgba[2] >> 4) << 8)
-        | (u16::from(rgba[3] >> 4) << 12)
-}
-
-/// Pack 8-bit RGB channels into a 12-bit RGB444 word (`0x0RGB`).
-///
-/// Inverse of [`rgb444_to_rgba`]: 4-bit red in bits `8..12`, green in `4..8`,
-/// and blue in `0..4`.
-#[inline]
-pub fn rgb8_to_rgb444(r: u8, g: u8, b: u8) -> u16 {
-    (u16::from(r >> 4) << 8) | (u16::from(g >> 4) << 4) | u16::from(b >> 4)
-}
-
-/// Pack 8-bit RGB channels into a 12-bit BGR444 word (`0x0BGR`).
-///
-/// Inverse of [`bgr444_to_rgba`]: 4-bit red in bits `0..4`, green in `4..8`,
-/// and blue in `8..12`.
-#[inline]
-pub fn rgb8_to_bgr444(r: u8, g: u8, b: u8) -> u16 {
-    u16::from(r >> 4) | (u16::from(g >> 4) << 4) | (u16::from(b >> 4) << 8)
-}
-
-/// Encode RGBA8888 pixels into little-endian 16-bit BGR555 words in `out`.
-///
-/// Inverse of [`bgr555_le_words_to_rgba`]. `rgba.len()` must be a multiple of
-/// `4`, and `out.len()` must equal `(rgba.len() / 4) * 2`.
-pub fn rgba_to_bgr555_le_words(
-    rgba: &[u8],
-    alpha: Alpha555Policy,
-    out: &mut [u8],
-) -> Result<(), PackError> {
-    if !rgba.len().is_multiple_of(4) {
-        return Err(PackError::LengthMismatch {
-            expected: rgba.len() + (4 - rgba.len() % 4),
-            actual: rgba.len(),
-        });
+const fn quantize6(v: u8, rounding: ChannelRounding) -> u16 {
+    match rounding {
+        ChannelRounding::Truncate => (v >> 2) as u16,
+        ChannelRounding::Nearest => (((v as u16) * 63) + 127) / 255,
     }
-    let expected_out = (rgba.len() / 4).saturating_mul(2);
-    if out.len() != expected_out {
-        return Err(PackError::LengthMismatch {
-            expected: expected_out,
-            actual: out.len(),
-        });
-    }
-    for (src, dst) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
-        let word = rgba8_to_bgr555([src[0], src[1], src[2], src[3]], alpha);
-        dst.copy_from_slice(&word.to_le_bytes());
-    }
-    Ok(())
 }
 
-/// Unified 16-bit packed pixel format descriptor using strict MSB-to-LSB channel naming.
-///
-/// Each variant explicitly documents its `[hi..lo]` bit ranges within the 16-bit word,
-/// removing any channel-order ambiguity with legacy LSB-to-MSB helper names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pixel16Format {
-    /// `R[15..11] G[10..5] B[4..0]` (opaque).
-    Rgb565,
-    /// `B[15..11] G[10..5] R[4..0]` (opaque; matches legacy [`rgba5650_to_rgba`]).
-    Bgr565,
-    /// `A[15] B[14..10] G[9..5] R[4..0]` (matches [`bgr555_to_rgba`]).
-    Bgr555(Alpha555Policy),
-    /// `A[15] R[14..10] G[9..5] B[4..0]`.
-    Rgb555(Alpha555Policy),
-    /// `R[15..11] G[10..6] B[5..1] A[0]`.
-    Rgba5551,
-    /// `A[15] R[14..10] G[9..5] B[4..0]` (1-bit alpha in MSB).
-    Argb1555,
-    /// `A[15] B[14..10] G[9..5] R[4..0]` (1-bit alpha in MSB; matches legacy [`rgba5551_to_rgba`]).
-    Abgr1555,
-    /// `R[15..12] G[11..8] B[7..4] A[3..0]`.
-    Rgba4444,
-    /// `A[15..12] R[11..8] G[7..4] B[3..0]`.
-    Argb4444,
-    /// `A[15..12] B[11..8] G[7..4] R[3..0]` (matches legacy [`rgba4444_to_rgba`]).
-    Abgr4444,
-    /// `B[15..12] G[11..8] R[7..4] A[3..0]`.
-    Bgra4444,
-    /// `0[15..12] R[11..8] G[7..4] B[3..0]` (opaque).
-    Rgb444,
-    /// `0[15..12] B[11..8] G[7..4] R[3..0]` (opaque).
-    Bgr444,
+#[inline]
+const fn quantize4(v: u8, rounding: ChannelRounding) -> u16 {
+    match rounding {
+        ChannelRounding::Truncate => (v >> 4) as u16,
+        ChannelRounding::Nearest => (((v as u16) * 15) + 127) / 255,
+    }
 }
 
 #[inline]
@@ -815,267 +844,351 @@ const fn expand4(v: u16) -> u8 {
     (((v << 4) | v) & 0xff) as u8
 }
 
-/// Decode a single 16-bit packed pixel word into RGBA8888 according to `format`.
-#[must_use]
-pub fn decode_pixel16(word: u16, format: Pixel16Format) -> [u8; 4] {
-    match format {
-        Pixel16Format::Rgb565 => [
-            expand5((word >> 11) & 0x1f),
-            expand6((word >> 5) & 0x3f),
-            expand5(word & 0x1f),
-            255,
-        ],
-        Pixel16Format::Bgr565 => [
-            expand5(word & 0x1f),
-            expand6((word >> 5) & 0x3f),
-            expand5((word >> 11) & 0x1f),
-            255,
-        ],
-        Pixel16Format::Bgr555(alpha) => bgr555_to_rgba(word, alpha),
-        Pixel16Format::Rgb555(alpha) => {
-            let a = match alpha {
-                Alpha555Policy::Opaque => 255,
-                Alpha555Policy::ZeroIsTransparent => {
-                    if word == 0 {
-                        0
-                    } else {
-                        255
-                    }
-                }
-                Alpha555Policy::TopBitAlpha => {
-                    if (word & 0x8000) != 0 {
-                        255
-                    } else {
-                        0
-                    }
-                }
-            };
-            [
-                expand5((word >> 10) & 0x1f),
-                expand5((word >> 5) & 0x1f),
-                expand5(word & 0x1f),
-                a,
-            ]
-        }
-        Pixel16Format::Rgba5551 => [
-            expand5((word >> 11) & 0x1f),
-            expand5((word >> 6) & 0x1f),
-            expand5((word >> 1) & 0x1f),
-            if (word & 1) != 0 { 255 } else { 0 },
-        ],
-        Pixel16Format::Argb1555 => [
-            expand5((word >> 10) & 0x1f),
-            expand5((word >> 5) & 0x1f),
-            expand5(word & 0x1f),
-            if (word & 0x8000) != 0 { 255 } else { 0 },
-        ],
-        Pixel16Format::Abgr1555 => rgba5551_to_rgba(word),
-        Pixel16Format::Rgba4444 => [
-            expand4((word >> 12) & 0xf),
-            expand4((word >> 8) & 0xf),
-            expand4((word >> 4) & 0xf),
-            expand4(word & 0xf),
-        ],
-        Pixel16Format::Argb4444 => [
-            expand4((word >> 8) & 0xf),
-            expand4((word >> 4) & 0xf),
-            expand4(word & 0xf),
-            expand4((word >> 12) & 0xf),
-        ],
-        Pixel16Format::Abgr4444 => rgba4444_to_rgba(word),
-        Pixel16Format::Bgra4444 => [
-            expand4((word >> 4) & 0xf),
-            expand4((word >> 8) & 0xf),
-            expand4((word >> 12) & 0xf),
-            expand4(word & 0xf),
-        ],
-        Pixel16Format::Rgb444 => rgb444_to_rgba(word),
-        Pixel16Format::Bgr444 => bgr444_to_rgba(word),
-    }
+/// Unified 16-bit packed pixel format descriptor using strict MSB-to-LSB channel naming.
+///
+/// Each variant explicitly documents its `[hi..lo]` bit ranges within the 16-bit word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pixel16Format {
+    /// `R[15..11] G[10..5] B[4..0]` (opaque).
+    Rgb565,
+    /// `B[15..11] G[10..5] R[4..0]` (opaque).
+    Bgr565,
+    /// `A[15] B[14..10] G[9..5] R[4..0]`.
+    Bgr555(Alpha555Policy),
+    /// `A[15] R[14..10] G[9..5] B[4..0]`.
+    Rgb555(Alpha555Policy),
+    /// `R[15..11] G[10..6] B[5..1] A[0]`.
+    Rgba5551,
+    /// `R[15..12] G[11..8] B[7..4] A[3..0]`.
+    Rgba4444,
+    /// `A[15..12] R[11..8] G[7..4] B[3..0]`.
+    Argb4444,
+    /// `A[15..12] B[11..8] G[7..4] R[3..0]`.
+    Abgr4444,
+    /// `B[15..12] G[11..8] R[7..4] A[3..0]`.
+    Bgra4444,
+    /// `0[15..12] R[11..8] G[7..4] B[3..0]` (opaque).
+    Rgb444,
+    /// `0[15..12] B[11..8] G[7..4] R[3..0]` (opaque).
+    Bgr444,
 }
 
-/// Encode an RGBA8888 pixel into a single 16-bit packed pixel word according to `format`.
-#[must_use]
-pub fn encode_pixel16(rgba: [u8; 4], format: Pixel16Format) -> u16 {
-    let [r, g, b, a] = rgba;
-    match format {
-        Pixel16Format::Rgb565 => rgba8_to_rgb565(rgba),
-        Pixel16Format::Bgr565 => rgba8_to_rgba5650(rgba),
-        Pixel16Format::Bgr555(alpha) => rgba8_to_bgr555(rgba, alpha),
-        Pixel16Format::Rgb555(alpha) => {
-            let rgb = (u16::from(r >> 3) << 10) | (u16::from(g >> 3) << 5) | u16::from(b >> 3);
-            match alpha {
-                Alpha555Policy::Opaque => rgb,
-                Alpha555Policy::TopBitAlpha => {
-                    if a >= 0x80 {
-                        rgb | 0x8000
-                    } else {
-                        rgb
+impl Pixel16Format {
+    /// Decode a single 16-bit packed pixel word into RGBA8888.
+    #[must_use]
+    pub const fn decode(self, word: u16) -> [u8; 4] {
+        match self {
+            Self::Rgb565 => [
+                expand5((word >> 11) & 0x1f),
+                expand6((word >> 5) & 0x3f),
+                expand5(word & 0x1f),
+                255,
+            ],
+            Self::Bgr565 => [
+                expand5(word & 0x1f),
+                expand6((word >> 5) & 0x3f),
+                expand5((word >> 11) & 0x1f),
+                255,
+            ],
+            Self::Bgr555(alpha) => {
+                let a = match alpha {
+                    Alpha555Policy::Opaque => 255,
+                    Alpha555Policy::ZeroIsTransparent => {
+                        if word == 0 {
+                            0
+                        } else {
+                            255
+                        }
                     }
-                }
-                Alpha555Policy::ZeroIsTransparent => {
-                    if a < 0x80 {
-                        0
-                    } else {
-                        rgb
+                    Alpha555Policy::TopBitAlpha => {
+                        if (word & 0x8000) != 0 {
+                            255
+                        } else {
+                            0
+                        }
+                    }
+                };
+                [
+                    expand5(word & 0x1f),
+                    expand5((word >> 5) & 0x1f),
+                    expand5((word >> 10) & 0x1f),
+                    a,
+                ]
+            }
+            Self::Rgb555(alpha) => {
+                let a = match alpha {
+                    Alpha555Policy::Opaque => 255,
+                    Alpha555Policy::ZeroIsTransparent => {
+                        if word == 0 {
+                            0
+                        } else {
+                            255
+                        }
+                    }
+                    Alpha555Policy::TopBitAlpha => {
+                        if (word & 0x8000) != 0 {
+                            255
+                        } else {
+                            0
+                        }
+                    }
+                };
+                [
+                    expand5((word >> 10) & 0x1f),
+                    expand5((word >> 5) & 0x1f),
+                    expand5(word & 0x1f),
+                    a,
+                ]
+            }
+            Self::Rgba5551 => [
+                expand5((word >> 11) & 0x1f),
+                expand5((word >> 6) & 0x1f),
+                expand5((word >> 1) & 0x1f),
+                if (word & 1) != 0 { 255 } else { 0 },
+            ],
+            Self::Rgba4444 => [
+                expand4((word >> 12) & 0xf),
+                expand4((word >> 8) & 0xf),
+                expand4((word >> 4) & 0xf),
+                expand4(word & 0xf),
+            ],
+            Self::Argb4444 => [
+                expand4((word >> 8) & 0xf),
+                expand4((word >> 4) & 0xf),
+                expand4(word & 0xf),
+                expand4((word >> 12) & 0xf),
+            ],
+            Self::Abgr4444 => [
+                expand4(word & 0xf),
+                expand4((word >> 4) & 0xf),
+                expand4((word >> 8) & 0xf),
+                expand4((word >> 12) & 0xf),
+            ],
+            Self::Bgra4444 => [
+                expand4((word >> 4) & 0xf),
+                expand4((word >> 8) & 0xf),
+                expand4((word >> 12) & 0xf),
+                expand4(word & 0xf),
+            ],
+            Self::Rgb444 => [
+                expand4((word >> 8) & 0xf),
+                expand4((word >> 4) & 0xf),
+                expand4(word & 0xf),
+                255,
+            ],
+            Self::Bgr444 => [
+                expand4(word & 0xf),
+                expand4((word >> 4) & 0xf),
+                expand4((word >> 8) & 0xf),
+                255,
+            ],
+        }
+    }
+
+    /// Encode an RGBA8888 pixel into a single 16-bit packed pixel word using `rounding`.
+    #[must_use]
+    pub const fn encode(self, rgba: [u8; 4], rounding: ChannelRounding) -> u16 {
+        let [r, g, b, a] = rgba;
+        match self {
+            Self::Rgb565 => {
+                (quantize5(r, rounding) << 11)
+                    | (quantize6(g, rounding) << 5)
+                    | quantize5(b, rounding)
+            }
+            Self::Bgr565 => {
+                quantize5(r, rounding)
+                    | (quantize6(g, rounding) << 5)
+                    | (quantize5(b, rounding) << 11)
+            }
+            Self::Bgr555(alpha) => {
+                let rgb = quantize5(r, rounding)
+                    | (quantize5(g, rounding) << 5)
+                    | (quantize5(b, rounding) << 10);
+                match alpha {
+                    Alpha555Policy::Opaque => rgb,
+                    Alpha555Policy::TopBitAlpha => {
+                        if a >= 0x80 {
+                            rgb | 0x8000
+                        } else {
+                            rgb
+                        }
+                    }
+                    Alpha555Policy::ZeroIsTransparent => {
+                        if a < 0x80 {
+                            0
+                        } else {
+                            rgb
+                        }
                     }
                 }
             }
+            Self::Rgb555(alpha) => {
+                let rgb = (quantize5(r, rounding) << 10)
+                    | (quantize5(g, rounding) << 5)
+                    | quantize5(b, rounding);
+                match alpha {
+                    Alpha555Policy::Opaque => rgb,
+                    Alpha555Policy::TopBitAlpha => {
+                        if a >= 0x80 {
+                            rgb | 0x8000
+                        } else {
+                            rgb
+                        }
+                    }
+                    Alpha555Policy::ZeroIsTransparent => {
+                        if a < 0x80 {
+                            0
+                        } else {
+                            rgb
+                        }
+                    }
+                }
+            }
+            Self::Rgba5551 => {
+                (quantize5(r, rounding) << 11)
+                    | (quantize5(g, rounding) << 6)
+                    | (quantize5(b, rounding) << 1)
+                    | if a >= 0x80 { 1 } else { 0 }
+            }
+            Self::Rgba4444 => {
+                (quantize4(r, rounding) << 12)
+                    | (quantize4(g, rounding) << 8)
+                    | (quantize4(b, rounding) << 4)
+                    | quantize4(a, rounding)
+            }
+            Self::Argb4444 => {
+                (quantize4(a, rounding) << 12)
+                    | (quantize4(r, rounding) << 8)
+                    | (quantize4(g, rounding) << 4)
+                    | quantize4(b, rounding)
+            }
+            Self::Abgr4444 => {
+                quantize4(r, rounding)
+                    | (quantize4(g, rounding) << 4)
+                    | (quantize4(b, rounding) << 8)
+                    | (quantize4(a, rounding) << 12)
+            }
+            Self::Bgra4444 => {
+                (quantize4(b, rounding) << 12)
+                    | (quantize4(g, rounding) << 8)
+                    | (quantize4(r, rounding) << 4)
+                    | quantize4(a, rounding)
+            }
+            Self::Rgb444 => {
+                (quantize4(r, rounding) << 8)
+                    | (quantize4(g, rounding) << 4)
+                    | quantize4(b, rounding)
+            }
+            Self::Bgr444 => {
+                quantize4(r, rounding)
+                    | (quantize4(g, rounding) << 4)
+                    | (quantize4(b, rounding) << 8)
+            }
         }
-        Pixel16Format::Rgba5551 => {
-            (u16::from(r >> 3) << 11)
-                | (u16::from(g >> 3) << 6)
-                | (u16::from(b >> 3) << 1)
-                | u16::from(a >= 0x80)
+    }
+
+    /// Decode 16-bit packed pixel words into a caller-supplied RGBA8888 buffer without allocation.
+    ///
+    /// `bytes.len()` must be even, and `out.len()` must equal `(bytes.len() / 2) * 4`.
+    pub fn decode_words_into(
+        self,
+        bytes: &[u8],
+        endian: formatkit_core::Endian,
+        out: &mut [u8],
+    ) -> Result<(), PackError> {
+        if !bytes.len().is_multiple_of(2) {
+            return Err(PackError::LengthMismatch {
+                expected: bytes.len() + 1,
+                actual: bytes.len(),
+            });
         }
-        Pixel16Format::Argb1555 => {
-            (u16::from(r >> 3) << 10)
-                | (u16::from(g >> 3) << 5)
-                | u16::from(b >> 3)
-                | if a >= 0x80 { 0x8000 } else { 0 }
+        let expected_out = (bytes.len() / 2).saturating_mul(4);
+        if out.len() != expected_out {
+            return Err(PackError::LengthMismatch {
+                expected: expected_out,
+                actual: out.len(),
+            });
         }
-        Pixel16Format::Abgr1555 => rgba8_to_rgba5551(rgba),
-        Pixel16Format::Rgba4444 => {
-            (u16::from(r >> 4) << 12)
-                | (u16::from(g >> 4) << 8)
-                | (u16::from(b >> 4) << 4)
-                | u16::from(a >> 4)
+        for (src, dst) in bytes.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+            let word = match endian {
+                formatkit_core::Endian::Little => u16::from_le_bytes([src[0], src[1]]),
+                formatkit_core::Endian::Big => u16::from_be_bytes([src[0], src[1]]),
+            };
+            dst.copy_from_slice(&self.decode(word));
         }
-        Pixel16Format::Argb4444 => {
-            (u16::from(a >> 4) << 12)
-                | (u16::from(r >> 4) << 8)
-                | (u16::from(g >> 4) << 4)
-                | u16::from(b >> 4)
+        Ok(())
+    }
+
+    /// Encode RGBA8888 pixels into 16-bit packed pixel words in `out` without allocation.
+    ///
+    /// `rgba.len()` must be a multiple of `4`, and `out.len()` must equal `(rgba.len() / 4) * 2`.
+    pub fn encode_words_into(
+        self,
+        rgba: &[u8],
+        endian: formatkit_core::Endian,
+        rounding: ChannelRounding,
+        out: &mut [u8],
+    ) -> Result<(), PackError> {
+        if !rgba.len().is_multiple_of(4) {
+            return Err(PackError::LengthMismatch {
+                expected: rgba.len() + (4 - rgba.len() % 4),
+                actual: rgba.len(),
+            });
         }
-        Pixel16Format::Abgr4444 => rgba8_to_rgba4444(rgba),
-        Pixel16Format::Bgra4444 => {
-            (u16::from(b >> 4) << 12)
-                | (u16::from(g >> 4) << 8)
-                | (u16::from(r >> 4) << 4)
-                | u16::from(a >> 4)
+        let expected_out = (rgba.len() / 4).saturating_mul(2);
+        if out.len() != expected_out {
+            return Err(PackError::LengthMismatch {
+                expected: expected_out,
+                actual: out.len(),
+            });
         }
-        Pixel16Format::Rgb444 => rgb8_to_rgb444(r, g, b),
-        Pixel16Format::Bgr444 => rgb8_to_bgr444(r, g, b),
+        for (src, dst) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
+            let word = self.encode([src[0], src[1], src[2], src[3]], rounding);
+            let raw = match endian {
+                formatkit_core::Endian::Little => word.to_le_bytes(),
+                formatkit_core::Endian::Big => word.to_be_bytes(),
+            };
+            dst.copy_from_slice(&raw);
+        }
+        Ok(())
     }
 }
 
+/// Decode a single 16-bit packed pixel word into RGBA8888 according to `format`.
+#[must_use]
+pub const fn decode_pixel16(word: u16, format: Pixel16Format) -> [u8; 4] {
+    format.decode(word)
+}
+
+/// Encode an RGBA8888 pixel into a single 16-bit packed pixel word according to `format` and `rounding`.
+#[must_use]
+pub const fn encode_pixel16(
+    rgba: [u8; 4],
+    format: Pixel16Format,
+    rounding: ChannelRounding,
+) -> u16 {
+    format.encode(rgba, rounding)
+}
+
 /// Decode 16-bit packed pixel words into a caller-supplied RGBA8888 buffer without allocation.
-///
-/// `bytes.len()` must be even, and `out.len()` must equal `(bytes.len() / 2) * 4`.
 pub fn decode_pixel16_words_into(
     bytes: &[u8],
     endian: formatkit_core::Endian,
     format: Pixel16Format,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err(PackError::LengthMismatch {
-            expected: bytes.len() + 1,
-            actual: bytes.len(),
-        });
-    }
-    let expected_out = (bytes.len() / 2).saturating_mul(4);
-    if out.len() != expected_out {
-        return Err(PackError::LengthMismatch {
-            expected: expected_out,
-            actual: out.len(),
-        });
-    }
-    for (src, dst) in bytes.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
-        let word = match endian {
-            formatkit_core::Endian::Little => u16::from_le_bytes([src[0], src[1]]),
-            formatkit_core::Endian::Big => u16::from_be_bytes([src[0], src[1]]),
-        };
-        dst.copy_from_slice(&decode_pixel16(word, format));
-    }
-    Ok(())
+    format.decode_words_into(bytes, endian, out)
 }
 
 /// Encode RGBA8888 pixels into 16-bit packed pixel words in `out` without allocation.
-///
-/// `rgba.len()` must be a multiple of `4`, and `out.len()` must equal `(rgba.len() / 4) * 2`.
 pub fn encode_pixel16_words_into(
     rgba: &[u8],
     endian: formatkit_core::Endian,
     format: Pixel16Format,
+    rounding: ChannelRounding,
     out: &mut [u8],
 ) -> Result<(), PackError> {
-    if !rgba.len().is_multiple_of(4) {
-        return Err(PackError::LengthMismatch {
-            expected: rgba.len() + (4 - rgba.len() % 4),
-            actual: rgba.len(),
-        });
-    }
-    let expected_out = (rgba.len() / 4).saturating_mul(2);
-    if out.len() != expected_out {
-        return Err(PackError::LengthMismatch {
-            expected: expected_out,
-            actual: out.len(),
-        });
-    }
-    for (src, dst) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
-        let word = encode_pixel16([src[0], src[1], src[2], src[3]], format);
-        let raw = match endian {
-            formatkit_core::Endian::Little => word.to_le_bytes(),
-            formatkit_core::Endian::Big => word.to_be_bytes(),
-        };
-        dst.copy_from_slice(&raw);
-    }
-    Ok(())
-}
-
-/// Pack an RGBA8888 pixel into a 12-bit RGB444 word (`0x0RGB`; alpha ignored).
-#[inline]
-#[must_use]
-pub fn rgba8_to_rgb444(rgba: [u8; 4]) -> u16 {
-    rgb8_to_rgb444(rgba[0], rgba[1], rgba[2])
-}
-
-/// Pack an RGBA8888 pixel into a 12-bit BGR444 word (`0x0BGR`; alpha ignored).
-#[inline]
-#[must_use]
-pub fn rgba8_to_bgr444(rgba: [u8; 4]) -> u16 {
-    rgb8_to_bgr444(rgba[0], rgba[1], rgba[2])
-}
-
-/// Decode little-endian 16-bit RGB444 words (`0x0RGB`) into RGBA8888 pixels without allocation.
-pub fn rgb444_le_words_to_rgba(bytes: &[u8], out: &mut [u8]) -> Result<(), PackError> {
-    decode_pixel16_words_into(
-        bytes,
-        formatkit_core::Endian::Little,
-        Pixel16Format::Rgb444,
-        out,
-    )
-}
-
-/// Encode RGBA8888 pixels into little-endian 16-bit RGB444 words (`0x0RGB`) without allocation.
-pub fn rgba_to_rgb444_le_words(rgba: &[u8], out: &mut [u8]) -> Result<(), PackError> {
-    encode_pixel16_words_into(
-        rgba,
-        formatkit_core::Endian::Little,
-        Pixel16Format::Rgb444,
-        out,
-    )
-}
-
-/// Decode little-endian 16-bit BGR444 words (`0x0BGR`) into RGBA8888 pixels without allocation.
-pub fn bgr444_le_words_to_rgba(bytes: &[u8], out: &mut [u8]) -> Result<(), PackError> {
-    decode_pixel16_words_into(
-        bytes,
-        formatkit_core::Endian::Little,
-        Pixel16Format::Bgr444,
-        out,
-    )
-}
-
-/// Encode RGBA8888 pixels into little-endian 16-bit BGR444 words (`0x0BGR`) without allocation.
-pub fn rgba_to_bgr444_le_words(rgba: &[u8], out: &mut [u8]) -> Result<(), PackError> {
-    encode_pixel16_words_into(
-        rgba,
-        formatkit_core::Endian::Little,
-        Pixel16Format::Bgr444,
-        out,
-    )
+    format.encode_words_into(rgba, endian, rounding, out)
 }
 
 #[cfg(test)]
@@ -1097,55 +1210,113 @@ mod tests {
     }
 
     #[test]
-    fn four_bit_unpacks_low_nibble_first() {
-        // 0x21 -> [1, 2]; 0x8F -> [0xF, 8].
-        let out = expand_indices(&[0x21, 0x8F], IndexBits::Four, 4);
-        assert_eq!(out, vec![1, 2, 0xF, 8]);
-    }
-
-    #[test]
-    fn eight_bit_is_one_index_per_byte() {
-        let out = expand_indices(&[0, 5, 255, 128], IndexBits::Eight, 4);
-        assert_eq!(out, vec![0, 5, 255, 128]);
-    }
-
-    #[test]
-    fn truncates_to_count() {
-        assert_eq!(
-            expand_indices(&[0x21, 0x43], IndexBits::Four, 3),
-            vec![1, 2, 3]
-        );
-        assert_eq!(
-            expand_indices(&[1, 2, 3, 4], IndexBits::Eight, 2),
-            vec![1, 2]
-        );
-    }
-
-    #[test]
-    fn huge_count_tiny_buffer_does_not_over_allocate() {
-        // 4-bit: one byte yields at most two indices, regardless of count.
-        let out = expand_indices(&[0xAB], IndexBits::Four, usize::MAX);
-        assert_eq!(out, vec![0xB, 0xA]);
-    }
-
-    #[test]
-    fn tiny_count_large_buffer_bounds_work_and_capacity() {
-        let data = vec![0x21; 1024 * 1024];
-        for bits in [IndexBits::Four, IndexBits::Eight] {
-            let empty = expand_indices(&data, bits, 0);
-            assert!(empty.is_empty());
-            assert_eq!(empty.capacity(), 0);
-
-            let one = expand_indices(&data, bits, 1);
-            assert_eq!(
-                one,
-                vec![match bits {
-                    IndexBits::Four => 1,
-                    IndexBits::Eight => 0x21,
-                }]
-            );
-            assert!(one.capacity() < data.len());
+    fn pack_error_converts_cleanly_to_core_error() {
+        let e: formatkit_core::Error = PackError::LimitExceeded {
+            requested: 100,
+            limit: 64,
         }
+        .into();
+        assert!(matches!(
+            e,
+            formatkit_core::Error::ResourceLimit {
+                requested: 100,
+                limit: 64,
+                ..
+            }
+        ));
+
+        let e: formatkit_core::Error = PackError::IndexOutOfRange {
+            index: 3,
+            value: 19,
+        }
+        .into();
+        assert!(matches!(
+            e,
+            formatkit_core::Error::InvalidField { value: 19, .. }
+        ));
+    }
+
+    #[test]
+    fn packed_depth_round_trips_all_variants() {
+        for depth in [
+            PackedDepth::Bpp1(BitOrder::MsbFirst),
+            PackedDepth::Bpp1(BitOrder::LsbFirst),
+            PackedDepth::Bpp2(BitOrder::MsbFirst),
+            PackedDepth::Bpp2(BitOrder::LsbFirst),
+            PackedDepth::Bpp4(NibbleOrder::LowFirst),
+            PackedDepth::Bpp4(NibbleOrder::HighFirst),
+            PackedDepth::Bpp8,
+        ] {
+            let max = match depth {
+                PackedDepth::Bpp1(_) => 1u8,
+                PackedDepth::Bpp2(_) => 3,
+                PackedDepth::Bpp4(_) => 15,
+                PackedDepth::Bpp8 => 255,
+            };
+            let pixels: Vec<u8> = (0..13u8)
+                .map(|i| i % (max.saturating_add(1).max(1)))
+                .collect();
+            let mut packed = vec![0u8; depth.packed_len(pixels.len())];
+            depth
+                .pack_into(&pixels, IndexPolicy::Reject, &mut packed)
+                .unwrap();
+            let mut unpacked = vec![0u8; pixels.len()];
+            depth.unpack_into(&packed, &mut unpacked).unwrap();
+            assert_eq!(unpacked, pixels);
+        }
+    }
+
+    #[test]
+    fn tile_surface_round_trips_all_layouts() {
+        let linear: Vec<u8> = (0..16 * 10).map(|i| (i % 4) as u8).collect();
+        for layout in [
+            TileLayout::Linear,
+            TileLayout::Chunky8x8,
+            TileLayout::Planar8x8 {
+                planes: PlanarPlanes::Two,
+                bit_order: BitOrder::MsbFirst,
+            },
+            TileLayout::Planar8x8 {
+                planes: PlanarPlanes::Four,
+                bit_order: BitOrder::LsbFirst,
+            },
+        ] {
+            let tiled_len = match layout {
+                TileLayout::Linear => 16 * 10,
+                TileLayout::Chunky8x8 => 2 * 2 * 64,
+                TileLayout::Planar8x8 { planes, .. } => 2 * 2 * planes.tile_bytes(),
+                TileLayout::Morton(_) => unreachable!(),
+            };
+            let mut tiled = vec![0u8; tiled_len];
+            tile_surface_into(&linear, 16, 10, 1, layout, &mut tiled).unwrap();
+            let mut untiled = vec![0u8; linear.len()];
+            untile_surface_into(&tiled, 16, 10, 1, layout, &mut untiled).unwrap();
+            assert_eq!(untiled, linear);
+        }
+
+        // Morton requires power-of-two shorter side dividing longer side.
+        let morton_linear: Vec<u8> = (0..8 * 4 * 2).map(|i| i as u8).collect();
+        let mut swizzled = vec![0u8; morton_linear.len()];
+        tile_surface_into(
+            &morton_linear,
+            8,
+            4,
+            2,
+            TileLayout::Morton(MortonAxisOrder::XFirst),
+            &mut swizzled,
+        )
+        .unwrap();
+        let mut unswizzled = vec![0u8; morton_linear.len()];
+        untile_surface_into(
+            &swizzled,
+            8,
+            4,
+            2,
+            TileLayout::Morton(MortonAxisOrder::XFirst),
+            &mut unswizzled,
+        )
+        .unwrap();
+        assert_eq!(unswizzled, morton_linear);
     }
 
     #[test]
@@ -1165,30 +1336,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, 2);
         assert_eq!(rgba.len(), before + 4);
-    }
-
-    #[test]
-    fn rgba5650_pure_channels_are_opaque() {
-        assert_eq!(rgba5650_to_rgba(0x001F), [255, 0, 0, 255]); // red = low 5 bits
-        assert_eq!(rgba5650_to_rgba(0x07E0), [0, 255, 0, 255]); // green = 6 bits
-        assert_eq!(rgba5650_to_rgba(0xF800), [0, 0, 255, 255]); // blue = high 5 bits
-    }
-
-    #[test]
-    fn rgba5551_reads_the_top_alpha_bit() {
-        assert_eq!(rgba5551_to_rgba(0x001F), [255, 0, 0, 0]); // red, alpha off
-        assert_eq!(rgba5551_to_rgba(0x801F), [255, 0, 0, 255]); // red, alpha on
-        assert_eq!(rgba5551_to_rgba(0x8000), [0, 0, 0, 255]); // alpha only
-        assert_eq!(rgba5551_to_rgba(0x03E0), [0, 255, 0, 0]); // green
-        assert_eq!(rgba5551_to_rgba(0x7C00), [0, 0, 255, 0]); // blue
-    }
-
-    #[test]
-    fn rgba4444_replicates_each_nibble() {
-        assert_eq!(rgba4444_to_rgba(0x000F), [255, 0, 0, 0]); // red nibble
-        assert_eq!(rgba4444_to_rgba(0xF000), [0, 0, 0, 255]); // alpha nibble
-        assert_eq!(rgba4444_to_rgba(0xFFFF), [255, 255, 255, 255]);
-        assert_eq!(rgba4444_to_rgba(0x0080), [0, 0x88, 0, 0]); // green nibble = 8 -> 0x88
     }
 
     #[test]
@@ -1285,117 +1432,6 @@ mod tests {
     }
 
     #[test]
-    fn bgr555_policies_and_slice_decoder() {
-        assert_eq!(
-            bgr555_to_rgba(0x001F, Alpha555Policy::Opaque),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            bgr555_to_rgba(0x03E0, Alpha555Policy::Opaque),
-            [0, 255, 0, 255]
-        );
-        assert_eq!(
-            bgr555_to_rgba(0x7C00, Alpha555Policy::Opaque),
-            [0, 0, 255, 255]
-        );
-
-        assert_eq!(
-            bgr555_to_rgba(0x0000, Alpha555Policy::ZeroIsTransparent),
-            [0, 0, 0, 0]
-        );
-        assert_eq!(
-            bgr555_to_rgba(0x8000, Alpha555Policy::ZeroIsTransparent),
-            [0, 0, 0, 255]
-        );
-        assert_eq!(
-            bgr555_to_rgba(0x001F, Alpha555Policy::TopBitAlpha),
-            [255, 0, 0, 0]
-        );
-        assert_eq!(
-            bgr555_to_rgba(0x801F, Alpha555Policy::TopBitAlpha),
-            [255, 0, 0, 255]
-        );
-
-        let src = [0x00, 0x00, 0x1F, 0x00];
-        let mut rgba = [0u8; 8];
-        bgr555_le_words_to_rgba(&src, Alpha555Policy::ZeroIsTransparent, &mut rgba).unwrap();
-        assert_eq!(rgba, [0, 0, 0, 0, 255, 0, 0, 255]);
-
-        assert_eq!(
-            bgr555_le_words_to_rgba(&[0x00], Alpha555Policy::Opaque, &mut []),
-            Err(PackError::LengthMismatch {
-                expected: 2,
-                actual: 1
-            })
-        );
-        assert_eq!(
-            bgr555_le_words_to_rgba(&src, Alpha555Policy::Opaque, &mut [0u8; 4]),
-            Err(PackError::LengthMismatch {
-                expected: 8,
-                actual: 4
-            })
-        );
-    }
-
-    #[test]
-    fn rgb444_and_bgr444_replicate_nibbles_with_opaque_alpha() {
-        assert_eq!(rgb444_to_rgba(0x0F00), [0xFF, 0x00, 0x00, 0xFF]);
-        assert_eq!(rgb444_to_rgba(0x0080), [0x00, 0x88, 0x00, 0xFF]);
-        assert_eq!(rgb444_to_rgba(0x000F), [0x00, 0x00, 0xFF, 0xFF]);
-        assert_eq!(rgb444_to_rgba(0xF123), [0x11, 0x22, 0x33, 0xFF]);
-
-        assert_eq!(bgr444_to_rgba(0x000F), [0xFF, 0x00, 0x00, 0xFF]);
-        assert_eq!(bgr444_to_rgba(0x0080), [0x00, 0x88, 0x00, 0xFF]);
-        assert_eq!(bgr444_to_rgba(0x0F00), [0x00, 0x00, 0xFF, 0xFF]);
-        assert_eq!(bgr444_to_rgba(0xF123), [0x33, 0x22, 0x11, 0xFF]);
-    }
-
-    #[test]
-    fn rgb8_and_rgba8_pack_to_bgr555_with_policies() {
-        assert_eq!(rgb8_to_bgr555(0xFF, 0x00, 0x00), 0x001F);
-        assert_eq!(rgb8_to_bgr555(0x00, 0xFF, 0x00), 0x03E0);
-        assert_eq!(rgb8_to_bgr555(0x00, 0x00, 0xFF), 0x7C00);
-        assert_eq!(rgb8_to_bgr555(0xFF, 0xFF, 0xFF), 0x7FFF);
-        assert_eq!(rgb8_to_bgr555(0x07, 0x07, 0x07), 0x0000);
-
-        // Opaque always leaves bit 15 cleared.
-        assert_eq!(
-            rgba8_to_bgr555([0xFF, 0x00, 0x00, 0xFF], Alpha555Policy::Opaque),
-            0x001F
-        );
-        assert_eq!(
-            rgba8_to_bgr555([0xFF, 0x00, 0x00, 0x00], Alpha555Policy::Opaque),
-            0x001F
-        );
-
-        // TopBitAlpha sets bit 15 when alpha >= 0x80.
-        assert_eq!(
-            rgba8_to_bgr555([0xFF, 0x00, 0x00, 0x80], Alpha555Policy::TopBitAlpha),
-            0x801F
-        );
-        assert_eq!(
-            rgba8_to_bgr555([0xFF, 0x00, 0x00, 0x7F], Alpha555Policy::TopBitAlpha),
-            0x001F
-        );
-
-        // ZeroIsTransparent returns 0 when alpha < 0x80.
-        assert_eq!(
-            rgba8_to_bgr555([0xFF, 0xFF, 0xFF, 0x7F], Alpha555Policy::ZeroIsTransparent),
-            0x0000
-        );
-        assert_eq!(
-            rgba8_to_bgr555([0x00, 0xFF, 0x00, 0x80], Alpha555Policy::ZeroIsTransparent),
-            0x03E0
-        );
-
-        // Round-trip quantized values through bgr555_to_rgba.
-        for word in [0x001Fu16, 0x03E0, 0x7C00, 0x801F, 0xFFFF] {
-            let rgba = bgr555_to_rgba(word, Alpha555Policy::TopBitAlpha);
-            assert_eq!(rgba8_to_bgr555(rgba, Alpha555Policy::TopBitAlpha), word);
-        }
-    }
-
-    #[test]
     fn pack_1bpp_and_2bpp_round_trip_and_validate() {
         let idx1 = [1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0];
         for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
@@ -1433,101 +1469,51 @@ mod tests {
     }
 
     #[test]
-    fn inverse_color_encoders_and_bgr555_batch_round_trip() {
-        for word in [0x0000u16, 0x001F, 0x07E0, 0xF800, 0x1234, 0xFFFF] {
-            assert_eq!(rgba8_to_rgb565(rgb565_to_rgba(word)), word);
-            assert_eq!(rgba8_to_rgba5650(rgba5650_to_rgba(word)), word);
-            assert_eq!(rgba8_to_rgba5551(rgba5551_to_rgba(word)), word);
-            assert_eq!(rgba8_to_rgba4444(rgba4444_to_rgba(word)), word);
-        }
-        for word in [0x0000u16, 0x0F00, 0x00F0, 0x000F, 0x0123, 0x0FFF] {
-            let rgb = rgb444_to_rgba(word);
-            assert_eq!(rgb8_to_rgb444(rgb[0], rgb[1], rgb[2]), word);
-            let bgr = bgr444_to_rgba(word);
-            assert_eq!(rgb8_to_bgr444(bgr[0], bgr[1], bgr[2]), word);
-        }
-
-        let words = [0x00, 0x00, 0x1F, 0x80, 0xE0, 0x03];
-        let mut rgba = [0u8; 12];
-        bgr555_le_words_to_rgba(&words, Alpha555Policy::TopBitAlpha, &mut rgba).unwrap();
-        let mut repacked = [0u8; 6];
-        rgba_to_bgr555_le_words(&rgba, Alpha555Policy::TopBitAlpha, &mut repacked).unwrap();
-        assert_eq!(repacked, words);
-
-        assert_eq!(
-            rgba_to_bgr555_le_words(&[0u8; 3], Alpha555Policy::Opaque, &mut []),
-            Err(PackError::LengthMismatch {
-                expected: 4,
-                actual: 3
-            })
-        );
-        assert_eq!(
-            rgba_to_bgr555_le_words(&rgba, Alpha555Policy::Opaque, &mut [0u8; 4]),
-            Err(PackError::LengthMismatch {
-                expected: 6,
-                actual: 4
-            })
-        );
-    }
-
-    #[test]
-    fn pixel16_format_all_variants_bit_positions_and_round_trips() {
+    fn pixel16_format_all_variants_bit_positions_rounding_and_round_trips() {
         // Pure red channel check for every MSB-to-LSB variant.
+        assert_eq!(Pixel16Format::Rgb565.decode(0xF800), [255, 0, 0, 255]);
+        assert_eq!(Pixel16Format::Bgr565.decode(0x001F), [255, 0, 0, 255]);
         assert_eq!(
-            decode_pixel16(0xF800, Pixel16Format::Rgb565),
+            Pixel16Format::Bgr555(Alpha555Policy::Opaque).decode(0x001F),
             [255, 0, 0, 255]
         );
         assert_eq!(
-            decode_pixel16(0x001F, Pixel16Format::Bgr565),
+            Pixel16Format::Rgb555(Alpha555Policy::Opaque).decode(0x7C00),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(Pixel16Format::Rgba5551.decode(0xF801), [255, 0, 0, 255]);
+        assert_eq!(Pixel16Format::Rgba5551.decode(0xF800), [255, 0, 0, 0]);
+        assert_eq!(
+            Pixel16Format::Rgb555(Alpha555Policy::TopBitAlpha).decode(0xFC00),
             [255, 0, 0, 255]
         );
         assert_eq!(
-            decode_pixel16(0x001F, Pixel16Format::Bgr555(Alpha555Policy::Opaque)),
+            Pixel16Format::Bgr555(Alpha555Policy::TopBitAlpha).decode(0x801F),
             [255, 0, 0, 255]
         );
+        assert_eq!(Pixel16Format::Rgba4444.decode(0xF00F), [255, 0, 0, 255]);
+        assert_eq!(Pixel16Format::Argb4444.decode(0xFF00), [255, 0, 0, 255]);
+        assert_eq!(Pixel16Format::Abgr4444.decode(0xF00F), [255, 0, 0, 255]);
+        assert_eq!(Pixel16Format::Bgra4444.decode(0x00FF), [255, 0, 0, 255]);
+        assert_eq!(Pixel16Format::Rgb444.decode(0x0F00), [255, 0, 0, 255]);
+        assert_eq!(Pixel16Format::Bgr444.decode(0x000F), [255, 0, 0, 255]);
+
+        // ChannelRounding::Truncate vs Nearest.
         assert_eq!(
-            decode_pixel16(0x7C00, Pixel16Format::Rgb555(Alpha555Policy::Opaque)),
-            [255, 0, 0, 255]
+            Pixel16Format::Rgb444.encode([0x0F, 0x00, 0x00, 0xFF], ChannelRounding::Truncate),
+            0x0000
         );
         assert_eq!(
-            decode_pixel16(0xF801, Pixel16Format::Rgba5551),
-            [255, 0, 0, 255]
+            Pixel16Format::Rgb444.encode([0x0F, 0x00, 0x00, 0xFF], ChannelRounding::Nearest),
+            0x0100
         );
         assert_eq!(
-            decode_pixel16(0xF800, Pixel16Format::Rgba5551),
-            [255, 0, 0, 0]
+            Pixel16Format::Rgb565.encode([0x07, 0x03, 0x07, 0xFF], ChannelRounding::Truncate),
+            0x0000
         );
         assert_eq!(
-            decode_pixel16(0xFC00, Pixel16Format::Argb1555),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            decode_pixel16(0x801F, Pixel16Format::Abgr1555),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            decode_pixel16(0xF00F, Pixel16Format::Rgba4444),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            decode_pixel16(0xFF00, Pixel16Format::Argb4444),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            decode_pixel16(0xF00F, Pixel16Format::Abgr4444),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            decode_pixel16(0x00FF, Pixel16Format::Bgra4444),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            decode_pixel16(0x0F00, Pixel16Format::Rgb444),
-            [255, 0, 0, 255]
-        );
-        assert_eq!(
-            decode_pixel16(0x000F, Pixel16Format::Bgr444),
-            [255, 0, 0, 255]
+            Pixel16Format::Rgb565.encode([0x07, 0x03, 0x07, 0xFF], ChannelRounding::Nearest),
+            (1 << 11) | (1 << 5) | 1
         );
 
         let all_formats = [
@@ -1536,37 +1522,31 @@ mod tests {
             Pixel16Format::Bgr555(Alpha555Policy::TopBitAlpha),
             Pixel16Format::Rgb555(Alpha555Policy::TopBitAlpha),
             Pixel16Format::Rgba5551,
-            Pixel16Format::Argb1555,
-            Pixel16Format::Abgr1555,
             Pixel16Format::Rgba4444,
             Pixel16Format::Argb4444,
             Pixel16Format::Abgr4444,
             Pixel16Format::Bgra4444,
         ];
         for fmt in all_formats {
-            for word in [0x0000u16, 0x001F, 0x07E0, 0xF800, 0x8421, 0x1234, 0xFFFF] {
-                assert_eq!(encode_pixel16(decode_pixel16(word, fmt), fmt), word);
+            for rounding in [ChannelRounding::Truncate, ChannelRounding::Nearest] {
+                for word in [0x0000u16, 0x001F, 0x07E0, 0xF800, 0x8421, 0x1234, 0xFFFF] {
+                    assert_eq!(fmt.encode(fmt.decode(word), rounding), word);
+                }
             }
         }
 
-        // Batch word helpers in both endiannesses and convenience 444 wrappers.
+        // Batch word helpers in both endiannesses.
         let src = [0x23u8, 0x01, 0xF0, 0x0F];
         let mut rgba = [0u8; 8];
         let mut out = [0u8; 4];
         for endian in [formatkit_core::Endian::Little, formatkit_core::Endian::Big] {
-            decode_pixel16_words_into(&src, endian, Pixel16Format::Argb4444, &mut rgba).unwrap();
-            encode_pixel16_words_into(&rgba, endian, Pixel16Format::Argb4444, &mut out).unwrap();
+            Pixel16Format::Argb4444
+                .decode_words_into(&src, endian, &mut rgba)
+                .unwrap();
+            Pixel16Format::Argb4444
+                .encode_words_into(&rgba, endian, ChannelRounding::default(), &mut out)
+                .unwrap();
             assert_eq!(out, src);
         }
-
-        assert_eq!(rgba8_to_rgb444([0x11, 0x22, 0x33, 0xFF]), 0x0123);
-        assert_eq!(rgba8_to_bgr444([0x11, 0x22, 0x33, 0xFF]), 0x0321);
-        let rgb444_le = [0x23u8, 0x01, 0x0F, 0x0F];
-        rgb444_le_words_to_rgba(&rgb444_le, &mut rgba).unwrap();
-        rgba_to_rgb444_le_words(&rgba, &mut out).unwrap();
-        assert_eq!(out, rgb444_le);
-        bgr444_le_words_to_rgba(&rgb444_le, &mut rgba).unwrap();
-        rgba_to_bgr444_le_words(&rgba, &mut out).unwrap();
-        assert_eq!(out, rgb444_le);
     }
 }

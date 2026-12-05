@@ -1,0 +1,34 @@
+[package]
+name = "formatkit-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Bounded image container codecs: PNG, GIF87a/89a, PCX, TGA, and DDS"
+keywords = ["image", "png", "gif", "tga", "dds"]
+categories = ["multimedia::images", "encoding", "parsing"]
+
+[features]
+default = ["std", "png", "gif", "pcx", "tga", "dds", "deflate"]
+# Host services (`std::io`, files, process-wide caches). Without it the crate
+# is `no_std` + `alloc`.
+std = ["formatkit-core/std", "formatkit-codec?/std", "formatkit-pixel?/std"]
+# PNG decoding and RGBA encoding (stored PNG works without `deflate`).
+png = ["dep:formatkit-codec"]
+# Pure `no_std + alloc` GIF87a/89a decoding and GIF89a LZW encoding.
+gif = []
+# PCX decoding and indexed/RGBA encoding.
+pcx = []
+# Truevision TGA decoding and indexed/RGBA encoding.
+tga = ["dep:formatkit-codec"]
+# DirectDraw Surface (DDS) decoding, encoding, and rect patching.
+dds = ["dep:formatkit-pixel"]
+# Compressed DEFLATE PNG output via `formatkit-codec/deflate`.
+deflate = ["formatkit-codec?/deflate"]
+
+[dependencies]
+formatkit-core = { workspace = true }
+formatkit-codec = { workspace = true, optional = true }
+formatkit-pixel = { workspace = true, optional = true }

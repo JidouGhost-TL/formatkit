@@ -1,7 +1,15 @@
 //! Deterministic DEFLATE encoders for formats whose native member storage is
-//! an ordinary zlib stream.
+//! an ordinary zlib or raw DEFLATE stream.
+//!
+//! Requires the `deflate` feature (enabled by default).
 
 use crate::prelude::*;
+
+/// Compress `data` as a zlib-wrapped DEFLATE stream at an explicit `miniz_oxide`
+/// compression `level` (`0..=10`; values above `10` are clamped to `10`).
+pub fn zlib_compress_level(data: &[u8], level: u8) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(data, level.min(10))
+}
 
 /// Compress `data` as a zlib-wrapped DEFLATE stream at the library's normal
 /// level 9 compression.
@@ -11,7 +19,7 @@ use crate::prelude::*;
 /// while this function performs real match finding and Huffman coding. Given
 /// the same `formatkit-codec` build and input, the output is deterministic.
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    miniz_oxide::deflate::compress_to_vec_zlib(data, 9)
+    zlib_compress_level(data, 9)
 }
 
 /// Compress `data` as a raw RFC 1951 DEFLATE stream at level 9.
@@ -39,6 +47,18 @@ mod tests {
             input
         );
         assert_eq!(encoded, zlib_compress(&input));
+    }
+
+    #[test]
+    fn zlib_compress_level_supports_multiple_levels() {
+        let input = b"level parameter test payload. ".repeat(128);
+        for level in [1u8, 6, 9, 10, 99] {
+            let encoded = zlib_compress_level(&input, level);
+            assert_eq!(
+                crate::zlib_inflate_with_limit(&encoded, input.len()).unwrap(),
+                input
+            );
+        }
     }
 
     #[test]

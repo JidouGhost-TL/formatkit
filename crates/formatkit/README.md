@@ -19,8 +19,13 @@ Enable additional crates as needed:
 - `archive` — `formatkit::archive` (`formatkit-archive`)
 - `pixel` — `formatkit::pixel` (`formatkit-pixel`)
 - `codec` — `formatkit::codec` (`formatkit-codec`)
+- `image` — `formatkit::image` (`formatkit-image`: `png`, `gif`, `pcx`, `tga`)
+- `dds` — enables `formatkit-image/dds`
+- `deflate` — enables DEFLATE compression in `formatkit-codec` and `formatkit-image`
+- `audio` — `formatkit::audio` (`formatkit-audio`: `wav`, `ima-adpcm`, `smf`, `sf2`)
 - `patch` — `formatkit::patch` (`formatkit-patch`)
 - `gltf` — `formatkit::gltf` (`formatkit-gltf`)
+- `gltf-png` — enables `formatkit-gltf/png` embedded PNG texture encoding
 - `corpus` — `formatkit::corpus` (`formatkit-corpus`) and `formatkit::corpus_test` (`formatkit-corpus-test`)
 
 Individual crates can also be depended on directly without the umbrella.

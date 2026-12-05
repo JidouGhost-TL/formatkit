@@ -8,9 +8,9 @@ helpers.
 
 - `gltf` — `GltfBuilder` for meshes, primitives, PBR and `KHR_materials_unlit`
   materials, embedded PNG or external images, samplers, skins, morph targets,
-  nodes (TRS or matrix), and animations (`LINEAR` and `CUBICSPLINE`), emitting
-  `.glb` (`try_finish_glb` / `finish_glb`) or split `.gltf` + `.bin` + textures
-  (`finish_split`).
+  nodes (TRS or matrix), and animations (`LINEAR`, `STEP`, and `CUBICSPLINE`), emitting
+  `.glb` (`try_finish_glb`) or split `.gltf` + `.bin` + textures
+  (`try_finish_split` / `finish_split`).
 - `glb` — Strict `read_glb` and `write_glb` container framing with 4-byte
   alignment and chunk bounds checks.
 - `json` — Compact, zero-dependency JSON value tree and serializer.
@@ -20,7 +20,7 @@ helpers.
 ## Features
 
 - `png` (enabled by default): enables embedded RGBA-to-PNG texture encoding via
-  `formatkit_codec::png`.
+  `formatkit_image::png`.
 
 ## License
 

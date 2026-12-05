@@ -128,6 +128,23 @@ pub enum RleTermination {
     ZeroFlag,
     /// Decode until `src` is exhausted, using `expected_units` as the maximum unit ceiling.
     EndOfInput,
+    /// Stop cleanly upon either reading a raw flag value of `0` (consuming the
+    /// terminator) or exhausting `src`, using `expected_units` as the maximum
+    /// unit ceiling.
+    ZeroFlagOrEndOfInput,
+}
+
+/// How [`decode_high_bit_rle`] handles a packet whose decoded count is `0`
+/// (possible when `min_run_len == 0` or `min_literal_len == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RleZeroCountPolicy {
+    /// Treat a zero-count packet as a valid 1-flag no-op (default).
+    #[default]
+    Allow,
+    /// Reject a zero-count packet with [`Error::InvalidField`].
+    Reject,
+    /// Treat a zero-count packet as a clean end-of-stream terminator.
+    EndOfStream,
 }
 
 /// Configuration for a high-bit-flag packet RLE stream.
@@ -136,9 +153,9 @@ pub enum RleTermination {
 pub struct HighBitRleConfig {
     /// Byte width of one atomic unit (for example `1` for bytes or `1..=4` for pixels).
     pub unit_bytes: usize,
-    /// Minimum repeat count encoded by a run packet.
+    /// Minimum repeat count encoded by a run packet (may be `0`).
     pub min_run_len: usize,
-    /// Minimum unit count encoded by a literal packet.
+    /// Minimum unit count encoded by a literal packet (may be `0`).
     pub min_literal_len: usize,
     /// High-bit polarity selecting run vs. literal packets (default [`RleFlagPolarity::RunIsHigh`]).
     pub polarity: RleFlagPolarity,
@@ -146,13 +163,16 @@ pub struct HighBitRleConfig {
     pub flag_width: RleFlagWidth,
     /// Stream termination rule (default [`RleTermination::ExactUnits`]).
     pub termination: RleTermination,
+    /// Policy when a decoded packet has `count == 0` (default [`RleZeroCountPolicy::Allow`]).
+    pub zero_count_policy: RleZeroCountPolicy,
 }
 
 impl HighBitRleConfig {
     /// Byte-oriented packet RLE with runs of `3..=130` and literals of `1..=128`.
     pub const BYTE_RUN3: Self = Self::new(1, 3, 1);
 
-    /// Construct a new [`HighBitRleConfig`] with default `U8`, `RunIsHigh`, and `ExactUnits`.
+    /// Construct a new [`HighBitRleConfig`] with default `U8`, `RunIsHigh`, `ExactUnits`,
+    /// and [`RleZeroCountPolicy::Allow`].
     #[must_use]
     pub const fn new(unit_bytes: usize, min_run_len: usize, min_literal_len: usize) -> Self {
         Self {
@@ -162,6 +182,7 @@ impl HighBitRleConfig {
             polarity: RleFlagPolarity::RunIsHigh,
             flag_width: RleFlagWidth::U8,
             termination: RleTermination::ExactUnits,
+            zero_count_policy: RleZeroCountPolicy::Allow,
         }
     }
 
@@ -213,22 +234,17 @@ impl HighBitRleConfig {
         self
     }
 
+    /// Set [`HighBitRleConfig::zero_count_policy`].
+    #[must_use]
+    pub const fn with_zero_count_policy(mut self, policy: RleZeroCountPolicy) -> Self {
+        self.zero_count_policy = policy;
+        self
+    }
+
     fn validate(self) -> Result<()> {
         if self.unit_bytes == 0 {
             return Err(Error::InvalidField {
                 what: "RLE unit_bytes",
-                value: 0,
-            });
-        }
-        if self.min_run_len == 0 {
-            return Err(Error::InvalidField {
-                what: "RLE min_run_len",
-                value: 0,
-            });
-        }
-        if self.min_literal_len == 0 {
-            return Err(Error::InvalidField {
-                what: "RLE min_literal_len",
                 value: 0,
             });
         }
@@ -239,8 +255,9 @@ impl HighBitRleConfig {
 /// Decode a high-bit-flag packet RLE stream according to `config`.
 ///
 /// Under [`RleTermination::ExactUnits`], decodes exactly `expected_units` units.
-/// Under [`RleTermination::ZeroFlag`] or [`RleTermination::EndOfInput`],
-/// `expected_units` acts as the maximum unit ceiling.
+/// Under [`RleTermination::ZeroFlag`], [`RleTermination::EndOfInput`], or
+/// [`RleTermination::ZeroFlagOrEndOfInput`], `expected_units` acts as the
+/// maximum unit ceiling.
 pub fn decode_high_bit_rle(
     src: &[u8],
     expected_units: usize,
@@ -255,6 +272,10 @@ pub fn decode_high_bit_rle(
     let mut units_written = 0usize;
     let high_bit = config.flag_width.high_bit();
     let mask = config.flag_width.count_mask();
+    let zero_flag_term = matches!(
+        config.termination,
+        RleTermination::ZeroFlag | RleTermination::ZeroFlagOrEndOfInput
+    );
 
     loop {
         match config.termination {
@@ -263,7 +284,7 @@ pub fn decode_high_bit_rle(
                     break;
                 }
             }
-            RleTermination::EndOfInput => {
+            RleTermination::EndOfInput | RleTermination::ZeroFlagOrEndOfInput => {
                 if cursor >= src.len() {
                     break;
                 }
@@ -272,7 +293,7 @@ pub fn decode_high_bit_rle(
         }
 
         let flag = config.flag_width.read(src, &mut cursor)?;
-        if config.termination == RleTermination::ZeroFlag && flag == 0 {
+        if zero_flag_term && flag == 0 {
             break;
         }
 
@@ -282,7 +303,7 @@ pub fn decode_high_bit_rle(
             RleFlagPolarity::RunIsLow => !high_set,
         };
         let raw_count = usize::from(flag & mask);
-        let bias = if config.termination == RleTermination::ZeroFlag && !high_set {
+        let bias = if zero_flag_term && !high_set {
             // raw_count is guaranteed >= 1 because flag != 0 and high_bit is clear.
             raw_count - 1
         } else {
@@ -293,6 +314,31 @@ pub fn decode_high_bit_rle(
             let count = bias
                 .checked_add(config.min_run_len)
                 .ok_or_else(|| Error::Malformed("RLE run length overflow".into()))?;
+            if count == 0 {
+                match config.zero_count_policy {
+                    RleZeroCountPolicy::Allow => {
+                        let end = cursor.checked_add(config.unit_bytes).ok_or_else(|| {
+                            Error::Malformed("RLE run packet offset overflow".into())
+                        })?;
+                        if end > src.len() {
+                            return Err(Error::Truncated {
+                                offset: cursor,
+                                needed: config.unit_bytes,
+                                available: src.len().saturating_sub(cursor),
+                            });
+                        }
+                        cursor = end;
+                        continue;
+                    }
+                    RleZeroCountPolicy::Reject => {
+                        return Err(Error::InvalidField {
+                            what: "RLE run count",
+                            value: 0,
+                        });
+                    }
+                    RleZeroCountPolicy::EndOfStream => break,
+                }
+            }
             let next_units = units_written
                 .checked_add(count)
                 .filter(|&total| total <= expected_units)
@@ -316,6 +362,18 @@ pub fn decode_high_bit_rle(
             let count = bias
                 .checked_add(config.min_literal_len)
                 .ok_or_else(|| Error::Malformed("RLE literal length overflow".into()))?;
+            if count == 0 {
+                match config.zero_count_policy {
+                    RleZeroCountPolicy::Allow => continue,
+                    RleZeroCountPolicy::Reject => {
+                        return Err(Error::InvalidField {
+                            what: "RLE literal count",
+                            value: 0,
+                        });
+                    }
+                    RleZeroCountPolicy::EndOfStream => break,
+                }
+            }
             let next_units = units_written
                 .checked_add(count)
                 .filter(|&total| total <= expected_units)
@@ -339,6 +397,12 @@ pub fn decode_high_bit_rle(
         }
     }
 
+    if config.termination == RleTermination::ExactUnits && units_written < expected_units {
+        return Err(Error::Malformed(
+            "RLE stream ended before expected_units were produced".into(),
+        ));
+    }
+
     Ok(DecodeOutcome {
         bytes: out,
         consumed: cursor,
@@ -348,9 +412,9 @@ pub fn decode_high_bit_rle(
 /// Encode `src` (whose length must be a multiple of `config.unit_bytes`) using
 /// high-bit-flag packet RLE.
 ///
-/// When [`HighBitRleConfig::termination`] is [`RleTermination::ZeroFlag`],
-/// appends a trailing zero flag terminator and ensures no low-polarity packet
-/// encodes a raw `0` flag.
+/// When [`HighBitRleConfig::termination`] is [`RleTermination::ZeroFlag`] or
+/// [`RleTermination::ZeroFlagOrEndOfInput`], appends a trailing zero flag
+/// terminator and ensures no low-polarity packet encodes a raw `0` flag.
 pub fn encode_high_bit_rle(src: &[u8], config: HighBitRleConfig) -> Result<Vec<u8>> {
     config.validate()?;
     if !src.len().is_multiple_of(config.unit_bytes) {
@@ -359,9 +423,13 @@ pub fn encode_high_bit_rle(src: &[u8], config: HighBitRleConfig) -> Result<Vec<u
             value: src.len() as u64,
         });
     }
+    let zero_flag = matches!(
+        config.termination,
+        RleTermination::ZeroFlag | RleTermination::ZeroFlagOrEndOfInput
+    );
     let mut out = Vec::new();
     if src.is_empty() {
-        if config.termination == RleTermination::ZeroFlag {
+        if zero_flag {
             config.flag_width.write(&mut out, 0);
         }
         return Ok(out);
@@ -371,7 +439,6 @@ pub fn encode_high_bit_rle(src: &[u8], config: HighBitRleConfig) -> Result<Vec<u
     let total_units = src.len() / unit_bytes;
     let high_bit = config.flag_width.high_bit();
     let mask = usize::from(config.flag_width.count_mask());
-    let zero_flag = config.termination == RleTermination::ZeroFlag;
 
     let run_uses_high = config.polarity == RleFlagPolarity::RunIsHigh;
     let lit_uses_high = !run_uses_high;
@@ -441,12 +508,73 @@ pub fn encode_high_bit_rle(src: &[u8], config: HighBitRleConfig) -> Result<Vec<u
     Ok(out)
 }
 
+/// Configuration for double-byte (adjacent-duplicate) RLE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DoubleByteRleConfig {
+    /// Base run length added to the count byte `extra` (`total = count_bias + extra`).
+    ///
+    /// Default is `2`, so `[b, b, extra]` emits `2 + extra` copies (`2..=257`).
+    pub count_bias: usize,
+    /// Maximum run length emitted per packet when encoding (clamped to `count_bias + 255`).
+    pub max_run_len: usize,
+    /// Whether `[b, b, 0]` terminates the stream cleanly instead of emitting `count_bias` copies.
+    pub zero_extra_terminates: bool,
+}
+
+impl DoubleByteRleConfig {
+    /// Standard double-byte RLE (`count_bias = 2`, `max_run_len = 257`, no zero-extra terminator).
+    pub const STANDARD: Self = Self {
+        count_bias: 2,
+        max_run_len: 257,
+        zero_extra_terminates: false,
+    };
+
+    /// Construct the standard [`DoubleByteRleConfig`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::STANDARD
+    }
+
+    /// Set [`DoubleByteRleConfig::count_bias`].
+    #[must_use]
+    pub const fn with_count_bias(mut self, count_bias: usize) -> Self {
+        self.count_bias = count_bias;
+        self
+    }
+
+    /// Set [`DoubleByteRleConfig::max_run_len`].
+    #[must_use]
+    pub const fn with_max_run_len(mut self, max_run_len: usize) -> Self {
+        self.max_run_len = max_run_len;
+        self
+    }
+
+    /// Set [`DoubleByteRleConfig::zero_extra_terminates`].
+    #[must_use]
+    pub const fn with_zero_extra_terminates(mut self, zero_extra_terminates: bool) -> Self {
+        self.zero_extra_terminates = zero_extra_terminates;
+        self
+    }
+}
+
+impl Default for DoubleByteRleConfig {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
 /// Decode a double-byte (adjacent-duplicate) RLE stream up to `max_output` bytes.
 ///
 /// Whenever two consecutive equal bytes `b, b` appear in `src`, the following
-/// byte `extra` specifies `extra` additional copies of `b` (`2 + extra` total).
-/// Non-duplicate bytes are copied verbatim.
-pub fn decode_double_byte_rle(src: &[u8], max_output: usize) -> Result<DecodeOutcome> {
+/// byte `extra` specifies `config.count_bias + extra` total copies of `b`
+/// (unless `config.zero_extra_terminates && extra == 0`, which ends the stream
+/// cleanly). Non-duplicate bytes are copied verbatim.
+pub fn decode_double_byte_rle(
+    src: &[u8],
+    max_output: usize,
+    config: DoubleByteRleConfig,
+) -> Result<DecodeOutcome> {
     let mut out = Vec::with_capacity(src.len().min(max_output).min(64 * 1024));
     let mut i = 0usize;
     while i < src.len() {
@@ -457,16 +585,27 @@ pub fn decode_double_byte_rle(src: &[u8], max_output: usize) -> Result<DecodeOut
                 needed: 1,
                 available: 0,
             })?;
-            let count = 2usize + usize::from(extra);
-            if out.len().saturating_add(count) > max_output {
+            i += 3;
+            if config.zero_extra_terminates && extra == 0 {
+                break;
+            }
+            let count = config
+                .count_bias
+                .checked_add(usize::from(extra))
+                .ok_or_else(|| Error::Malformed("double-byte RLE count overflow".into()))?;
+            let next_len = out.len().checked_add(count).ok_or(Error::ResourceLimit {
+                resource: "double-byte RLE output bytes",
+                requested: u64::MAX,
+                limit: max_output as u64,
+            })?;
+            if next_len > max_output {
                 return Err(Error::ResourceLimit {
                     resource: "double-byte RLE output bytes",
-                    requested: out.len().saturating_add(count) as u64,
+                    requested: next_len as u64,
                     limit: max_output as u64,
                 });
             }
-            out.resize(out.len() + count, b);
-            i += 3;
+            out.resize(next_len, b);
         } else {
             if out.len() >= max_output {
                 return Err(Error::ResourceLimit {
@@ -485,27 +624,55 @@ pub fn decode_double_byte_rle(src: &[u8], max_output: usize) -> Result<DecodeOut
     })
 }
 
-/// Encode `src` using double-byte (adjacent-duplicate) RLE.
+/// Encode `src` using double-byte (adjacent-duplicate) RLE according to `config`.
 ///
-/// Inverse of [`decode_double_byte_rle`]: any run of `2..=257` identical bytes
-/// `b` is emitted as `[b, b, (len - 2) as u8]`, and singletons are emitted verbatim.
-pub fn encode_double_byte_rle(src: &[u8]) -> Result<Vec<u8>> {
+/// Inverse of [`decode_double_byte_rle`]: any run of `2..=max_run` identical bytes
+/// `b` is emitted as `[b, b, (len - config.count_bias) as u8]`, and singletons are
+/// emitted verbatim.
+pub fn encode_double_byte_rle(src: &[u8], config: DoubleByteRleConfig) -> Result<Vec<u8>> {
+    let min_extra = usize::from(config.zero_extra_terminates);
+    let min_run = config.count_bias.saturating_add(min_extra);
+    let max_encodable = config.count_bias.saturating_add(255);
+    let max_run = config.max_run_len.min(max_encodable);
+    if max_run < 2 || min_run > max_run || config.count_bias > 2 {
+        return Err(Error::InvalidField {
+            what: "double-byte RLE config",
+            value: config.max_run_len as u64,
+        });
+    }
     let mut out = Vec::with_capacity(src.len());
     let mut i = 0usize;
     while i < src.len() {
         let b = src[i];
-        let mut run = 1usize;
-        while i + run < src.len() && run < 257 && src[i + run] == b {
-            run += 1;
+        let mut total_run = 1usize;
+        while i + total_run < src.len() && src[i + total_run] == b {
+            total_run += 1;
         }
-        if run >= 2 {
-            out.push(b);
-            out.push(b);
-            out.push((run - 2) as u8);
-        } else {
-            out.push(b);
+        let mut rem = total_run;
+        while rem > 0 {
+            if rem == 1 {
+                out.push(b);
+                rem = 0;
+            } else if rem < min_run {
+                return Err(Error::Unsupported(
+                    "double-byte RLE cannot encode 2-byte run with current config".into(),
+                ));
+            } else {
+                let mut chunk = rem.min(max_run);
+                let leftover = rem - chunk;
+                if leftover >= 2 && leftover < min_run {
+                    let reduce = min_run - leftover;
+                    if chunk >= min_run + reduce {
+                        chunk -= reduce;
+                    }
+                }
+                out.push(b);
+                out.push(b);
+                out.push((chunk - config.count_bias) as u8);
+                rem -= chunk;
+            }
         }
-        i += run;
+        i += total_run;
     }
     Ok(out)
 }
@@ -719,21 +886,83 @@ mod tests {
         data.extend_from_slice(b"XYZ");
         data.extend(core::iter::repeat_n(0x00, 257));
 
-        let encoded = encode_double_byte_rle(&data).unwrap();
+        let encoded = encode_double_byte_rle(&data, DoubleByteRleConfig::STANDARD).unwrap();
         assert!(encoded.len() < data.len());
-        let decoded = decode_double_byte_rle(&encoded, data.len()).unwrap();
+        let decoded =
+            decode_double_byte_rle(&encoded, data.len(), DoubleByteRleConfig::STANDARD).unwrap();
         assert_eq!(decoded.bytes, data);
         assert_eq!(decoded.consumed, encoded.len());
 
         // Truncated count byte after duplicate.
         assert!(matches!(
-            decode_double_byte_rle(b"AA", 16),
+            decode_double_byte_rle(b"AA", 16, DoubleByteRleConfig::STANDARD),
             Err(Error::Truncated { .. })
         ));
         // Output limit exceeded.
         assert!(matches!(
-            decode_double_byte_rle(&[b'A', b'A', 10], 5),
+            decode_double_byte_rle(&[b'A', b'A', 10], 5, DoubleByteRleConfig::STANDARD),
             Err(Error::ResourceLimit { .. })
+        ));
+
+        // Zero-extra termination stops early and leaves trailing bytes unconsumed.
+        let zcfg = DoubleByteRleConfig::STANDARD.with_zero_extra_terminates(true);
+        let zdec = decode_double_byte_rle(&[b'X', b'A', b'A', 0, b'Y'], 16, zcfg).unwrap();
+        assert_eq!(zdec.bytes, b"X");
+        assert_eq!(zdec.consumed, 4);
+
+        // Long runs (e.g. 259 bytes) split cleanly under zero-extra termination without leaving an unencodable 2-byte tail.
+        let run259 = vec![b'Z'; 259];
+        let enc259 = encode_double_byte_rle(&run259, zcfg).unwrap();
+        let dec259 = decode_double_byte_rle(&enc259, 259, zcfg).unwrap();
+        assert_eq!(dec259.bytes, run259);
+        assert_eq!(dec259.consumed, enc259.len());
+
+        // Invalid config: count_bias=1 + max_run_len=1 cannot emit valid double-byte RLE.
+        let bad_cfg = DoubleByteRleConfig::STANDARD
+            .with_count_bias(1)
+            .with_max_run_len(1);
+        assert!(matches!(
+            encode_double_byte_rle(b"AA", bad_cfg),
+            Err(Error::InvalidField { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_count_policy_and_zero_flag_or_eof_work() {
+        // Zero-count run packet under Allow still consumes its unit_bytes operand.
+        let allow_cfg = HighBitRleConfig::new(1, 0, 1)
+            .with_termination(RleTermination::ZeroFlagOrEndOfInput)
+            .with_zero_count_policy(RleZeroCountPolicy::Allow);
+        // Literal 1 ('A' -> flag 0x01 because zero_flag shifts low polarity), 0x80 zero-count run with operand 0x99, EOF.
+        let dec = decode_high_bit_rle(&[0x01, b'A', 0x80, 0x99], 16, allow_cfg).unwrap();
+        assert_eq!(dec.bytes, b"A");
+        assert_eq!(dec.consumed, 4);
+        // Missing operand after 0x80 under Allow returns Truncated.
+        assert!(matches!(
+            decode_high_bit_rle(&[0x01, b'A', 0x80], 16, allow_cfg),
+            Err(Error::Truncated { .. })
+        ));
+
+        // Same stream with Reject fails on 0x80.
+        let reject_cfg = allow_cfg.with_zero_count_policy(RleZeroCountPolicy::Reject);
+        assert!(matches!(
+            decode_high_bit_rle(&[0x01, b'A', 0x80], 16, reject_cfg),
+            Err(Error::InvalidField { .. })
+        ));
+
+        // Same stream with EndOfStream stops at 0x80 and leaves trailing bytes unconsumed.
+        let eos_cfg = allow_cfg.with_zero_count_policy(RleZeroCountPolicy::EndOfStream);
+        let dec = decode_high_bit_rle(&[0x01, b'A', 0x80, 0x01, b'B'], 16, eos_cfg).unwrap();
+        assert_eq!(dec.bytes, b"A");
+        assert_eq!(dec.consumed, 3);
+
+        // Under ExactUnits, EndOfStream must reject short decodes (produced < expected_units).
+        let exact_eos_cfg = HighBitRleConfig::new(1, 0, 1)
+            .with_termination(RleTermination::ExactUnits)
+            .with_zero_count_policy(RleZeroCountPolicy::EndOfStream);
+        assert!(matches!(
+            decode_high_bit_rle(&[0x00, b'A', 0x80], 4, exact_eos_cfg),
+            Err(Error::Malformed(_))
         ));
     }
 }

@@ -15,7 +15,8 @@ fn ips_growth_emits_zero_padding_records_without_eof_size() {
                 ApplyOptions {
                     growth: GrowthPolicy::ZeroFill,
                     ..ApplyOptions::default()
-                }
+                },
+                target.len(),
             )
             .unwrap(),
         target

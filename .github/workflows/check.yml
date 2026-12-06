@@ -2,6 +2,19 @@ name: check
 on: [push, pull_request]
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.1
+      - run: cargo check --workspace --all-targets --all-features --locked
+      - run: cargo test --workspace --all-features --locked
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -10,10 +23,10 @@ jobs:
           toolchain: 1.94.1
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
-      - run: cargo test --workspace --all-features --locked
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: python3 tools/check-public.py
+      - run: python3 tools/check-capabilities.py
   no-std:
     runs-on: ubuntu-latest
     steps:
@@ -24,11 +37,3 @@ jobs:
           components: clippy
           targets: thumbv7em-none-eabi
       - run: tools/check-no-std.sh
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.94.1
-      - run: cargo check --workspace --all-features --locked

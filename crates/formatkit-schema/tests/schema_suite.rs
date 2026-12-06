@@ -4,13 +4,16 @@ use std::collections::BTreeMap;
 
 use formatkit_core::{DigestProvider, Endian};
 use formatkit_layout::{Charmap, CharmapEntry};
+#[cfg(feature = "csv")]
+use formatkit_schema::csv_to_edits;
 use formatkit_schema::{
-    decode, patch, verify, BodySpec, Bounds, ByteRange, ChecksumAlgorithm, ChecksumSpec,
-    CodecDispatchSpec, CountSpec, CoverageMode, DecodedDoc, DirectoryIntField, DirectoryNameField,
-    DirectorySpec, FieldCondition, FieldEdit, FieldSpec, FieldType, GuardSpec, LutInvariants,
-    Monotonicity, NamedSegment, NoopHooks, PointerEncoding, PointerIndexSpec, RelayoutPolicy,
-    ScalarType, ScalarWidth, SchemaDoc, SchemaError, SchemaHooks, SegmentMapping, SentinelSpec,
-    SlotSpec, TaggedUnionSpec, TargetPayloadSpec, TextEncoding, TransformSpec, Value, VariantSpec,
+    compute_checksum, decode, patch, verify, BodySpec, Bounds, ByteRange, ChecksumAlgorithm,
+    ChecksumSpec, CodecDispatchSpec, CountSpec, CoverageMode, DecodedDoc, DirectoryIntField,
+    DirectoryNameField, DirectorySpec, FieldCondition, FieldEdit, FieldSpec, FieldType,
+    FieldUiMeta, GuardSpec, LutInvariants, Monotonicity, NamedSegment, NoopHooks, PointerEncoding,
+    PointerIndexSpec, RelayoutPolicy, ScalarType, ScalarWidth, SchemaDoc, SchemaError, SchemaHooks,
+    SegmentMapping, SentinelSpec, SlotSpec, TaggedUnionSpec, TargetPayloadSpec, TextEncoding,
+    TransformSpec, Value, VariantSpec,
 };
 
 /// 1. Fixed-stride record table + tagged union + sentinel row + Exact tiling + in-place patch
@@ -2022,4 +2025,1019 @@ fn p1_7_copy_group_rejects_conflicting_edits() {
     .expect("consistent CopyGroup edits should succeed");
     assert_eq!(&ok[0..4], &10u32.to_le_bytes());
     assert_eq!(&ok[4..8], &10u32.to_le_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 Hardening Regression Tests
+// ---------------------------------------------------------------------------
+
+/// R2 P0.1: `RecordTable` patching enforces `terminator` (`IgnoreLastRow` and `FieldEquals`).
+#[test]
+fn r2_p0_1_record_table_patch_enforces_terminator() {
+    // 1. IgnoreLastRow: 3 physical rows -> only rows 0 and 1 are active.
+    let schema_ignore = SchemaDoc::new(
+        "synthetic.rt_ignore_last",
+        Endian::Little,
+        BodySpec::RecordTable {
+            header_bytes: 0,
+            trailer_bytes: 0,
+            stride: 2,
+            count: CountSpec::Fixed { count: 3 },
+            terminator: Some(SentinelSpec::IgnoreLastRow),
+            fields: vec![FieldSpec::new("val", 0, FieldType::U16)],
+            discriminator: None,
+        },
+    );
+    let blob = [1u8, 0, 2, 0, 0xFF, 0xFF];
+    let err = patch(
+        &schema_ignore,
+        &blob,
+        &[FieldEdit::new("rows[2].val", Value::UInt(99))],
+        &NoopHooks,
+    )
+    .expect_err("editing ignored last row must fail");
+    assert!(matches!(err, SchemaError::EditFailed { .. }));
+
+    let ok = patch(
+        &schema_ignore,
+        &blob,
+        &[FieldEdit::new("rows[1].val", Value::UInt(42))],
+        &NoopHooks,
+    )
+    .expect("editing active row must succeed");
+    assert_eq!(&ok[2..4], &42u16.to_le_bytes());
+
+    // 2. FieldEquals sentinel at row 1: only row 0 is active.
+    let schema_sent = SchemaDoc::new(
+        "synthetic.rt_field_sentinel",
+        Endian::Little,
+        BodySpec::RecordTable {
+            header_bytes: 0,
+            trailer_bytes: 0,
+            stride: 2,
+            count: CountSpec::UntilSentinel,
+            terminator: Some(SentinelSpec::FieldEquals {
+                offset: 0,
+                width: ScalarWidth::U16,
+                endian: None,
+                value: 0xFFFF,
+            }),
+            fields: vec![FieldSpec::new("val", 0, FieldType::U16)],
+            discriminator: None,
+        },
+    );
+    let blob2 = [10u8, 0, 0xFF, 0xFF, 20, 0];
+    let err_sent = patch(
+        &schema_sent,
+        &blob2,
+        &[FieldEdit::new("rows[1].val", Value::UInt(5))],
+        &NoopHooks,
+    )
+    .expect_err("editing sentinel row must fail");
+    assert!(matches!(err_sent, SchemaError::EditFailed { .. }));
+    let err_after = patch(
+        &schema_sent,
+        &blob2,
+        &[FieldEdit::new("rows[2].val", Value::UInt(5))],
+        &NoopHooks,
+    )
+    .expect_err("editing row after sentinel must fail");
+    assert!(matches!(err_after, SchemaError::EditFailed { .. }));
+}
+
+/// R2 P0.2: UTF-16LE/BE terminator alignment, empty terminator rejection, and embedded terminator rejection.
+#[test]
+fn r2_p0_2_utf16_terminator_alignment_and_embedded_rejection() {
+    // UTF-16LE code units: 0x0041 ('A' = [0x41, 0x00]), 0x0100 ([0x00, 0x01]), 0x0000 ([0x00, 0x00])
+    // Notice bytes 1..3 are [0x00, 0x00] across a code-unit boundary!
+    // Stepping by 2 must NOT stop at byte 1; it must stop at byte 4.
+    let blob: [u8; 6] = [0x41, 0x00, 0x00, 0x01, 0x00, 0x00];
+    let schema = SchemaDoc::new(
+        "synthetic.utf16_term",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "label",
+                0,
+                FieldType::TerminatedString {
+                    encoding: TextEncoding::Utf16Le,
+                    terminator: vec![0x00, 0x00],
+                    max_len: 6,
+                },
+            )],
+        },
+    );
+    let doc = decode(&schema, &blob, &NoopHooks).expect("decode aligned UTF-16LE");
+    assert_eq!(
+        doc.value
+            .as_object()
+            .unwrap()
+            .get("label")
+            .unwrap()
+            .as_str(),
+        Some("A\u{0100}")
+    );
+
+    // Embedded NUL in UTF-16LE edit must be rejected.
+    let err_emb = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("label", Value::String("A\0".into()))],
+        &NoopHooks,
+    )
+    .expect_err("embedded terminator must be rejected");
+    assert!(matches!(err_emb, SchemaError::EditFailed { .. }));
+
+    // Empty terminator in FieldType::TerminatedString must be rejected on decode and patch.
+    let bad_schema = SchemaDoc::new(
+        "synthetic.empty_term_field",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "s",
+                0,
+                FieldType::TerminatedString {
+                    encoding: TextEncoding::Ascii,
+                    terminator: vec![],
+                    max_len: 4,
+                },
+            )],
+        },
+    );
+    assert!(matches!(
+        decode(&bad_schema, b"ABCD", &NoopHooks),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+    assert!(matches!(
+        patch(
+            &bad_schema,
+            b"ABCD",
+            &[FieldEdit::new("s", Value::String("X".into()))],
+            &NoopHooks
+        ),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+}
+
+/// R2 P0.3: `SegmentMap` `u64` overflow in `encode_pointer` returns `EditFailed` without panic.
+#[test]
+fn r2_p0_3_segment_map_encode_pointer_overflow() {
+    let schema = SchemaDoc::new(
+        "synthetic.segmap_overflow",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 8,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U64,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::SegmentMap {
+                    segments: vec![SegmentMapping {
+                        vaddr: u64::MAX - 2,
+                        file_offset: 8,
+                        size: 32,
+                    }],
+                },
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: vec![0],
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
+        },
+    );
+    // Entry 0 points to vaddr u64::MAX - 2 -> file_offset 8 ("A\0")
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&(u64::MAX - 2).to_le_bytes());
+    blob.extend_from_slice(b"A\0");
+    // Growing string relocates to file_offset 10 -> delta 2 -> vaddr u64::MAX (ok)
+    // Add 2 more bytes so relocation lands at file_offset 12 -> delta 4 -> overflows u64!
+    blob.extend_from_slice(&[0, 0]);
+    let err = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("entries[0]", Value::String("LONG".into()))],
+        &NoopHooks,
+    )
+    .expect_err("SegmentMap u64 overflow must return EditFailed");
+    assert!(matches!(err, SchemaError::EditFailed { .. }));
+}
+
+/// R2 P0.4: Out-of-bounds checksum claim does not panic or overflow `claimed_bytes` in `verify`.
+#[test]
+fn r2_p0_4_verify_out_of_bounds_checksum_safe() {
+    let mut schema = SchemaDoc::new(
+        "synthetic.oob_checksum",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("x", 0, FieldType::U16)],
+        },
+    );
+    schema.checksums.push(ChecksumSpec {
+        name: "bad".into(),
+        algorithm: ChecksumAlgorithm::Sum16,
+        covered_ranges: vec![ByteRange::new(0, 2)],
+        stored_offset: usize::MAX - 1,
+        stored_width: 4,
+        endian: None,
+        zero_stored_field: false,
+        seed: None,
+        xor_out: None,
+    });
+    let report = verify(&schema, &[1, 2], &NoopHooks);
+    assert!(!report.ok);
+    assert_eq!(report.claimed_bytes, 2);
+}
+
+/// R2 P0.5: Unbounded `pool_base` / `alignment` rejected before OOM allocation.
+#[test]
+fn r2_p0_5_pointer_table_unbounded_pool_base_and_alignment_rejected() {
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&4u32.to_le_bytes());
+    blob.extend_from_slice(b"HI\0");
+
+    let schema_big_pool = SchemaDoc::new(
+        "synthetic.big_pool_base",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: vec![0],
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::RebuildPool {
+                pool_base: 512 * 1024 * 1024,
+                alignment: 1,
+                pad_byte: 0,
+            },
+        },
+    );
+    let err_pool = patch(
+        &schema_big_pool,
+        &blob,
+        &[FieldEdit::new("entries[0]", Value::String("OK".into()))],
+        &NoopHooks,
+    )
+    .expect_err("huge pool_base must be rejected");
+    assert!(matches!(
+        err_pool,
+        SchemaError::Core(formatkit_core::Error::ResourceLimit { .. })
+    ));
+
+    let schema_big_align = SchemaDoc::new(
+        "synthetic.big_align",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 1 << 20,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: vec![0],
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
+        },
+    );
+    let err_align = patch(
+        &schema_big_align,
+        &blob,
+        &[FieldEdit::new("entries[0]", Value::String("LONGER".into()))],
+        &NoopHooks,
+    )
+    .expect_err("excessive alignment must be rejected");
+    assert!(matches!(err_align, SchemaError::InvalidSchema(_)));
+}
+
+/// R2 P1.6: UTF-16LE/BE `FixedString` trims 2-byte pad code units cleanly.
+#[test]
+fn r2_p1_utf16_fixed_string_pad_trim_and_patch() {
+    // U+2020 ('†' in UTF-16LE = [0x20, 0x20]) followed by UTF-16LE space pad [0x20, 0x00].
+    // Single-byte trimming would strip 0x20 from U+2020 or leave an odd byte!
+    let blob: [u8; 6] = [0x20, 0x20, 0x20, 0x00, 0x20, 0x00];
+    let schema = SchemaDoc::new(
+        "synthetic.utf16_fixed_pad",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "name",
+                0,
+                FieldType::FixedString {
+                    len: 6,
+                    encoding: TextEncoding::Utf16Le,
+                    pad: 0x20,
+                    trim: true,
+                },
+            )],
+        },
+    );
+    let doc = decode(&schema, &blob, &NoopHooks).expect("decode UTF-16LE FixedString");
+    assert_eq!(
+        doc.value.as_object().unwrap().get("name").unwrap().as_str(),
+        Some("\u{2020}")
+    );
+
+    let patched = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("name", Value::String("A".into()))],
+        &NoopHooks,
+    )
+    .expect("patch UTF-16LE FixedString");
+    assert_eq!(patched, vec![0x41, 0x00, 0x20, 0x00, 0x20, 0x00]);
+    let redecoded = decode(&schema, &patched, &NoopHooks).expect("redecode UTF-16LE FixedString");
+    assert_eq!(
+        redecoded
+            .value
+            .as_object()
+            .unwrap()
+            .get("name")
+            .unwrap()
+            .as_str(),
+        Some("A")
+    );
+}
+
+/// R2 P1.7: `PointerEncoding::SizeTable` supports `InPlace` same-size and `RebuildPool` variable-size patching.
+#[test]
+fn r2_p1_size_table_in_place_and_rebuild_pool_patch() {
+    let make_schema = |policy| {
+        SchemaDoc::new(
+            "synthetic.size_table_patch",
+            Endian::Little,
+            BodySpec::PointerTable {
+                index: PointerIndexSpec {
+                    table_offset: 0,
+                    entry_stride: 4,
+                    pointer_offset: 0,
+                    pointer_width: ScalarWidth::U32,
+                    endian: None,
+                    count: CountSpec::Fixed { count: 2 },
+                    encoding: PointerEncoding::SizeTable {
+                        pool_base: 8,
+                        align: 4,
+                    },
+                    null_value: None,
+                    alignment: 1,
+                },
+                target: TargetPayloadSpec::RawBytes { len: None },
+                write_policy: policy,
+            },
+        )
+    };
+    // Sizes: 3 (padded to 4), 2 (padded to 4).
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&3u32.to_le_bytes());
+    blob.extend_from_slice(&2u32.to_le_bytes());
+    blob.extend_from_slice(&[1, 2, 3, 0]);
+    blob.extend_from_slice(&[4, 5, 0, 0]);
+
+    // InPlace same-size edit succeeds.
+    let inplace = make_schema(RelayoutPolicy::InPlace);
+    let p_same = patch(
+        &inplace,
+        &blob,
+        &[FieldEdit::new("entries[0]", Value::Bytes(vec![9, 8, 7]))],
+        &NoopHooks,
+    )
+    .expect("InPlace same-size SizeTable edit");
+    assert_eq!(&p_same[8..11], &[9, 8, 7]);
+
+    // InPlace different-size edit fails.
+    assert!(matches!(
+        patch(
+            &inplace,
+            &blob,
+            &[FieldEdit::new("entries[0]", Value::Bytes(vec![9, 8]))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::EditFailed { .. })
+    ));
+
+    // RebuildPool variable-size edit updates sizes and re-aligns pool.
+    let rebuild = make_schema(RelayoutPolicy::RebuildPool {
+        pool_base: 8,
+        alignment: 4,
+        pad_byte: 0xAA,
+    });
+    let p_rebuilt = patch(
+        &rebuild,
+        &blob,
+        &[FieldEdit::new(
+            "entries[0]",
+            Value::Bytes(vec![10, 20, 30, 40, 50]),
+        )],
+        &NoopHooks,
+    )
+    .expect("RebuildPool SizeTable edit");
+    let decoded = decode(&rebuild, &p_rebuilt, &NoopHooks).expect("decode rebuilt SizeTable");
+    let entries = decoded
+        .value
+        .as_object()
+        .unwrap()
+        .get("entries")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(entries[0], Value::Bytes(vec![10, 20, 30, 40, 50]));
+    assert_eq!(entries[1], Value::Bytes(vec![4, 5]));
+}
+
+/// R2 P1.8 & P1.9: `InPlace` rejects aliased/overlapping conflicts; `Canvas` relocates suffix-shared overlaps.
+#[test]
+fn r2_p1_in_place_and_canvas_overlap_conflicts() {
+    // Entry 0 -> offset 8 ("FOOBAR\0"), Entry 1 -> offset 11 ("BAR\0") (suffix-shared!)
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&8u32.to_le_bytes());
+    blob.extend_from_slice(&11u32.to_le_bytes());
+    blob.extend_from_slice(b"FOOBAR\0");
+
+    let make_schema = |policy| {
+        SchemaDoc::new(
+            "synthetic.suffix_share",
+            Endian::Little,
+            BodySpec::PointerTable {
+                index: PointerIndexSpec {
+                    table_offset: 0,
+                    entry_stride: 4,
+                    pointer_offset: 0,
+                    pointer_width: ScalarWidth::U32,
+                    endian: None,
+                    count: CountSpec::Fixed { count: 2 },
+                    encoding: PointerEncoding::FileRelative,
+                    null_value: None,
+                    alignment: 1,
+                },
+                target: TargetPayloadSpec::TerminatedString {
+                    encoding: TextEncoding::Ascii,
+                    terminator: vec![0],
+                    max_len: None,
+                },
+                write_policy: policy,
+            },
+        )
+    };
+
+    // InPlace editing entries[0] to "FOOBAZ" conflicts with unedited entries[1] ("BAR\0").
+    let err_ip = patch(
+        &make_schema(RelayoutPolicy::InPlace),
+        &blob,
+        &[FieldEdit::new("entries[0]", Value::String("FOOBAZ".into()))],
+        &NoopHooks,
+    )
+    .expect_err("InPlace must reject suffix-sharing conflict");
+    assert!(matches!(err_ip, SchemaError::EditFailed { .. }));
+
+    // Canvas editing entries[0] to "FOOBAZ" relocates entries[0] while keeping entries[1] = "BAR".
+    let canvas_schema = make_schema(RelayoutPolicy::Canvas { fill_byte: 0 });
+    let patched = patch(
+        &canvas_schema,
+        &blob,
+        &[FieldEdit::new("entries[0]", Value::String("FOOBAZ".into()))],
+        &NoopHooks,
+    )
+    .expect("Canvas must relocate conflicting suffix-shared entry");
+    let decoded = decode(&canvas_schema, &patched, &NoopHooks).expect("decode canvas");
+    let entries = decoded
+        .value
+        .as_object()
+        .unwrap()
+        .get("entries")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(entries[0].as_str(), Some("FOOBAZ"));
+    assert_eq!(entries[1].as_str(), Some("BAR"));
+}
+
+/// R2 P1.10 & P1.11: `TerminatedString::max_len`, `RawBytes::len`, and `Linear` `align`/`below`.
+#[test]
+fn r2_p1_pointer_table_max_len_raw_bytes_len_and_linear_constraints() {
+    // 1. TerminatedString::max_len enforced on PointerTable patch.
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&4u32.to_le_bytes());
+    blob.extend_from_slice(b"HI\0\0");
+    let schema_max = SchemaDoc::new(
+        "synthetic.pt_max_len",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: vec![0],
+                max_len: Some(4),
+            },
+            write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
+        },
+    );
+    assert!(matches!(
+        patch(
+            &schema_max,
+            &blob,
+            &[FieldEdit::new(
+                "entries[0]",
+                Value::String("TOOLONG".into())
+            )],
+            &NoopHooks,
+        ),
+        Err(SchemaError::EditFailed { .. })
+    ));
+
+    // 2. RawBytes::len enforced on PointerTable patch.
+    let schema_raw = SchemaDoc::new(
+        "synthetic.pt_raw_len",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::RawBytes { len: Some(4) },
+            write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
+        },
+    );
+    assert!(matches!(
+        patch(
+            &schema_raw,
+            &blob,
+            &[FieldEdit::new("entries[0]", Value::Bytes(vec![1, 2]))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::EditFailed { .. })
+    ));
+
+    // 3. Linear pointer `align` & `below` enforced on encode_pointer and Canvas alignment.
+    let mut lin_blob = Vec::new();
+    lin_blob.extend_from_slice(&4u32.to_le_bytes());
+    lin_blob.extend_from_slice(b"A\0\0\0");
+    let schema_lin = SchemaDoc::new(
+        "synthetic.pt_linear_below",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::Linear {
+                    anchor: 0,
+                    add: 0,
+                    shift: 0,
+                    width: 32,
+                    mask: None,
+                    align: 4,
+                    below: Some(8),
+                },
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: vec![0],
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
+        },
+    );
+    // Growing string relocates to offset 8, which violates `below: Some(8)`.
+    assert!(matches!(
+        patch(
+            &schema_lin,
+            &lin_blob,
+            &[FieldEdit::new("entries[0]", Value::String("ABCDEF".into()))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::EditFailed { .. })
+    ));
+}
+
+/// R2 P1.12: Live `FieldCondition` evaluation across multi-edit sequences and nested structs/arrays.
+#[test]
+fn r2_p1_live_field_condition_multi_edit_and_nested_contexts() {
+    let conditional_fields = || {
+        let mut bonus = FieldSpec::new("bonus", 1, FieldType::U8);
+        bonus.condition = Some(FieldCondition::Equals {
+            field: "flag".into(),
+            value: 1,
+        });
+        vec![FieldSpec::new("flag", 0, FieldType::U8), bonus]
+    };
+
+    // 1. Multi-edit sequence in SparseFields: flag = 1 then bonus = 50 succeeds!
+    let sparse = SchemaDoc::new(
+        "synthetic.live_cond_sparse",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: conditional_fields(),
+        },
+    );
+    let blob = [0u8, 0u8];
+    // Editing bonus while flag == 0 fails.
+    assert!(matches!(
+        patch(
+            &sparse,
+            &blob,
+            &[FieldEdit::new("bonus", Value::UInt(50))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::EditFailed { .. })
+    ));
+    // Enabling flag first then editing bonus in the same patch call succeeds!
+    let patched = patch(
+        &sparse,
+        &blob,
+        &[
+            FieldEdit::new("flag", Value::UInt(1)),
+            FieldEdit::new("bonus", Value::UInt(50)),
+        ],
+        &NoopHooks,
+    )
+    .expect("live condition should see prior edit to flag");
+    assert_eq!(patched, vec![1, 50]);
+
+    // 2. Array<Struct> enforces FieldCondition.
+    let arr_schema = SchemaDoc::new(
+        "synthetic.live_cond_arr_struct",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "items",
+                0,
+                FieldType::Array {
+                    elem: Box::new(FieldType::Struct {
+                        size: Some(2),
+                        fields: conditional_fields(),
+                    }),
+                    count: 2,
+                    stride: Some(2),
+                },
+            )],
+        },
+    );
+    let arr_blob = [0u8, 0, 0, 0];
+    assert!(matches!(
+        patch(
+            &arr_schema,
+            &arr_blob,
+            &[FieldEdit::new("items[0].bonus", Value::UInt(7))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::EditFailed { .. })
+    ));
+    let arr_ok = patch(
+        &arr_schema,
+        &arr_blob,
+        &[
+            FieldEdit::new("items[0].flag", Value::UInt(1)),
+            FieldEdit::new("items[0].bonus", Value::UInt(7)),
+        ],
+        &NoopHooks,
+    )
+    .expect("Array<Struct> live condition multi-edit");
+    assert_eq!(arr_ok, vec![1, 7, 0, 0]);
+
+    // 3. Whole-Struct edit enforces FieldCondition.
+    let struct_schema = SchemaDoc::new(
+        "synthetic.live_cond_whole_struct",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "rec",
+                0,
+                FieldType::Struct {
+                    size: Some(2),
+                    fields: conditional_fields(),
+                },
+            )],
+        },
+    );
+    let mut bad_obj = BTreeMap::new();
+    bad_obj.insert("flag".into(), Value::UInt(0));
+    bad_obj.insert("bonus".into(), Value::UInt(9));
+    assert!(matches!(
+        patch(
+            &struct_schema,
+            &[0, 0],
+            &[FieldEdit::new("rec", Value::Object(bad_obj))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::EditFailed { .. })
+    ));
+}
+
+/// R2 P1.13: Packed `FieldType::Bitfield` sharing a carrier word passes `CoverageMode::Exact` when disjoint, fails when overlapping.
+#[test]
+fn r2_p1_packed_bitfields_exact_coverage() {
+    let mut ok_schema = SchemaDoc::new(
+        "synthetic.packed_bitfields_ok",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new(
+                    "lo",
+                    0,
+                    FieldType::Bitfield {
+                        width: ScalarWidth::U16,
+                        shift: 0,
+                        bits: 4,
+                        signed: false,
+                    },
+                ),
+                FieldSpec::new(
+                    "hi",
+                    0,
+                    FieldType::Bitfield {
+                        width: ScalarWidth::U16,
+                        shift: 4,
+                        bits: 12,
+                        signed: false,
+                    },
+                ),
+            ],
+        },
+    );
+    ok_schema.coverage = CoverageMode::Exact;
+    let doc = decode(&ok_schema, &[0x35, 0x12], &NoopHooks)
+        .expect("disjoint packed bitfields should pass Exact coverage");
+    assert_eq!(
+        doc.value.as_object().unwrap().get("lo"),
+        Some(&Value::UInt(5))
+    );
+    assert_eq!(
+        doc.value.as_object().unwrap().get("hi"),
+        Some(&Value::UInt(0x123))
+    );
+
+    let mut bad_schema = ok_schema.clone();
+    bad_schema.body = BodySpec::SparseFields {
+        fields: vec![
+            FieldSpec::new(
+                "a",
+                0,
+                FieldType::Bitfield {
+                    width: ScalarWidth::U16,
+                    shift: 0,
+                    bits: 6,
+                    signed: false,
+                },
+            ),
+            FieldSpec::new(
+                "b",
+                0,
+                FieldType::Bitfield {
+                    width: ScalarWidth::U16,
+                    shift: 4,
+                    bits: 6,
+                    signed: false,
+                },
+            ),
+        ],
+    };
+    assert!(matches!(
+        decode(&bad_schema, &[0x35, 0x12], &NoopHooks),
+        Err(SchemaError::CoverageViolation(_))
+    ));
+}
+
+/// R2 P1.14 & P1.16: Checksum OOM amplification budget and PointerTable aliasing amplification budget.
+#[test]
+fn r2_p1_checksum_and_aliasing_resource_limits() {
+    // 1. Checksum covered bytes budget exceeded by repeating the same range many times.
+    let buf = vec![0xAAu8; 4096];
+    let spec = ChecksumSpec {
+        name: "amp".into(),
+        algorithm: ChecksumAlgorithm::Sum32,
+        covered_ranges: vec![ByteRange::new(0, 4096); 100],
+        stored_offset: 0,
+        stored_width: 4,
+        endian: None,
+        zero_stored_field: false,
+        seed: None,
+        xor_out: None,
+    };
+    assert!(matches!(
+        compute_checksum(&spec, &buf, Endian::Little, &NoopHooks),
+        Err(SchemaError::Core(
+            formatkit_core::Error::ResourceLimit { .. }
+        ))
+    ));
+
+    // 2. PointerTable aliasing amplification: 512 pointers all referencing the same 4096-byte payload
+    // (> 2 MB decoded from a ~6 KB carrier, exceeding 16*carrier + 1 MiB).
+    let count = 512usize;
+    let payload_off = count * 4;
+    let mut pt_buf = Vec::with_capacity(payload_off + 4096);
+    for _ in 0..count {
+        pt_buf.extend_from_slice(&(payload_off as u32).to_le_bytes());
+    }
+    pt_buf.resize(payload_off + 4096, 0x42);
+
+    let pt_schema = SchemaDoc::new(
+        "synthetic.alias_amp",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::RawBytes { len: Some(4096) },
+            write_policy: RelayoutPolicy::InPlace,
+        },
+    );
+    assert!(matches!(
+        decode(&pt_schema, &pt_buf, &NoopHooks),
+        Err(SchemaError::Core(
+            formatkit_core::Error::ResourceLimit { .. }
+        ))
+    ));
+}
+
+/// R2 P1.17, P1.18 & P2s: `FieldUiMeta::default`, CSV post-quote garbage, LUT `i128` precision, CRC `xor_out` override, zero-stride Array patch, and Segmented bounds.
+#[test]
+fn r2_p1_p2_misc_hardening_checks() {
+    // FieldUiMeta::default() matches serde default_true.
+    assert!(FieldUiMeta::default().editable);
+
+    // CRC-32/ISO-HDLC with `xor_out: Some(0)` overrides built-in 0xFFFF_FFFF xor_out.
+    let data = b"123456789\0\0\0\0";
+    let crc_default = compute_checksum(
+        &ChecksumSpec {
+            name: "c1".into(),
+            algorithm: ChecksumAlgorithm::Crc32IsoHdlc,
+            covered_ranges: vec![ByteRange::new(0, 9)],
+            stored_offset: 9,
+            stored_width: 4,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+        },
+        data,
+        Endian::Little,
+        &NoopHooks,
+    )
+    .unwrap();
+    let crc_no_xor = compute_checksum(
+        &ChecksumSpec {
+            name: "c2".into(),
+            algorithm: ChecksumAlgorithm::Crc32IsoHdlc,
+            covered_ranges: vec![ByteRange::new(0, 9)],
+            stored_offset: 9,
+            stored_width: 4,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: None,
+            xor_out: Some(0),
+        },
+        data,
+        Endian::Little,
+        &NoopHooks,
+    )
+    .unwrap();
+    let v_def = u32::from_le_bytes(crc_default.try_into().unwrap());
+    let v_no = u32::from_le_bytes(crc_no_xor.try_into().unwrap());
+    assert_eq!(v_def, 0xCBF4_3926);
+    assert_eq!(v_no, !0xCBF4_3926);
+
+    // LUT i128 exact comparison distinguishes u64::MAX - 1 and u64::MAX under StrictlyIncreasing.
+    let lut_schema = SchemaDoc::new(
+        "synthetic.lut_u64_exact",
+        Endian::Little,
+        BodySpec::Lut {
+            header_bytes: 0,
+            trailer_bytes: 0,
+            elem: ScalarType::U64,
+            endian: None,
+            count: CountSpec::Fixed { count: 2 },
+            invariants: LutInvariants {
+                min: None,
+                max: None,
+                monotonic: Some(Monotonicity::StrictlyIncreasing),
+                periodic: None,
+            },
+        },
+    );
+    let mut lut_buf = Vec::new();
+    lut_buf.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+    lut_buf.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(verify(&lut_schema, &lut_buf, &NoopHooks).ok);
+
+    // CSV post-quote garbage rejected.
+    #[cfg(feature = "csv")]
+    {
+        assert!(matches!(
+            csv_to_edits("index,value\n0,\"1\"garbage\n"),
+            Err(SchemaError::Csv(_))
+        ));
+    }
+
+    // Array zero-stride rejected in patch.
+    let zero_stride_schema = SchemaDoc::new(
+        "synthetic.zero_stride_arr",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "a",
+                0,
+                FieldType::Array {
+                    elem: Box::new(FieldType::U8),
+                    count: 2,
+                    stride: Some(0),
+                },
+            )],
+        },
+    );
+    assert!(matches!(
+        patch(
+            &zero_stride_schema,
+            &[1, 2],
+            &[FieldEdit::new("a[0]", Value::UInt(9))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+
+    // Segmented child length exceeding parent region_len is rejected.
+    let seg_oob = SchemaDoc::new(
+        "synthetic.seg_oob",
+        Endian::Little,
+        BodySpec::Segmented {
+            segments: vec![NamedSegment {
+                name: "outer".into(),
+                offset: Some(0),
+                length: Some(2),
+                endian: None,
+                body: BodySpec::Segmented {
+                    segments: vec![NamedSegment {
+                        name: "inner".into(),
+                        offset: Some(0),
+                        length: Some(4),
+                        endian: None,
+                        body: BodySpec::SparseFields {
+                            fields: vec![FieldSpec::new("x", 0, FieldType::U32)],
+                        },
+                    }],
+                },
+            }],
+        },
+    );
+    assert!(matches!(
+        patch(
+            &seg_oob,
+            &[1, 2, 3, 4],
+            &[FieldEdit::new("outer.inner.x", Value::UInt(5))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::Core(formatkit_core::Error::Truncated { .. }))
+    ));
 }

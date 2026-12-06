@@ -45,6 +45,7 @@ fn collect_covered_bytes(spec: &ChecksumSpec, bytes: &[u8]) -> Result<Vec<u8>, S
         }));
     }
 
+    let max_covered = bytes.len().saturating_mul(4).saturating_add(65_536);
     let mut total = 0usize;
     for r in &spec.covered_ranges {
         if r.start > r.end || r.end > bytes.len() {
@@ -59,6 +60,13 @@ fn collect_covered_bytes(spec: &ChecksumSpec, bytes: &[u8]) -> Result<Vec<u8>, S
         total = total.checked_add(r.end - r.start).ok_or_else(|| {
             SchemaError::InvalidSchema(format!("checksum `{}` covered range overflow", spec.name))
         })?;
+        if total > max_covered {
+            return Err(SchemaError::Core(formatkit_core::Error::ResourceLimit {
+                resource: "checksum covered bytes",
+                requested: total as u64,
+                limit: max_covered as u64,
+            }));
+        }
     }
 
     let mut buf = Vec::with_capacity(total);
@@ -144,7 +152,16 @@ pub fn compute_checksum(
         let payload = if salt.is_some() || salt_suffix.is_some() {
             let prefix_len = salt.as_ref().map_or(0, Vec::len);
             let suffix_len = salt_suffix.as_ref().map_or(0, Vec::len);
-            let mut combined = Vec::with_capacity(prefix_len + data.len() + suffix_len);
+            let total_len = prefix_len
+                .checked_add(data.len())
+                .and_then(|n| n.checked_add(suffix_len))
+                .ok_or_else(|| {
+                    SchemaError::InvalidSchema(format!(
+                        "checksum `{}` salted digest length overflow",
+                        spec.name
+                    ))
+                })?;
+            let mut combined = Vec::with_capacity(total_len);
             if let Some(prefix) = salt {
                 combined.extend_from_slice(prefix);
             }
@@ -172,6 +189,7 @@ pub fn compute_checksum(
         return Ok(digest);
     }
 
+    let mut xor_applied = false;
     let raw_val: u64 = match &spec.algorithm {
         ChecksumAlgorithm::Sum8 => {
             let seed = spec.seed.unwrap_or(0) as u8;
@@ -320,6 +338,10 @@ pub fn compute_checksum(
             if let Some(seed) = spec.seed {
                 params.seed = seed as u8;
             }
+            if let Some(xor_out) = spec.xor_out {
+                params.xor_out = xor_out as u8;
+            }
+            xor_applied = true;
             let mut st = Crc8::new(params);
             st.update(&data);
             u64::from(st.finish())
@@ -356,6 +378,10 @@ pub fn compute_checksum(
             if let Some(seed) = spec.seed {
                 params.seed = seed as u16;
             }
+            if let Some(xor_out) = spec.xor_out {
+                params.xor_out = xor_out as u16;
+            }
+            xor_applied = true;
             let mut st = Crc16::new(params);
             st.update(&data);
             u64::from(st.finish())
@@ -390,6 +416,10 @@ pub fn compute_checksum(
             if let Some(seed) = spec.seed {
                 params.seed = seed as u32;
             }
+            if let Some(xor_out) = spec.xor_out {
+                params.xor_out = xor_out as u32;
+            }
+            xor_applied = true;
             let mut st = Crc32::new(params);
             st.update(&data);
             u64::from(st.finish())
@@ -397,8 +427,12 @@ pub fn compute_checksum(
         ChecksumAlgorithm::Digest { .. } => unreachable!(),
     };
 
-    let final_val = if let Some(xor_out) = spec.xor_out {
-        raw_val ^ xor_out
+    let final_val = if !xor_applied {
+        if let Some(xor_out) = spec.xor_out {
+            raw_val ^ xor_out
+        } else {
+            raw_val
+        }
     } else {
         raw_val
     };

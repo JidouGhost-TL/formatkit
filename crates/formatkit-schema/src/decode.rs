@@ -30,6 +30,71 @@ pub struct DecodedDoc {
     pub checksum_results: Vec<ChecksumStatus>,
 }
 
+/// Tracks raw byte-range claims and bit-level carrier claims for `Bitfield`s.
+pub(crate) struct ClaimTracker {
+    pub(crate) ranges: Vec<SourceRange>,
+    bitfield_carriers: BTreeMap<(usize, usize), u64>,
+    pub(crate) bitfield_overlaps: Vec<String>,
+}
+
+impl ClaimTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            ranges: Vec::new(),
+            bitfield_carriers: BTreeMap::new(),
+            bitfield_overlaps: Vec::new(),
+        }
+    }
+
+    pub(crate) fn claim_range(&mut self, start: usize, len: usize) {
+        self.ranges.push(range_to_source_range(start, len));
+    }
+
+    pub(crate) fn push_source_range(&mut self, range: SourceRange) {
+        self.ranges.push(range);
+    }
+
+    pub(crate) fn claim_bitfield(&mut self, start: usize, width_bytes: usize, shift: u8, bits: u8) {
+        let bit_mask = if bits == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << bits) - 1)
+                .checked_shl(u32::from(shift))
+                .unwrap_or(0)
+        };
+        let key = (start, width_bytes);
+        if let Some(existing) = self.bitfield_carriers.get_mut(&key) {
+            if (*existing & bit_mask) != 0 {
+                self.bitfield_overlaps.push(format!(
+                    "overlapping bitfields at offset {start:#x} (width {width_bytes})"
+                ));
+            }
+            *existing |= bit_mask;
+        } else {
+            self.bitfield_carriers.insert(key, bit_mask);
+            self.claim_range(start, width_bytes);
+        }
+    }
+}
+
+/// Charge `amount` decoded bytes against `limit`, returning [`CoreError::ResourceLimit`] on overflow.
+pub(crate) fn charge_decoded_budget(
+    used: &mut usize,
+    amount: usize,
+    limit: usize,
+    resource: &'static str,
+) -> Result<(), SchemaError> {
+    *used = used.saturating_add(amount);
+    if *used > limit {
+        return Err(SchemaError::Core(CoreError::ResourceLimit {
+            resource,
+            requested: *used as u64,
+            limit: limit as u64,
+        }));
+    }
+    Ok(())
+}
+
 /// Ensure structural nesting depth does not exceed [`MAX_SCHEMA_DEPTH`].
 pub(crate) fn check_depth(depth: usize) -> Result<(), SchemaError> {
     if depth > MAX_SCHEMA_DEPTH {
@@ -531,8 +596,24 @@ pub(crate) fn encode_pointer(
             add,
             shift,
             mask,
+            align,
+            below,
             ..
         } => {
+            if *align > 1 && !offset.is_multiple_of(*align) {
+                return Err(SchemaError::EditFailed {
+                    path: "pointer".into(),
+                    detail: format!("offset {offset:#x} is not aligned to {align}"),
+                });
+            }
+            if let Some(limit) = below {
+                if offset >= *limit {
+                    return Err(SchemaError::EditFailed {
+                        path: "pointer".into(),
+                        detail: format!("offset {offset:#x} is not below {limit:#x}"),
+                    });
+                }
+            }
             let shifted = i128::from(offset as u64) - i128::from(*anchor) - i128::from(*add);
             if shifted < 0 {
                 return Err(SchemaError::EditFailed {
@@ -611,7 +692,14 @@ pub(crate) fn encode_pointer(
             for seg in segments {
                 let end_off = seg.file_offset.saturating_add(seg.size);
                 if offset >= seg.file_offset && offset < end_off {
-                    return Ok(seg.vaddr + (offset - seg.file_offset) as u64);
+                    let delta = (offset - seg.file_offset) as u64;
+                    return seg
+                        .vaddr
+                        .checked_add(delta)
+                        .ok_or_else(|| SchemaError::EditFailed {
+                            path: "pointer".into(),
+                            detail: "SegmentMap virtual address overflow".into(),
+                        });
                 }
             }
             Err(SchemaError::EditFailed {
@@ -802,15 +890,54 @@ pub(crate) fn check_field_constraints(
     }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
+/// Find `terminator` inside `haystack`, stepping by 2 bytes for UTF-16 encodings.
+pub(crate) fn find_terminator(
+    haystack: &[u8],
+    terminator: &[u8],
+    encoding: &TextEncoding,
+) -> Option<usize> {
+    if terminator.is_empty() || haystack.len() < terminator.len() {
+        return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let step = match encoding {
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => 2,
+        _ => 1,
+    };
+    let mut i = 0usize;
+    while i + terminator.len() <= haystack.len() {
+        if &haystack[i..i + terminator.len()] == terminator {
+            return Some(i);
+        }
+        i += step;
+    }
+    None
+}
+
+/// Trim trailing padding bytes (or 2-byte code units for UTF-16LE/BE).
+fn trim_fixed_text<'a>(slice: &'a [u8], pad: u8, encoding: &TextEncoding) -> &'a [u8] {
+    let mut end = slice.len();
+    match encoding {
+        TextEncoding::Utf16Le => {
+            while end >= 2 && slice[end - 2] == pad && slice[end - 1] == 0x00 {
+                end -= 2;
+            }
+        }
+        TextEncoding::Utf16Be => {
+            while end >= 2 && slice[end - 2] == 0x00 && slice[end - 1] == pad {
+                end -= 2;
+            }
+        }
+        _ => {
+            while end > 0 && slice[end - 1] == pad {
+                end -= 1;
+            }
+        }
+    }
+    &slice[..end]
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_field_type(
+pub(crate) fn decode_field_type(
     ft: &FieldType,
     region: &[u8],
     full_carrier: &[u8],
@@ -818,15 +945,15 @@ fn decode_field_type(
     offset: usize,
     endian: Endian,
     hooks: &dyn SchemaHooks,
-    claimed: &mut Vec<SourceRange>,
+    claimed: &mut ClaimTracker,
     path: &str,
     issues: &mut Vec<VerificationIssue>,
     depth: usize,
 ) -> Result<Value, SchemaError> {
     check_depth(depth)?;
     let abs_base = checked_add(region_base, offset, "field offset")?;
-    let claim_len = |claimed: &mut Vec<SourceRange>, len: usize| {
-        claimed.push(range_to_source_range(abs_base, len));
+    let claim_len = |claimed: &mut ClaimTracker, len: usize| {
+        claimed.claim_range(abs_base, len);
     };
 
     match ft {
@@ -942,7 +1069,7 @@ fn decode_field_type(
                 (1u64 << *bits) - 1
             };
             let spec = IntFieldSpec::new(offset, width.to_layout(), endian).masked(*shift, mask);
-            claim_len(claimed, width.byte_len());
+            claimed.claim_bitfield(abs_base, width.byte_len(), *shift, *bits);
             if *signed {
                 Ok(Value::Int(spec.read_i64(region)?))
             } else {
@@ -1003,11 +1130,7 @@ fn decode_field_type(
             let slice = formatkit_core::bytes_at(region, offset, *len)?;
             claim_len(claimed, *len);
             let trimmed = if *trim {
-                let mut end = slice.len();
-                while end > 0 && slice[end - 1] == *pad {
-                    end -= 1;
-                }
-                &slice[..end]
+                trim_fixed_text(slice, *pad, encoding)
             } else {
                 slice
             };
@@ -1025,9 +1148,14 @@ fn decode_field_type(
             terminator,
             max_len,
         } => {
+            if terminator.is_empty() {
+                return Err(SchemaError::InvalidSchema(
+                    "TerminatedString terminator must be non-empty".into(),
+                ));
+            }
             let slice = formatkit_core::bytes_at(region, offset, *max_len)?;
             claim_len(claimed, *max_len);
-            let raw = match find_subslice(slice, terminator) {
+            let raw = match find_terminator(slice, terminator, encoding) {
                 Some(pos) => &slice[..pos],
                 None => slice,
             };
@@ -1090,7 +1218,7 @@ fn decode_field_type(
         }
         FieldType::Struct { size, fields } => {
             let mut map = BTreeMap::new();
-            let mut struct_claims = Vec::new();
+            let ranges_start = claimed.ranges.len();
             for f in fields {
                 if !eval_condition(f.condition.as_ref(), &map) {
                     continue;
@@ -1106,7 +1234,7 @@ fn decode_field_type(
                     field_off,
                     f_endian,
                     hooks,
-                    &mut struct_claims,
+                    claimed,
                     &f_path,
                     issues,
                     depth + 1,
@@ -1114,25 +1242,24 @@ fn decode_field_type(
                 check_field_constraints(f, &f_path, &val, issues);
                 map.insert(f.name.clone(), val);
             }
-            claimed.extend(struct_claims.iter().copied());
             if let Some(sz) = size {
                 let _ = formatkit_core::bytes_at(region, offset, *sz)?;
                 let struct_end = checked_add(abs_base, *sz, "Struct end offset")?;
-                let merged_sub = normalize_ranges(struct_claims);
+                let merged_sub = normalize_ranges(claimed.ranges[ranges_start..].to_vec());
                 let mut cursor = abs_base as u64;
                 let end_u64 = struct_end as u64;
                 for r in merged_sub {
                     let r_start = r.start.max(abs_base as u64).min(end_u64);
                     let r_end = r.start.saturating_add(r.length).min(end_u64);
                     if r_start > cursor {
-                        claimed.push(SourceRange::new(cursor, r_start - cursor));
+                        claimed.push_source_range(SourceRange::new(cursor, r_start - cursor));
                     }
                     if r_end > cursor {
                         cursor = r_end;
                     }
                 }
                 if cursor < end_u64 {
-                    claimed.push(SourceRange::new(cursor, end_u64 - cursor));
+                    claimed.push_source_range(SourceRange::new(cursor, end_u64 - cursor));
                 }
             }
             Ok(Value::Object(map))
@@ -1152,6 +1279,11 @@ fn decode_field_type(
             let resolved =
                 resolve_pointer(raw, encoding, region_base, region_end, full_carrier.len())?;
             let mut reader = ClaimedReader::new(full_carrier);
+            let mut decoded_bytes = 0usize;
+            let decoded_limit = full_carrier
+                .len()
+                .saturating_mul(16)
+                .saturating_add(1 << 20);
             let val = decode_target_payload(
                 &mut reader,
                 resolved,
@@ -1162,6 +1294,8 @@ fn decode_field_type(
                 path,
                 issues,
                 depth + 1,
+                &mut decoded_bytes,
+                decoded_limit,
             )?;
             claim_from_reader(&reader, claimed);
             Ok(val)
@@ -1169,7 +1303,7 @@ fn decode_field_type(
     }
 }
 
-fn claim_from_reader(reader: &ClaimedReader<'_>, claimed: &mut Vec<SourceRange>) {
+fn claim_from_reader(reader: &ClaimedReader<'_>, claimed: &mut ClaimTracker) {
     let mut i = 0usize;
     let len = reader.len();
     while i < len {
@@ -1178,7 +1312,7 @@ fn claim_from_reader(reader: &ClaimedReader<'_>, claimed: &mut Vec<SourceRange>)
             while i < len && reader.is_claimed(i) {
                 i += 1;
             }
-            claimed.push(range_to_source_range(start, i - start));
+            claimed.claim_range(start, i - start);
         } else {
             i += 1;
         }
@@ -1196,6 +1330,8 @@ pub(crate) fn decode_target_payload(
     path: &str,
     issues: &mut Vec<VerificationIssue>,
     depth: usize,
+    decoded_bytes: &mut usize,
+    decoded_limit: usize,
 ) -> Result<Value, SchemaError> {
     check_depth(depth)?;
     match target {
@@ -1220,12 +1356,18 @@ pub(crate) fn decode_target_payload(
                         needed: terminator.len(),
                         available: 0,
                     }))?;
-            let pos = find_subslice(search, terminator).ok_or_else(|| {
+            let pos = find_terminator(search, terminator, encoding).ok_or_else(|| {
                 SchemaError::Core(CoreError::Malformed(format!(
                     "unterminated string at {offset:#x}"
                 )))
             })?;
             let total_len = checked_add(pos, terminator.len(), "TerminatedString length")?;
+            charge_decoded_budget(
+                decoded_bytes,
+                total_len,
+                decoded_limit,
+                "pointer table decoded bytes",
+            )?;
             let claimed_slice = reader.bytes("terminated_string", offset, total_len)?;
             let raw = &claimed_slice[..pos];
             let text = decode_text_lossy(raw, encoding, hooks);
@@ -1253,9 +1395,15 @@ pub(crate) fn decode_target_payload(
             }
             let body_start = checked_add(offset, cw, "CountedRecords body start")?;
             let total_body = checked_mul(count, *record_stride, "CountedRecords size")?;
+            charge_decoded_budget(
+                decoded_bytes,
+                checked_add(cw, total_body, "CountedRecords total size")?,
+                decoded_limit,
+                "pointer table decoded bytes",
+            )?;
             let body_bytes = reader.bytes("counted_records_body", body_start, total_body)?;
             let mut records = Vec::with_capacity(count);
-            let mut dummy_claimed = Vec::new();
+            let mut dummy_claimed = ClaimTracker::new();
             for idx in 0..count {
                 let rec_off = checked_mul(idx, *record_stride, "CountedRecords record offset")?;
                 let rec_slice = formatkit_core::bytes_at(body_bytes, rec_off, *record_stride)?;
@@ -1290,9 +1438,15 @@ pub(crate) fn decode_target_payload(
             Ok(Value::Object(obj))
         }
         TargetPayloadSpec::FixedStruct { size, fields } => {
+            charge_decoded_budget(
+                decoded_bytes,
+                *size,
+                decoded_limit,
+                "pointer table decoded bytes",
+            )?;
             let slice = reader.bytes("fixed_struct", offset, *size)?;
             let mut map = BTreeMap::new();
-            let mut dummy_claimed = Vec::new();
+            let mut dummy_claimed = ClaimTracker::new();
             for f in fields {
                 if !eval_condition(f.condition.as_ref(), &map) {
                     continue;
@@ -1320,6 +1474,12 @@ pub(crate) fn decode_target_payload(
             let size = (*len).or(explicit_size).ok_or_else(|| {
                 SchemaError::InvalidSchema("RawBytes target requires explicit length".into())
             })?;
+            charge_decoded_budget(
+                decoded_bytes,
+                size,
+                decoded_limit,
+                "pointer table decoded bytes",
+            )?;
             let slice = reader.bytes("raw_bytes_target", offset, size)?;
             Ok(Value::Bytes(slice.to_vec()))
         }
@@ -1592,33 +1752,117 @@ fn matches_sentinel(
     }
 }
 
-/// Validate all [`LutInvariants`] over `nums` and append any violations to `issues`.
+/// Compute `(active_rows, consumed_rows)` for a `RecordTable` honoring `terminator`.
+pub(crate) fn active_record_count(
+    records: &RuntimeFixedRecords<'_>,
+    terminator: Option<&SentinelSpec>,
+    default_endian: Endian,
+) -> Result<(usize, usize), SchemaError> {
+    match terminator {
+        None => Ok((records.len(), records.len())),
+        Some(SentinelSpec::IgnoreLastRow) => {
+            if records.is_empty() {
+                Ok((0, 0))
+            } else {
+                Ok((records.len() - 1, records.len()))
+            }
+        }
+        Some(sent) => {
+            for (row_idx, row_bytes) in records.iter().enumerate() {
+                if matches_sentinel(row_bytes, sent, default_endian)? {
+                    return Ok((row_idx, row_idx + 1));
+                }
+            }
+            Ok((records.len(), records.len()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LutScalar {
+    Int(i128),
+    Float(f64),
+}
+
+impl LutScalar {
+    fn from_value(v: &Value) -> Self {
+        match v {
+            Value::Int(n) => Self::Int(i128::from(*n)),
+            Value::UInt(n) => Self::Int(i128::from(*n)),
+            Value::Float(f) => Self::Float(*f),
+            other => Self::Float(other.as_f64().unwrap_or(0.0)),
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(n) => n as f64,
+            Self::Float(f) => f,
+        }
+    }
+
+    fn is_finite(self) -> bool {
+        match self {
+            Self::Int(_) => true,
+            Self::Float(f) => f.is_finite(),
+        }
+    }
+
+    fn partial_cmp_exact(self, other: Self) -> Option<core::cmp::Ordering> {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => Some(a.cmp(&b)),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(&b),
+            (a, b) => a.as_f64().partial_cmp(&b.as_f64()),
+        }
+    }
+
+    fn eq_exact(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (a, b) => a.as_f64() == b.as_f64(),
+        }
+    }
+}
+
+impl core::fmt::Display for LutScalar {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Float(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+/// Validate all [`LutInvariants`] over `values` and append any violations to `issues`.
 pub(crate) fn check_lut_invariants(
-    nums: &[f64],
+    values: &[Value],
     invariants: &LutInvariants,
     prefix: &str,
     issues: &mut Vec<VerificationIssue>,
 ) {
+    let scalars: Vec<LutScalar> = values.iter().map(LutScalar::from_value).collect();
     let any_invariant = invariants.min.is_some()
         || invariants.max.is_some()
         || invariants.monotonic.is_some()
         || invariants.periodic.is_some();
 
-    for (i, &num) in nums.iter().enumerate() {
-        if any_invariant && !num.is_finite() {
+    for (i, &scalar) in scalars.iter().enumerate() {
+        if any_invariant && !scalar.is_finite() {
             issues.push(VerificationIssue {
                 category: "lut_invariant".into(),
                 path: Some(format!("{prefix}lut[{i}]")),
-                message: format!("LUT value {num} is non-finite"),
+                message: format!("LUT value {scalar} is non-finite"),
             });
             continue;
         }
+        let num = scalar.as_f64();
         if let Some(min) = invariants.min {
             if num < min {
                 issues.push(VerificationIssue {
                     category: "lut_invariant".into(),
                     path: Some(format!("{prefix}lut[{i}]")),
-                    message: format!("LUT value {num} below min {min}"),
+                    message: format!("LUT value {scalar} below min {min}"),
                 });
             }
         }
@@ -1627,19 +1871,28 @@ pub(crate) fn check_lut_invariants(
                 issues.push(VerificationIssue {
                     category: "lut_invariant".into(),
                     path: Some(format!("{prefix}lut[{i}]")),
-                    message: format!("LUT value {num} above max {max}"),
+                    message: format!("LUT value {scalar} above max {max}"),
                 });
             }
         }
     }
 
     if let Some(mono) = invariants.monotonic {
-        for i in 1..nums.len() {
+        for i in 1..scalars.len() {
+            let ord = scalars[i].partial_cmp_exact(scalars[i - 1]);
             let ok = match mono {
-                Monotonicity::NonDecreasing => nums[i] >= nums[i - 1],
-                Monotonicity::StrictlyIncreasing => nums[i] > nums[i - 1],
-                Monotonicity::NonIncreasing => nums[i] <= nums[i - 1],
-                Monotonicity::StrictlyDecreasing => nums[i] < nums[i - 1],
+                Monotonicity::NonDecreasing => matches!(
+                    ord,
+                    Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)
+                ),
+                Monotonicity::StrictlyIncreasing => {
+                    matches!(ord, Some(core::cmp::Ordering::Greater))
+                }
+                Monotonicity::NonIncreasing => matches!(
+                    ord,
+                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                ),
+                Monotonicity::StrictlyDecreasing => matches!(ord, Some(core::cmp::Ordering::Less)),
             };
             if !ok {
                 issues.push(VerificationIssue {
@@ -1648,8 +1901,8 @@ pub(crate) fn check_lut_invariants(
                     message: format!(
                         "LUT monotonicity {:?} violated between {} and {}",
                         mono,
-                        nums[i - 1],
-                        nums[i]
+                        scalars[i - 1],
+                        scalars[i]
                     ),
                 });
             }
@@ -1664,17 +1917,17 @@ pub(crate) fn check_lut_invariants(
                 message: "LUT period must be nonzero".into(),
             });
         } else {
-            for i in 0..nums.len().saturating_sub(period) {
-                if nums[i] != nums[i + period] {
+            for i in 0..scalars.len().saturating_sub(period) {
+                if !scalars[i].eq_exact(scalars[i + period]) {
                     issues.push(VerificationIssue {
                         category: "lut_invariant".into(),
                         path: Some(format!("{prefix}lut[{i}]")),
                         message: format!(
                             "LUT periodicity ({period}) violated: [{}]={} != [{}]={}",
                             i,
-                            nums[i],
+                            scalars[i],
                             i + period,
-                            nums[i + period]
+                            scalars[i + period]
                         ),
                     });
                 }
@@ -1691,7 +1944,7 @@ pub(crate) fn decode_body(
     region_base: usize,
     endian: Endian,
     hooks: &dyn SchemaHooks,
-    claimed: &mut Vec<SourceRange>,
+    claimed: &mut ClaimTracker,
     prefix: &str,
     issues: &mut Vec<VerificationIssue>,
     depth: usize,
@@ -1743,7 +1996,7 @@ pub(crate) fn decode_body(
         } => {
             if *header_bytes > 0 {
                 let _ = formatkit_core::bytes_at(region, 0, *header_bytes)?;
-                claimed.push(range_to_source_range(region_base, *header_bytes));
+                claimed.claim_range(region_base, *header_bytes);
             }
             let max_rows = resolve_count(
                 count,
@@ -1757,27 +2010,16 @@ pub(crate) fn decode_body(
             let table_slice = formatkit_core::bytes_at(region, *header_bytes, table_byte_len)?;
             let records = RuntimeFixedRecords::new(table_slice, *stride)?;
 
-            let mut decoded_rows = Vec::new();
-            let mut consumed_rows = 0usize;
-            let ignore_last = matches!(terminator, Some(SentinelSpec::IgnoreLastRow));
+            let (active_rows, consumed_rows) =
+                active_record_count(&records, terminator.as_ref(), endian)?;
+            let mut decoded_rows = Vec::with_capacity(active_rows);
             let rows_start = checked_add(region_base, *header_bytes, "RecordTable rows start")?;
 
-            for (row_idx, row_bytes) in records.iter().enumerate() {
-                consumed_rows = row_idx + 1;
+            for (row_idx, row_bytes) in records.iter().take(active_rows).enumerate() {
                 let row_delta = checked_mul(row_idx, *stride, "RecordTable row offset")?;
                 let row_base = checked_add(rows_start, row_delta, "RecordTable row base")?;
-                if let Some(sent) = terminator {
-                    if matches_sentinel(row_bytes, sent, endian)? {
-                        claimed.push(range_to_source_range(row_base, *stride));
-                        break;
-                    }
-                }
-                if ignore_last && row_idx + 1 == records.len() {
-                    claimed.push(range_to_source_range(row_base, *stride));
-                    continue;
-                }
 
-                let row_claims_start = claimed.len();
+                let row_claims_start = claimed.ranges.len();
                 let mut row_map = BTreeMap::new();
                 for f in fields {
                     if !eval_condition(f.condition.as_ref(), &row_map) {
@@ -1816,13 +2058,6 @@ pub(crate) fn decode_body(
                     let tag_len = disc.tag_width.byte_len();
                     let tag_start = tag_abs as u64;
                     let tag_end = tag_start.saturating_add(tag_len as u64);
-                    // Only claim the discriminator tag if no common row field already claimed it.
-                    let already_claimed = claimed[row_claims_start..].iter().any(|r| {
-                        r.start <= tag_start && r.start.saturating_add(r.length) >= tag_end
-                    });
-                    if !already_claimed {
-                        claimed.push(range_to_source_range(tag_abs, tag_len));
-                    }
                     if let Some(variant) = disc.variants.get(&tag) {
                         row_map.insert("_variant".into(), Value::String(variant.name.clone()));
                         for vf in &variant.fields {
@@ -1857,8 +2092,21 @@ pub(crate) fn decode_body(
                             message: format!("unknown tagged-union discriminator {tag}"),
                         });
                     }
+                    // Claim the discriminator tag only if the row's decoded fields did not already cover it.
+                    let merged_row = normalize_ranges(claimed.ranges[row_claims_start..].to_vec());
+                    let already_claimed = merged_row.iter().any(|r| {
+                        r.start <= tag_start && r.start.saturating_add(r.length) >= tag_end
+                    });
+                    if !already_claimed {
+                        claimed.claim_range(tag_abs, tag_len);
+                    }
                 }
                 decoded_rows.push(Value::Object(row_map));
+            }
+            if consumed_rows > active_rows {
+                let sent_delta = checked_mul(active_rows, *stride, "RecordTable sentinel offset")?;
+                let sent_base = checked_add(rows_start, sent_delta, "RecordTable sentinel base")?;
+                claimed.claim_range(sent_base, *stride);
             }
 
             let consumed_bytes = checked_mul(consumed_rows, *stride, "RecordTable consumed bytes")?;
@@ -1866,7 +2114,7 @@ pub(crate) fn decode_body(
             if *trailer_bytes > 0 {
                 let _ = formatkit_core::bytes_at(region, rows_end, *trailer_bytes)?;
                 let trailer_abs = checked_add(region_base, rows_end, "RecordTable trailer")?;
-                claimed.push(range_to_source_range(trailer_abs, *trailer_bytes));
+                claimed.claim_range(trailer_abs, *trailer_bytes);
             }
             let total_consumed = checked_add(rows_end, *trailer_bytes, "RecordTable total")?;
 
@@ -1884,7 +2132,7 @@ pub(crate) fn decode_body(
         } => {
             if *header_bytes > 0 {
                 let _ = formatkit_core::bytes_at(region, 0, *header_bytes)?;
-                claimed.push(range_to_source_range(region_base, *header_bytes));
+                claimed.claim_range(region_base, *header_bytes);
             }
             let enc = lut_endian.unwrap_or(endian);
             let elem_len = elem.byte_len();
@@ -1892,25 +2140,22 @@ pub(crate) fn decode_body(
             let data_len = checked_mul(n, elem_len, "LUT size")?;
             let data_slice = formatkit_core::bytes_at(region, *header_bytes, data_len)?;
             let data_abs = checked_add(region_base, *header_bytes, "LUT data offset")?;
-            claimed.push(range_to_source_range(data_abs, data_len));
+            claimed.claim_range(data_abs, data_len);
 
             let mut values = Vec::with_capacity(n);
-            let mut nums = Vec::with_capacity(n);
             for i in 0..n {
                 let elem_off = checked_mul(i, elem_len, "LUT element offset")?;
                 let val = read_scalar_value(data_slice, elem_off, *elem, enc)?;
-                let num = val.as_f64().unwrap_or(0.0);
-                nums.push(num);
                 values.push(val);
             }
 
-            check_lut_invariants(&nums, invariants, prefix, issues);
+            check_lut_invariants(&values, invariants, prefix, issues);
 
             let lut_end = checked_add(*header_bytes, data_len, "LUT end")?;
             if *trailer_bytes > 0 {
                 let _ = formatkit_core::bytes_at(region, lut_end, *trailer_bytes)?;
                 let trailer_abs = checked_add(region_base, lut_end, "LUT trailer")?;
-                claimed.push(range_to_source_range(trailer_abs, *trailer_bytes));
+                claimed.claim_range(trailer_abs, *trailer_bytes);
             }
             let total_consumed = checked_add(lut_end, *trailer_bytes, "LUT total")?;
             let mut obj = BTreeMap::new();
@@ -1947,6 +2192,11 @@ pub(crate) fn decode_body(
                 PointerEncoding::SizeTable { pool_base, .. } => *pool_base,
                 _ => 0,
             };
+            let decoded_limit = full_carrier
+                .len()
+                .saturating_mul(16)
+                .saturating_add(1 << 20);
+            let mut decoded_bytes = 0usize;
 
             for i in 0..count {
                 let entry_delta = checked_mul(i, index.entry_stride, "PointerTable entry offset")?;
@@ -2002,6 +2252,8 @@ pub(crate) fn decode_body(
                     &entry_path,
                     issues,
                     depth + 1,
+                    &mut decoded_bytes,
+                    decoded_limit,
                 )?;
                 entries.push(val);
             }
@@ -2032,10 +2284,15 @@ pub(crate) fn decode_body(
 
             if let CountSpec::HeaderField { offset, width, .. } = &directory.count {
                 let count_abs = checked_add(region_base, *offset, "Container count header")?;
-                claimed.push(range_to_source_range(count_abs, width.byte_len()));
+                claimed.claim_range(count_abs, width.byte_len());
             }
-            claimed.push(range_to_source_range(table_start, table_len));
+            claimed.claim_range(table_start, table_len);
 
+            let decoded_limit = full_carrier
+                .len()
+                .saturating_mul(16)
+                .saturating_add(1 << 20);
+            let mut decoded_bytes = 0usize;
             let mut members = Vec::with_capacity(count);
             for i in 0..count {
                 let entry_delta = checked_mul(i, directory.stride, "Container entry offset")?;
@@ -2079,14 +2336,30 @@ pub(crate) fn decode_body(
                     full_carrier.len(),
                 )?;
                 let stored_bytes = formatkit_core::bytes_at(full_carrier, offset, stored_size)?;
-                claimed.push(range_to_source_range(offset, stored_size));
+                claimed.claim_range(offset, stored_size);
+                charge_decoded_budget(
+                    &mut decoded_bytes,
+                    stored_size,
+                    decoded_limit,
+                    "container decoded bytes",
+                )?;
 
                 let payload_bytes = if let Some(dispatch) = codec_column {
                     let is_raw = dispatch.raw_when_raw_size_zero && raw_size == Some(0);
                     if is_raw {
                         stored_bytes.to_vec()
                     } else {
-                        hooks.codec_decode(&dispatch.codec_name, stored_bytes, raw_size)?
+                        let decoded =
+                            hooks.codec_decode(&dispatch.codec_name, stored_bytes, raw_size)?;
+                        if decoded.len() > stored_size {
+                            charge_decoded_budget(
+                                &mut decoded_bytes,
+                                decoded.len() - stored_size,
+                                decoded_limit,
+                                "container decoded bytes",
+                            )?;
+                        }
+                        decoded
                     }
                 } else {
                     stored_bytes.to_vec()
@@ -2095,12 +2368,9 @@ pub(crate) fn decode_body(
                 let mut member_obj = BTreeMap::new();
                 if let Some(nf) = &directory.name_field {
                     let ns = formatkit_core::bytes_at(entry_slice, nf.offset, nf.len)?;
-                    let mut end = ns.len();
-                    while end > 0 && ns[end - 1] == nf.pad {
-                        end -= 1;
-                    }
+                    let trimmed = trim_fixed_text(ns, nf.pad, &nf.encoding);
                     let name_str =
-                        decode_text_lossy(&ns[..end], &nf.encoding, hooks).unwrap_or_default();
+                        decode_text_lossy(trimmed, &nf.encoding, hooks).unwrap_or_default();
                     member_obj.insert("name".into(), Value::String(name_str));
                 }
                 member_obj.insert("offset".into(), Value::UInt(offset as u64));
@@ -2171,11 +2441,15 @@ pub(crate) fn decode_body(
 /// fail loudly with [`SchemaError::CoverageViolation`].
 pub(crate) fn audit_coverage(
     coverage: CoverageMode,
-    raw_claimed: &[SourceRange],
+    claimed: &ClaimTracker,
     total_len: usize,
 ) -> Result<(), SchemaError> {
     if coverage == CoverageMode::Exact {
-        let mut sorted: Vec<SourceRange> = raw_claimed
+        if let Some(overlap) = claimed.bitfield_overlaps.first() {
+            return Err(SchemaError::CoverageViolation(overlap.clone()));
+        }
+        let mut sorted: Vec<SourceRange> = claimed
+            .ranges
             .iter()
             .copied()
             .filter(|r| r.length > 0)
@@ -2194,11 +2468,17 @@ pub(crate) fn decode_body_with_issues(
     hooks: &dyn SchemaHooks,
     issues: &mut Vec<VerificationIssue>,
     depth: usize,
-) -> Result<(DecodedDoc, Vec<SourceRange>), SchemaError> {
+) -> Result<(DecodedDoc, ClaimTracker), SchemaError> {
     check_depth(depth)?;
-    let mut claimed = Vec::new();
+    let mut claimed = ClaimTracker::new();
     for spec in &schema.checksums {
-        claimed.push(range_to_source_range(spec.stored_offset, spec.stored_width));
+        if spec
+            .stored_offset
+            .checked_add(spec.stored_width)
+            .is_some_and(|end| end <= transformed.len())
+        {
+            claimed.claim_range(spec.stored_offset, spec.stored_width);
+        }
     }
     let (value, _) = decode_body(
         &schema.body,
@@ -2212,7 +2492,7 @@ pub(crate) fn decode_body_with_issues(
         issues,
         depth,
     )?;
-    let normalized = normalize_ranges(claimed.clone());
+    let normalized = normalize_ranges(claimed.ranges.clone());
     let gaps = compute_unclaimed_gaps(transformed, &normalized);
     let doc = DecodedDoc {
         schema_id: schema.id.clone(),

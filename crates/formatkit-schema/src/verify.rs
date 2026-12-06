@@ -140,8 +140,10 @@ pub fn verify(schema: &SchemaDoc, bytes: &[u8], hooks: &dyn SchemaHooks) -> Veri
 
     match decode_body_with_issues(schema, &transformed, hooks, &mut report.issues, 0) {
         Ok((doc, claimed)) => {
-            let normalized = crate::normalize_ranges(claimed.clone());
-            report.claimed_bytes = normalized.iter().map(|r| r.length as usize).sum();
+            let normalized = crate::normalize_ranges(claimed.ranges.clone());
+            report.claimed_bytes = normalized.iter().fold(0usize, |acc, r| {
+                acc.saturating_add(usize::try_from(r.length).unwrap_or(usize::MAX))
+            });
             if let Err(err) = audit_coverage(schema.coverage, &claimed, transformed.len()) {
                 report.ok = false;
                 report.coverage_ok = false;

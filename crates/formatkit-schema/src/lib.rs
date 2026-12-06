@@ -62,6 +62,7 @@ pub use verify::{verify, VerificationIssue, VerificationReport};
 
 /// Error returned by schema decoding, patching, or serialization operations.
 #[derive(Debug, Clone, Error, PartialEq)]
+#[non_exhaustive]
 pub enum SchemaError {
     /// Error originating in [`formatkit_core`].
     #[error(transparent)]
@@ -278,8 +279,12 @@ pub(crate) fn compute_unclaimed_gaps(bytes: &[u8], claimed: &[SourceRange]) -> V
     let mut gaps = Vec::new();
     let mut cursor = 0usize;
     for r in merged {
-        let start = (r.start as usize).min(bytes.len());
-        let end = (r.start.saturating_add(r.length) as usize).min(bytes.len());
+        let start = usize::try_from(r.start)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let end = usize::try_from(r.start.saturating_add(r.length))
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
         if start > cursor {
             gaps.push(UnclaimedGap {
                 offset: cursor,

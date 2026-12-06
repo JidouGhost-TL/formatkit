@@ -18,7 +18,7 @@
 //! - `lzma` → LZMA-alone decoding in `formatkit-codec` (implies `std`)
 //! - `patch` → `patch` (`formatkit-patch`)
 //! - `gltf` → `gltf` (`formatkit-gltf`): declarative handle-typed glTF 2.0 `.glb`/split builder and transforms
-//! - `schema` → `schema` (`formatkit-schema`): declarative binary schema IR, verifier, and round-trip editor (plus `schema-json` for JSON support)
+//! - `schema` → `schema` (`formatkit-schema`): declarative binary schema IR, verifier, and round-trip editor (plus `schema-serde`, `schema-json`, and `schema-csv`)
 //! - `corpus` → `corpus` (`formatkit-corpus`) and `corpus_test` (`formatkit-corpus-test`)
 //!
 //! `std` (default) enables the standard-library services of every enabled

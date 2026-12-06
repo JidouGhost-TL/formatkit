@@ -10,6 +10,7 @@ use crate::{DecodedDoc, FieldEdit};
 /// Neutral decoded value tree produced by [`crate::decode`] and consumed by [`crate::patch`].
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Value {
     /// Explicit NULL value (for example a NULL pointer sentinel).
     Null,
@@ -370,6 +371,8 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
     let mut in_quotes = false;
+    let mut after_quote = false;
+    let mut cell_started = false;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -380,17 +383,17 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
                     cell.push('"');
                 } else {
                     in_quotes = false;
+                    after_quote = true;
                 }
             } else {
                 cell.push(ch);
             }
-        } else {
+        } else if after_quote {
             match ch {
-                '"' if cell.is_empty() => {
-                    in_quotes = true;
-                }
                 ',' => {
                     row.push(core::mem::take(&mut cell));
+                    after_quote = false;
+                    cell_started = false;
                 }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
@@ -398,12 +401,48 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
                     }
                     row.push(core::mem::take(&mut cell));
                     rows.push(core::mem::take(&mut row));
+                    after_quote = false;
+                    cell_started = false;
                 }
                 '\n' => {
                     row.push(core::mem::take(&mut cell));
                     rows.push(core::mem::take(&mut row));
+                    after_quote = false;
+                    cell_started = false;
                 }
-                other => cell.push(other),
+                other => {
+                    return Err(SchemaError::Csv(format!(
+                        "unexpected character `{other}` after closing CSV quote"
+                    )));
+                }
+            }
+        } else {
+            match ch {
+                '"' if !cell_started => {
+                    in_quotes = true;
+                    cell_started = true;
+                }
+                ',' => {
+                    row.push(core::mem::take(&mut cell));
+                    cell_started = false;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(core::mem::take(&mut cell));
+                    rows.push(core::mem::take(&mut row));
+                    cell_started = false;
+                }
+                '\n' => {
+                    row.push(core::mem::take(&mut cell));
+                    rows.push(core::mem::take(&mut row));
+                    cell_started = false;
+                }
+                other => {
+                    cell.push(other);
+                    cell_started = true;
+                }
             }
         }
     }
@@ -411,7 +450,7 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
     if in_quotes {
         return Err(SchemaError::Csv("unterminated quoted CSV field".into()));
     }
-    if !cell.is_empty() || !row.is_empty() {
+    if cell_started || !row.is_empty() {
         row.push(cell);
         rows.push(row);
     }

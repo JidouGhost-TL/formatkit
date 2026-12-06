@@ -113,6 +113,18 @@ mod opt_int_map_serde {
     use core::str::FromStr;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+    struct SerializeIntMap<'a, K, V>(&'a BTreeMap<K, V>);
+
+    impl<K, V> Serialize for SerializeIntMap<'_, K, V>
+    where
+        K: Display,
+        V: Serialize,
+    {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            super::int_map_serde::serialize(self.0, serializer)
+        }
+    }
+
     pub fn serialize<S, K, V>(
         opt: &Option<BTreeMap<K, V>>,
         serializer: S,
@@ -123,7 +135,7 @@ mod opt_int_map_serde {
         V: Serialize,
     {
         match opt {
-            Some(map) => super::int_map_serde::serialize(map, serializer),
+            Some(map) => serializer.serialize_some(&SerializeIntMap(map)),
             None => serializer.serialize_none(),
         }
     }
@@ -309,6 +321,7 @@ impl ScalarWidth {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum GuardSpec {
     /// Exact byte sequence expected at `offset`.
     Magic {
@@ -348,6 +361,7 @@ pub enum GuardSpec {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum TransformSpec {
     /// Repeating-key XOR over `[offset .. offset + length]` (or to EOF when `length` is `None`).
     XorKeyMask {
@@ -485,6 +499,7 @@ pub struct ChecksumSpec {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum ChecksumAlgorithm {
     /// Wrapping 8-bit sum of bytes.
     Sum8,
@@ -608,6 +623,7 @@ pub enum ChecksumAlgorithm {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum BodySpec {
     /// Sparse or dense collection of positioned fields.
     SparseFields {
@@ -689,6 +705,7 @@ pub enum BodySpec {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum CountSpec {
     /// Fixed compile-time/schema-time element count.
     Fixed {
@@ -718,6 +735,7 @@ pub enum CountSpec {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum SentinelSpec {
     /// Stop when the integer at `offset` within a row equals `value`.
     FieldEquals {
@@ -918,6 +936,7 @@ pub struct SegmentMapping {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum PointerEncoding {
     /// Raw value is an offset from byte 0 of the carrier.
     FileRelative,
@@ -991,6 +1010,7 @@ pub enum PointerEncoding {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum TargetPayloadSpec {
     /// Delimiter-terminated string payload with decoupled raw-byte framing.
     TerminatedString {
@@ -1036,6 +1056,7 @@ pub enum TargetPayloadSpec {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum RelayoutPolicy {
     /// Only allow edits whose encoded length fits within the original target slot.
     InPlace,
@@ -1230,6 +1251,7 @@ impl FieldSpec {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum FieldType {
     /// Unsigned 8-bit integer.
     U8,
@@ -1437,6 +1459,7 @@ impl FieldType {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum TextEncoding {
     /// 7-bit ASCII (invalid bytes cause a decode error or raw fallback).
     Ascii,
@@ -1493,6 +1516,7 @@ pub struct ForeignKeyRef {
     derive(serde::Serialize, serde::Deserialize),
     serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
+#[non_exhaustive]
 pub enum FieldCondition {
     /// Field is active when sibling `field` equals `value`.
     Equals {
@@ -1520,7 +1544,7 @@ pub enum FieldCondition {
 }
 
 /// Optional UI, confidence, and display hints for editors.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -1542,6 +1566,18 @@ pub struct FieldUiMeta {
     /// Display hint (for example `"hex"`, `"percent"`, `"flags"`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub display: Option<String>,
+}
+
+impl Default for FieldUiMeta {
+    fn default() -> Self {
+        Self {
+            label: None,
+            editable: true,
+            confidence: None,
+            evidence: None,
+            display: None,
+        }
+    }
 }
 
 /// Non-normative schema document metadata.

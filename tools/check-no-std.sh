@@ -35,7 +35,7 @@ declare -A SETS=(
     [formatkit-patch]='""'
     [formatkit-gltf]='"" png libm png,libm'
     [formatkit-schema]='"" serde json csv serde,json,csv'
-    [formatkit]='"" shift-jis archive pixel codec image audio patch gltf schema schema-json image,dds,deflate shift-jis,archive,pixel,codec,image,audio,dds,deflate,patch,gltf,schema,schema-json'
+    [formatkit]='"" shift-jis archive pixel codec image audio patch gltf schema schema-serde schema-json schema-csv image,dds,deflate shift-jis,archive,pixel,codec,image,audio,dds,deflate,patch,gltf,schema,schema-serde,schema-json,schema-csv'
 )
 ORDER=(formatkit-core formatkit-layout formatkit-catalog formatkit-runtime formatkit-pixel
     formatkit-codec formatkit-image formatkit-audio formatkit-archive formatkit-patch

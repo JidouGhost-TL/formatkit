@@ -42,7 +42,9 @@ archive = ["dep:formatkit-archive"]
 gltf = ["dep:formatkit-gltf"]
 gltf-png = ["gltf", "formatkit-gltf/png"]
 schema = ["dep:formatkit-schema"]
+schema-serde = ["schema", "formatkit-schema/serde"]
 schema-json = ["schema", "formatkit-schema/json"]
+schema-csv = ["schema", "formatkit-schema/csv"]
 
 [dependencies]
 formatkit-core = { workspace = true }

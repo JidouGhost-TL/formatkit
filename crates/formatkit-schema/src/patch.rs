@@ -2,11 +2,11 @@
 
 use crate::checksum::resign_checksums;
 use crate::decode::{
-    apply_transforms_forward, apply_transforms_reverse, check_depth, check_field_constraints,
-    check_guards, check_lut_invariants, checked_add, checked_align_up, checked_mul, checked_sub,
-    decode_body, decode_body_with_issues, encode_pointer, encode_text, eval_condition,
-    read_scalar_value, read_uint, resolve_count, resolve_pointer, write_int, write_scalar_value,
-    write_uint,
+    active_record_count, apply_transforms_forward, apply_transforms_reverse, charge_decoded_budget,
+    check_depth, check_field_constraints, check_guards, check_lut_invariants, checked_add,
+    checked_align_up, checked_mul, checked_sub, decode_body, decode_field_type, encode_pointer,
+    encode_text, find_terminator, read_scalar_value, read_uint, resolve_count, resolve_pointer,
+    write_int, write_scalar_value, write_uint, ClaimTracker,
 };
 use crate::ir::*;
 use crate::prelude::*;
@@ -15,8 +15,11 @@ use crate::{SchemaError, SchemaHooks, SCHEMA_VERSION_1};
 use formatkit_core::{Endian, Error as CoreError, LsbBitWriter};
 use formatkit_layout::{
     encode_packed_bcd, ClaimedReader, EditPlan, FixedPointSpec, IntFieldSpec, OverlapPolicy,
-    PlacementCanvas,
+    PlacementCanvas, RuntimeFixedRecords,
 };
+
+/// Maximum alignment permitted for pointer-table relayout operations.
+const MAX_ALIGNMENT: usize = 65_536;
 
 /// One logical edit targeting a field, row cell, LUT entry, or pointer-table entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +56,93 @@ fn split_first_path(path: &str) -> (&str, Option<&str>) {
         Some(pos) => (&path[..pos], Some(&path[pos + 1..])),
         None => (path, None),
     }
+}
+
+/// Return `true` if two byte spans `[a_off, a_off + a.len())` and `[b_off, b_off + b.len())`
+/// overlap AND differ in at least one overlapping byte.
+fn spans_conflict(a_off: usize, a_bytes: &[u8], b_off: usize, b_bytes: &[u8]) -> bool {
+    let a_end = a_off.saturating_add(a_bytes.len());
+    let b_end = b_off.saturating_add(b_bytes.len());
+    let ov_start = a_off.max(b_off);
+    let ov_end = a_end.min(b_end);
+    if ov_start >= ov_end {
+        return false;
+    }
+    a_bytes[ov_start - a_off..ov_end - a_off] != b_bytes[ov_start - b_off..ov_end - b_off]
+}
+
+/// Evaluate a [`FieldCondition`] against live sibling bytes in `buf` at `base_offset`.
+#[allow(clippy::too_many_arguments)]
+fn eval_live_condition(
+    condition: Option<&FieldCondition>,
+    fields: &[FieldSpec],
+    extra_siblings: &[FieldSpec],
+    buf: &[u8],
+    base_offset: usize,
+    default_endian: Endian,
+    hooks: &dyn SchemaHooks,
+    depth: usize,
+) -> Result<bool, SchemaError> {
+    let Some(cond) = condition else {
+        return Ok(true);
+    };
+    let sib_name = match cond {
+        FieldCondition::Always => return Ok(true),
+        FieldCondition::Equals { field, .. }
+        | FieldCondition::NotEquals { field, .. }
+        | FieldCondition::BitSet { field, .. } => field.as_str(),
+    };
+    check_depth(depth)?;
+    let Some(sib_spec) = fields
+        .iter()
+        .chain(extra_siblings.iter())
+        .find(|f| f.name == sib_name)
+    else {
+        return Ok(false);
+    };
+    if sib_spec.condition.is_some()
+        && !eval_live_condition(
+            sib_spec.condition.as_ref(),
+            fields,
+            extra_siblings,
+            buf,
+            base_offset,
+            default_endian,
+            hooks,
+            depth + 1,
+        )?
+    {
+        return Ok(false);
+    }
+    let region = buf
+        .get(base_offset..)
+        .ok_or(SchemaError::Core(CoreError::Truncated {
+            offset: base_offset,
+            needed: 1,
+            available: 0,
+        }))?;
+    let mut dummy_claimed = ClaimTracker::new();
+    let mut dummy_issues = Vec::new();
+    let live_val = decode_field_type(
+        &sib_spec.field_type,
+        region,
+        buf,
+        base_offset,
+        sib_spec.offset,
+        sib_spec.endian.unwrap_or(default_endian),
+        hooks,
+        &mut dummy_claimed,
+        sib_name,
+        &mut dummy_issues,
+        depth + 1,
+    )?;
+    let ok = match cond {
+        FieldCondition::Always => true,
+        FieldCondition::Equals { value, .. } => live_val.as_i64().is_some_and(|v| v == *value),
+        FieldCondition::NotEquals { value, .. } => live_val.as_i64().is_some_and(|v| v != *value),
+        FieldCondition::BitSet { mask, .. } => live_val.as_u64().is_some_and(|v| (v & *mask) != 0),
+    };
+    Ok(ok)
 }
 
 fn validate_field_edit_value(
@@ -370,7 +460,26 @@ fn encode_field_into(
             }
             let dst = formatkit_core::bytes_at_mut(buf, offset, *len)?;
             dst[..encoded.len()].copy_from_slice(&encoded);
-            dst[encoded.len()..].fill(*pad);
+            let pad_tail = &mut dst[encoded.len()..];
+            match encoding {
+                TextEncoding::Utf16Le => {
+                    let mut chunks = pad_tail.chunks_exact_mut(2);
+                    for c in &mut chunks {
+                        c[0] = *pad;
+                        c[1] = 0x00;
+                    }
+                    chunks.into_remainder().fill(*pad);
+                }
+                TextEncoding::Utf16Be => {
+                    let mut chunks = pad_tail.chunks_exact_mut(2);
+                    for c in &mut chunks {
+                        c[0] = 0x00;
+                        c[1] = *pad;
+                    }
+                    chunks.into_remainder().fill(*pad);
+                }
+                _ => pad_tail.fill(*pad),
+            }
             authorized.push((offset, offset + *len));
         }
         FieldType::TerminatedString {
@@ -378,6 +487,11 @@ fn encode_field_into(
             terminator,
             max_len,
         } => {
+            if terminator.is_empty() {
+                return Err(SchemaError::InvalidSchema(
+                    "TerminatedString terminator must be non-empty".into(),
+                ));
+            }
             let encoded = match value {
                 Value::String(s) => encode_text(s, encoding, hooks)?,
                 Value::TextEntry { raw, text: None } | Value::Bytes(raw) => raw.clone(),
@@ -389,6 +503,12 @@ fn encode_field_into(
                     })
                 }
             };
+            if find_terminator(&encoded, terminator, encoding).is_some() {
+                return Err(SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: "encoded string contains embedded terminator".into(),
+                });
+            }
             let needed = checked_add(encoded.len(), terminator.len(), "TerminatedString length")?;
             if needed > *max_len {
                 return Err(SchemaError::EditFailed {
@@ -443,6 +563,11 @@ fn encode_field_into(
                 .ok_or_else(|| {
                     SchemaError::InvalidSchema("Array element has unknown stride".into())
                 })?;
+            if *count > 0 && elem_stride == 0 {
+                return Err(SchemaError::InvalidSchema(
+                    "Array element stride must be nonzero".into(),
+                ));
+            }
             for (i, item) in items.iter().enumerate() {
                 let delta = checked_mul(i, elem_stride, "Array element offset")?;
                 let elem_off = checked_add(offset, delta, "Array element offset")?;
@@ -466,7 +591,23 @@ fn encode_field_into(
             })?;
             for f in fields {
                 if let Some(sub_val) = map.get(&f.name) {
-                    validate_field_edit_value(f, &format!("{path}.{}", f.name), sub_val)?;
+                    let sub_path = format!("{path}.{}", f.name);
+                    if !eval_live_condition(
+                        f.condition.as_ref(),
+                        fields,
+                        &[],
+                        buf,
+                        offset,
+                        endian,
+                        hooks,
+                        depth + 1,
+                    )? {
+                        return Err(SchemaError::EditFailed {
+                            path: sub_path,
+                            detail: format!("field `{}` condition is not satisfied", f.name),
+                        });
+                    }
+                    validate_field_edit_value(f, &sub_path, sub_val)?;
                     let field_off = checked_add(offset, f.offset, "Struct field offset")?;
                     encode_field_into(
                         &f.field_type,
@@ -474,7 +615,7 @@ fn encode_field_into(
                         field_off,
                         f.endian.unwrap_or(endian),
                         sub_val,
-                        &format!("{path}.{}", f.name),
+                        &sub_path,
                         hooks,
                         authorized,
                         depth + 1,
@@ -495,7 +636,7 @@ fn encode_field_into(
 #[allow(clippy::too_many_arguments)]
 fn apply_field_list_edit(
     fields: &[FieldSpec],
-    siblings: Option<&BTreeMap<String, Value>>,
+    extra_siblings: &[FieldSpec],
     buf: &mut [u8],
     base_offset: usize,
     endian: Endian,
@@ -528,13 +669,20 @@ fn apply_field_list_edit(
             detail: format!("unknown field `{field_name}`"),
         })?;
 
-    if let Some(sib) = siblings {
-        if !eval_condition(field.condition.as_ref(), sib) {
-            return Err(SchemaError::EditFailed {
-                path: full_path.into(),
-                detail: format!("field `{field_name}` condition is not satisfied"),
-            });
-        }
+    if !eval_live_condition(
+        field.condition.as_ref(),
+        fields,
+        extra_siblings,
+        buf,
+        base_offset,
+        endian,
+        hooks,
+        depth + 1,
+    )? {
+        return Err(SchemaError::EditFailed {
+            path: full_path.into(),
+            detail: format!("field `{field_name}` condition is not satisfied"),
+        });
     }
 
     let f_endian = field.endian.unwrap_or(endian);
@@ -558,13 +706,18 @@ fn apply_field_list_edit(
                     .ok_or_else(|| {
                         SchemaError::InvalidSchema("Array element has unknown stride".into())
                     })?;
+                if *count > 0 && elem_stride == 0 {
+                    return Err(SchemaError::InvalidSchema(
+                        "Array element stride must be nonzero".into(),
+                    ));
+                }
                 let delta = checked_mul(idx, elem_stride, "Array element offset")?;
                 let elem_off = checked_add(abs_off, delta, "Array element offset")?;
                 if let Some(sub) = rest {
                     if let FieldType::Struct { fields: sf, .. } = elem.as_ref() {
                         return apply_field_list_edit(
                             sf,
-                            None,
+                            &[],
                             buf,
                             elem_off,
                             f_endian,
@@ -604,12 +757,9 @@ fn apply_field_list_edit(
 
     if let Some(sub) = rest {
         if let FieldType::Struct { fields: sf, .. } = &field.field_type {
-            let sub_sib = siblings
-                .and_then(|s| s.get(field_name))
-                .and_then(Value::as_object);
             return apply_field_list_edit(
                 sf,
-                sub_sib,
+                &[],
                 buf,
                 abs_off,
                 f_endian,
@@ -655,6 +805,12 @@ fn patch_pointer_table(
     depth: usize,
 ) -> Result<(), SchemaError> {
     check_depth(depth)?;
+    if index.alignment > MAX_ALIGNMENT {
+        return Err(SchemaError::InvalidSchema(format!(
+            "PointerTable alignment {} exceeds maximum {MAX_ALIGNMENT}",
+            index.alignment
+        )));
+    }
     let enc = index.endian.unwrap_or(endian);
     let region_slice = buf
         .get(region_base..)
@@ -685,6 +841,12 @@ fn patch_pointer_table(
     }
     let mut orig_entries: Vec<Option<(usize, Vec<u8>)>> = Vec::with_capacity(count);
     let mut raw_ptrs: Vec<u64> = Vec::with_capacity(count);
+    let mut size_cursor = match &index.encoding {
+        PointerEncoding::SizeTable { pool_base, .. } => *pool_base,
+        _ => 0,
+    };
+    let decoded_limit = buf.len().saturating_mul(16).saturating_add(1 << 20);
+    let mut decoded_bytes = 0usize;
 
     for i in 0..count {
         let entry_delta = checked_mul(i, index.entry_stride, "PointerTable entry offset")?;
@@ -696,12 +858,31 @@ fn patch_pointer_table(
             orig_entries.push(None);
             continue;
         }
-        let resolved = resolve_pointer(raw, &index.encoding, table_start, table_end, buf.len())?;
+        let (resolved, explicit_size) = match &index.encoding {
+            PointerEncoding::SizeTable { align, .. } => {
+                let sz = usize::try_from(raw)
+                    .map_err(|_| SchemaError::InvalidSchema("SizeTable entry overflow".into()))?;
+                let start = size_cursor;
+                let step = checked_align_up(sz, *align, "SizeTable entry")?;
+                size_cursor = checked_add(size_cursor, step, "SizeTable cursor")?;
+                (start, Some(sz))
+            }
+            other => {
+                let off = resolve_pointer(raw, other, table_start, table_end, buf.len())?;
+                if index.alignment > 1 && !off.is_multiple_of(index.alignment) {
+                    return Err(SchemaError::Core(CoreError::InvalidField {
+                        what: "pointer alignment",
+                        value: off as u64,
+                    }));
+                }
+                (off, None)
+            }
+        };
         let payload_bytes = match target {
             TargetPayloadSpec::TerminatedString {
+                encoding,
                 terminator,
                 max_len,
-                ..
             } => {
                 if terminator.is_empty() {
                     return Err(SchemaError::InvalidSchema(
@@ -719,15 +900,18 @@ fn patch_pointer_table(
                             needed: terminator.len(),
                             available: 0,
                         }))?;
-                let pos = search
-                    .windows(terminator.len())
-                    .position(|w| w == terminator.as_slice())
-                    .ok_or_else(|| {
-                        SchemaError::Core(CoreError::Malformed(format!(
-                            "unterminated string at {resolved:#x}"
-                        )))
-                    })?;
+                let pos = find_terminator(search, terminator, encoding).ok_or_else(|| {
+                    SchemaError::Core(CoreError::Malformed(format!(
+                        "unterminated string at {resolved:#x}"
+                    )))
+                })?;
                 let total_len = checked_add(pos, terminator.len(), "TerminatedString length")?;
+                charge_decoded_budget(
+                    &mut decoded_bytes,
+                    total_len,
+                    decoded_limit,
+                    "pointer table decoded bytes",
+                )?;
                 reader
                     .bytes("terminated_string", resolved, total_len)?
                     .to_vec()
@@ -751,6 +935,12 @@ fn patch_pointer_table(
                     ));
                 }
                 let body_len = checked_mul(rec_count, *record_stride, "CountedRecords body size")?;
+                charge_decoded_budget(
+                    &mut decoded_bytes,
+                    checked_add(cw, body_len, "CountedRecords total size")?,
+                    decoded_limit,
+                    "pointer table decoded bytes",
+                )?;
                 let body_start = checked_add(resolved, cw, "CountedRecords body start")?;
                 let mut full = cb.to_vec();
                 let body = reader.bytes("counted_records_body", body_start, body_len)?;
@@ -758,12 +948,24 @@ fn patch_pointer_table(
                 full
             }
             TargetPayloadSpec::FixedStruct { size, .. } => {
+                charge_decoded_budget(
+                    &mut decoded_bytes,
+                    *size,
+                    decoded_limit,
+                    "pointer table decoded bytes",
+                )?;
                 reader.bytes("fixed_struct", resolved, *size)?.to_vec()
             }
             TargetPayloadSpec::RawBytes { len } => {
-                let sz = len.ok_or_else(|| {
+                let sz = (*len).or(explicit_size).ok_or_else(|| {
                     SchemaError::InvalidSchema("RawBytes target requires len".into())
                 })?;
+                charge_decoded_budget(
+                    &mut decoded_bytes,
+                    sz,
+                    decoded_limit,
+                    "pointer table decoded bytes",
+                )?;
                 reader.bytes("raw_bytes", resolved, sz)?.to_vec()
             }
         };
@@ -803,7 +1005,7 @@ fn patch_pointer_table(
             TargetPayloadSpec::TerminatedString {
                 encoding,
                 terminator,
-                ..
+                max_len,
             } => {
                 if terminator.is_empty() {
                     return Err(SchemaError::InvalidSchema(
@@ -821,8 +1023,25 @@ fn patch_pointer_table(
                         })
                     }
                 };
+                if find_terminator(&raw, terminator, encoding).is_some() {
+                    return Err(SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: "encoded string contains embedded terminator".into(),
+                    });
+                }
                 let mut full = raw;
                 full.extend_from_slice(terminator);
+                if let Some(limit) = max_len {
+                    if full.len() > *limit {
+                        return Err(SchemaError::EditFailed {
+                            path: edit.path.clone(),
+                            detail: format!(
+                                "encoded terminated string length {} exceeds max_len {limit}",
+                                full.len()
+                            ),
+                        });
+                    }
+                }
                 let orig_off = orig_entries[idx].as_ref().map(|(o, _)| *o).unwrap_or(0);
                 new_entries[idx] = Some((orig_off, full));
             }
@@ -871,7 +1090,7 @@ fn patch_pointer_table(
                 let mut dummy_auth = Vec::new();
                 apply_field_list_edit(
                     fields,
-                    None,
+                    &[],
                     &mut bytes_copy,
                     rec_base,
                     r_enc,
@@ -899,7 +1118,7 @@ fn patch_pointer_table(
                 let mut dummy_auth = Vec::new();
                 apply_field_list_edit(
                     fields,
-                    None,
+                    &[],
                     &mut bytes_copy,
                     0,
                     enc,
@@ -912,13 +1131,21 @@ fn patch_pointer_table(
                 )?;
                 new_entries[idx] = Some((orig_off, bytes_copy));
             }
-            TargetPayloadSpec::RawBytes { .. } => {
+            TargetPayloadSpec::RawBytes { len } => {
                 let Value::Bytes(raw) = &edit.value else {
                     return Err(SchemaError::EditFailed {
                         path: edit.path.clone(),
                         detail: "expected Bytes for RawBytes target".into(),
                     });
                 };
+                if let Some(expected_len) = len {
+                    if raw.len() != *expected_len {
+                        return Err(SchemaError::EditFailed {
+                            path: edit.path.clone(),
+                            detail: format!("expected {expected_len} bytes, got {}", raw.len()),
+                        });
+                    }
+                }
                 let orig_off = orig_entries[idx].as_ref().map(|(o, _)| *o).unwrap_or(0);
                 new_entries[idx] = Some((orig_off, raw.clone()));
             }
@@ -926,11 +1153,31 @@ fn patch_pointer_table(
     }
 
     // 3. Write back according to RelayoutPolicy.
+    let max_output_len = buf.len().saturating_mul(4).saturating_add(16 * 1024 * 1024);
+    let linear_align = match &index.encoding {
+        PointerEncoding::Linear { align, .. } => *align,
+        _ => 1,
+    };
+    let is_size_table = matches!(index.encoding, PointerEncoding::SizeTable { .. });
+
     match write_policy {
         RelayoutPolicy::InPlace => {
-            for idx in edited_indices {
+            edited_indices.sort_unstable();
+            edited_indices.dedup();
+            // Pre-validate capacity and alias/overlap conflicts before mutating `buf`.
+            for &idx in &edited_indices {
                 match (&orig_entries[idx], &new_entries[idx]) {
                     (Some((off, orig)), Some((_, new_bytes))) => {
+                        if is_size_table && new_bytes.len() != orig.len() {
+                            return Err(SchemaError::EditFailed {
+                                path: format!("entries[{idx}]"),
+                                detail: format!(
+                                    "InPlace SizeTable edit length {} must match original length {}",
+                                    new_bytes.len(),
+                                    orig.len()
+                                ),
+                            });
+                        }
                         if new_bytes.len() > orig.len() {
                             return Err(SchemaError::EditFailed {
                                 path: format!("entries[{idx}]"),
@@ -941,6 +1188,41 @@ fn patch_pointer_table(
                                 ),
                             });
                         }
+                        for (other_idx, other_entry) in new_entries.iter().enumerate().take(count) {
+                            if other_idx == idx {
+                                continue;
+                            }
+                            if let Some((other_off, other_bytes)) = other_entry {
+                                if spans_conflict(*off, new_bytes, *other_off, other_bytes) {
+                                    return Err(SchemaError::EditFailed {
+                                        path: format!("entries[{idx}]"),
+                                        detail: format!(
+                                            "InPlace edit conflicts with overlapping entry `entries[{other_idx}]`"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    (_, None) => {
+                        if index.null_value.is_none() {
+                            return Err(SchemaError::EditFailed {
+                                path: format!("entries[{idx}]"),
+                                detail: "pointer table has no null_value configured".into(),
+                            });
+                        }
+                    }
+                    (None, Some(_)) => {
+                        return Err(SchemaError::EditFailed {
+                            path: format!("entries[{idx}]"),
+                            detail: "cannot materialize a NULL entry under InPlace policy".into(),
+                        });
+                    }
+                }
+            }
+            for idx in edited_indices {
+                match (&orig_entries[idx], &new_entries[idx]) {
+                    (Some((off, _)), Some((_, new_bytes))) => {
                         let dst = formatkit_core::bytes_at_mut(buf, *off, new_bytes.len())?;
                         dst.copy_from_slice(new_bytes);
                         let end = checked_add(*off, new_bytes.len(), "InPlace edit end")?;
@@ -964,26 +1246,47 @@ fn patch_pointer_table(
                         )?;
                         authorized.push((ptr_off, ptr_end));
                     }
-                    (None, Some(_)) => {
-                        return Err(SchemaError::EditFailed {
-                            path: format!("entries[{idx}]"),
-                            detail: "cannot materialize a NULL entry under InPlace policy".into(),
-                        });
-                    }
+                    (None, Some(_)) => unreachable!("validated above"),
                 }
             }
         }
         RelayoutPolicy::Canvas { fill_byte } => {
+            let effective_align = index.alignment.max(linear_align).max(1);
+            if effective_align > MAX_ALIGNMENT {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "Canvas alignment {effective_align} exceeds maximum {MAX_ALIGNMENT}"
+                )));
+            }
             // Decouple edited entries that would conflict with unedited sibling aliases
-            // at the same offset, materialize previously NULL entries, or overflow their
-            // original target slot by allocating fresh aligned placements at the tail.
+            // or overlapping suffix-shared spans, materialize previously NULL entries, or
+            // overflow their original target slot by allocating fresh aligned placements at the tail.
             let mut next_free = buf.len();
-            let mut claimed_at_off: Vec<(usize, Vec<u8>)> = Vec::new();
-            // Reserve offsets of all unedited entries first so unedited aliases stay put.
+            let mut claimed_spans: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+            let mut max_span_len = 0usize;
+            let insert_span = |spans: &mut BTreeMap<usize, Vec<Vec<u8>>>,
+                               max_len: &mut usize,
+                               off: usize,
+                               payload: Vec<u8>| {
+                *max_len = (*max_len).max(payload.len());
+                spans.entry(off).or_default().push(payload);
+            };
+            let has_conflict = |spans: &BTreeMap<usize, Vec<Vec<u8>>>,
+                                max_len: usize,
+                                off: usize,
+                                payload: &[u8]| {
+                let win_start = off.saturating_sub(max_len);
+                let win_end = off.saturating_add(payload.len());
+                spans.range(win_start..win_end).any(|(&o, list)| {
+                    list.iter()
+                        .any(|existing| spans_conflict(o, existing, off, payload))
+                })
+            };
+
+            // Reserve spans of all unedited entries first so unedited aliases stay put.
             for (i, entry) in new_entries.iter().enumerate().take(count) {
                 if !edited_indices.contains(&i) {
                     if let Some((off, payload)) = entry {
-                        claimed_at_off.push((*off, payload.clone()));
+                        insert_span(&mut claimed_spans, &mut max_span_len, *off, payload.clone());
                     }
                 }
             }
@@ -999,19 +1302,31 @@ fn patch_pointer_table(
                     None => true,
                     Some(olen) => payload.len() > olen,
                 };
-                let conflicts_at_off = claimed_at_off
-                    .iter()
-                    .any(|(o, existing)| *o == off && existing != &payload);
-                if grew_or_materialized || conflicts_at_off {
-                    let aligned = checked_align_up(next_free, index.alignment, "canvas placement")?;
+                let conflicts = has_conflict(&claimed_spans, max_span_len, off, &payload);
+                if grew_or_materialized || conflicts {
+                    let aligned = checked_align_up(next_free, effective_align, "canvas placement")?;
                     next_free = checked_add(aligned, payload.len(), "canvas size")?;
+                    if next_free > max_output_len {
+                        return Err(SchemaError::Core(CoreError::ResourceLimit {
+                            resource: "pointer table canvas size",
+                            requested: next_free as u64,
+                            limit: max_output_len as u64,
+                        }));
+                    }
                     new_entries[i] = Some((aligned, payload.clone()));
-                    claimed_at_off.push((aligned, payload));
+                    insert_span(&mut claimed_spans, &mut max_span_len, aligned, payload);
                 } else {
-                    claimed_at_off.push((off, payload));
+                    insert_span(&mut claimed_spans, &mut max_span_len, off, payload);
                 }
             }
 
+            if next_free > max_output_len {
+                return Err(SchemaError::Core(CoreError::ResourceLimit {
+                    resource: "pointer table canvas size",
+                    requested: next_free as u64,
+                    limit: max_output_len as u64,
+                }));
+            }
             let mut canvas =
                 PlacementCanvas::new(next_free, fill_byte, OverlapPolicy::RejectConflicting);
             // Place leading header bytes (e.g. count header) verbatim
@@ -1065,7 +1380,35 @@ fn patch_pointer_table(
             alignment,
             pad_byte,
         } => {
-            let align = alignment.max(1);
+            if pool_base > max_output_len {
+                return Err(SchemaError::Core(CoreError::ResourceLimit {
+                    resource: "RebuildPool pool_base",
+                    requested: pool_base as u64,
+                    limit: max_output_len as u64,
+                }));
+            }
+            let effective_align = match &index.encoding {
+                PointerEncoding::SizeTable {
+                    pool_base: st_base,
+                    align: st_align,
+                } => {
+                    if pool_base != *st_base {
+                        return Err(SchemaError::EditFailed {
+                            path: "pointer_table".into(),
+                            detail: format!(
+                                "RebuildPool pool_base {pool_base:#x} must match SizeTable pool_base {st_base:#x}"
+                            ),
+                        });
+                    }
+                    (*st_align).max(1)
+                }
+                _ => alignment.max(index.alignment).max(linear_align).max(1),
+            };
+            if effective_align > MAX_ALIGNMENT {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "RebuildPool alignment {effective_align} exceeds maximum {MAX_ALIGNMENT}"
+                )));
+            }
             let mut out = if pool_base <= buf.len() {
                 buf[..pool_base].to_vec()
             } else {
@@ -1088,25 +1431,68 @@ fn patch_pointer_table(
                         write_uint(&mut out, ptr_at, index.pointer_width, enc, null_v)?;
                     }
                     Some((orig_off, payload)) => {
-                        let existing_off =
-                            placed_by_orig_and_bytes
-                                .iter()
-                                .find_map(|(o, bytes, placed)| {
-                                    (*o == *orig_off && bytes == payload).then_some(*placed)
-                                });
-                        let target_off = if let Some(off) = existing_off {
-                            off
-                        } else {
-                            let aligned = checked_align_up(out.len(), align, "RebuildPool align")?;
-                            out.resize(aligned, pad_byte);
-                            let off = out.len();
+                        if is_size_table {
+                            let start = out.len();
+                            let step = checked_align_up(
+                                payload.len(),
+                                effective_align,
+                                "SizeTable align",
+                            )?;
+                            let padded_end = checked_add(start, step, "SizeTable pool end")?;
+                            if padded_end > max_output_len {
+                                return Err(SchemaError::Core(CoreError::ResourceLimit {
+                                    resource: "RebuildPool output size",
+                                    requested: padded_end as u64,
+                                    limit: max_output_len as u64,
+                                }));
+                            }
                             out.extend_from_slice(payload);
-                            placed_by_orig_and_bytes.push((*orig_off, payload.clone(), off));
-                            off
-                        };
-                        let raw_ptr =
-                            encode_pointer(target_off, &index.encoding, table_start, table_end)?;
-                        write_uint(&mut out, ptr_at, index.pointer_width, enc, raw_ptr)?;
+                            out.resize(padded_end, pad_byte);
+                            write_uint(
+                                &mut out,
+                                ptr_at,
+                                index.pointer_width,
+                                enc,
+                                payload.len() as u64,
+                            )?;
+                        } else {
+                            let existing_off =
+                                placed_by_orig_and_bytes
+                                    .iter()
+                                    .find_map(|(o, bytes, placed)| {
+                                        (*o == *orig_off && bytes == payload).then_some(*placed)
+                                    });
+                            let target_off = if let Some(off) = existing_off {
+                                off
+                            } else {
+                                let aligned = checked_align_up(
+                                    out.len(),
+                                    effective_align,
+                                    "RebuildPool align",
+                                )?;
+                                let next_end =
+                                    checked_add(aligned, payload.len(), "RebuildPool end")?;
+                                if next_end > max_output_len {
+                                    return Err(SchemaError::Core(CoreError::ResourceLimit {
+                                        resource: "RebuildPool output size",
+                                        requested: next_end as u64,
+                                        limit: max_output_len as u64,
+                                    }));
+                                }
+                                out.resize(aligned, pad_byte);
+                                let off = out.len();
+                                out.extend_from_slice(payload);
+                                placed_by_orig_and_bytes.push((*orig_off, payload.clone(), off));
+                                off
+                            };
+                            let raw_ptr = encode_pointer(
+                                target_off,
+                                &index.encoding,
+                                table_start,
+                                table_end,
+                            )?;
+                            write_uint(&mut out, ptr_at, index.pointer_width, enc, raw_ptr)?;
+                        }
                     }
                 }
                 let entry_end =
@@ -1123,7 +1509,6 @@ fn patch_pointer_table(
 #[allow(clippy::too_many_arguments)]
 fn patch_body(
     body: &BodySpec,
-    decoded_val: Option<&Value>,
     buf: &mut Vec<u8>,
     region_base: usize,
     region_len: usize,
@@ -1139,11 +1524,10 @@ fn patch_body(
     }
     match body {
         BodySpec::SparseFields { fields } => {
-            let siblings = decoded_val.and_then(Value::as_object);
             for &(rel_path, edit) in edits {
                 apply_field_list_edit(
                     fields,
-                    siblings,
+                    &[],
                     buf,
                     region_base,
                     endian,
@@ -1161,9 +1545,9 @@ fn patch_body(
             trailer_bytes,
             stride,
             count,
+            terminator,
             fields,
             discriminator,
-            ..
         } => {
             let region = formatkit_core::bytes_at(buf.as_slice(), region_base, region_len)?;
             let max_rows = resolve_count(
@@ -1174,10 +1558,10 @@ fn patch_body(
                 *stride,
                 endian,
             )?;
-            let decoded_rows = decoded_val
-                .and_then(Value::as_object)
-                .and_then(|o| o.get("rows"))
-                .and_then(Value::as_array);
+            let table_byte_len = checked_mul(max_rows, *stride, "RecordTable size")?;
+            let table_slice = formatkit_core::bytes_at(region, *header_bytes, table_byte_len)?;
+            let records = RuntimeFixedRecords::new(table_slice, *stride)?;
+            let (active_rows, _) = active_record_count(&records, terminator.as_ref(), endian)?;
             let rows_start = checked_add(region_base, *header_bytes, "RecordTable rows start")?;
 
             for &(rel_path, edit) in edits {
@@ -1187,10 +1571,10 @@ fn patch_body(
                         path: edit.path.clone(),
                         detail: format!("expected `rows[i].field`, got `{head}`"),
                     })?;
-                if row_idx >= max_rows {
+                if row_idx >= active_rows {
                     return Err(SchemaError::EditFailed {
                         path: edit.path.clone(),
-                        detail: format!("row index {row_idx} out of bounds (count {max_rows})"),
+                        detail: format!("row index {row_idx} out of bounds (count {active_rows})"),
                     });
                 }
                 let field_path = rest.ok_or_else(|| SchemaError::EditFailed {
@@ -1199,16 +1583,13 @@ fn patch_body(
                 })?;
                 let row_delta = checked_mul(row_idx, *stride, "RecordTable row offset")?;
                 let row_base = checked_add(rows_start, row_delta, "RecordTable row base")?;
-                let row_siblings = decoded_rows
-                    .and_then(|r| r.get(row_idx))
-                    .and_then(Value::as_object);
 
                 let (field_head, _) = split_first_path(field_path);
                 let field_name = field_head.split('[').next().unwrap_or(field_head);
                 if fields.iter().any(|f| f.name == field_name) {
                     apply_field_list_edit(
                         fields,
-                        row_siblings,
+                        &[],
                         buf,
                         row_base,
                         endian,
@@ -1238,7 +1619,7 @@ fn patch_body(
                             })?;
                     apply_field_list_edit(
                         &variant.fields,
-                        row_siblings,
+                        fields,
                         buf,
                         row_base,
                         endian,
@@ -1294,14 +1675,13 @@ fn patch_body(
             // Enforce LutInvariants on the patched LUT before committing.
             let data_len = checked_mul(n, elem_len, "LUT size")?;
             let data_slice = formatkit_core::bytes_at(buf.as_slice(), data_start, data_len)?;
-            let mut nums = Vec::with_capacity(n);
+            let mut values = Vec::with_capacity(n);
             for i in 0..n {
                 let elem_off = checked_mul(i, elem_len, "LUT element offset")?;
-                let val = read_scalar_value(data_slice, elem_off, *elem, enc)?;
-                nums.push(val.as_f64().unwrap_or(0.0));
+                values.push(read_scalar_value(data_slice, elem_off, *elem, enc)?);
             }
             let mut issues = Vec::new();
-            check_lut_invariants(&nums, invariants, "", &mut issues);
+            check_lut_invariants(&values, invariants, "", &mut issues);
             if let Some(issue) = issues.into_iter().next() {
                 return Err(SchemaError::BoundsViolation {
                     path: issue.path.unwrap_or_default(),
@@ -1342,12 +1722,19 @@ fn patch_body(
                 let avail = checked_sub(region_len, start, "segment available length")?;
                 let seg_len = match seg.length {
                     Some(l) => {
+                        if l > avail {
+                            return Err(SchemaError::Core(CoreError::Truncated {
+                                offset: seg_base,
+                                needed: l,
+                                available: avail,
+                            }));
+                        }
                         let _ = formatkit_core::bytes_at(buf.as_slice(), seg_base, l)?;
                         l
                     }
                     None => {
                         let seg_slice = formatkit_core::bytes_at(buf.as_slice(), seg_base, avail)?;
-                        let mut dummy_claimed = Vec::new();
+                        let mut dummy_claimed = ClaimTracker::new();
                         let mut dummy_issues = Vec::new();
                         let (_, consumed) = decode_body(
                             &seg.body,
@@ -1377,12 +1764,8 @@ fn patch_body(
                 if seg_edits.is_empty() {
                     continue;
                 }
-                let seg_val = decoded_val
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.get(&seg.name));
                 patch_body(
                     &seg.body,
-                    seg_val,
                     buf,
                     seg_base,
                     seg_len,
@@ -1437,13 +1820,6 @@ pub fn patch(
     let logical_orig = apply_transforms_forward(&schema.transforms, original_bytes, hooks)?;
     check_guards(&schema.inner_guards, &logical_orig, schema.endian)?;
 
-    // Decode current logical body state (post-transform, tolerating stale checksums)
-    // so FieldCondition predicates on sibling fields are always evaluated accurately.
-    let mut decode_issues = Vec::new();
-    let decoded_val = decode_body_with_issues(schema, &logical_orig, hooks, &mut decode_issues, 0)
-        .ok()
-        .map(|(d, _)| d.value);
-
     let mut working = logical_orig.clone();
     let mut authorized: Vec<AuthorizedSpan> = Vec::new();
     let edit_refs: Vec<(&str, &FieldEdit)> = edits.iter().map(|e| (e.path.as_str(), e)).collect();
@@ -1452,7 +1828,6 @@ pub fn patch(
     // when the buffer length is unchanged and non-overlapping spans are produced.
     patch_body(
         &schema.body,
-        decoded_val.as_ref(),
         &mut working,
         0,
         logical_orig.len(),

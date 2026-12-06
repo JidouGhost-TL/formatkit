@@ -1188,3 +1188,838 @@ fn not_sum_u32_words_and_suffix_salted_digest() {
     assert_ne!(&patched[8..12], &buf[8..12]);
     assert_ne!(&patched[12..16], &buf[12..16]);
 }
+
+/// P0.1: Invalid bit widths and shift values return `InvalidSchema` without panicking.
+#[test]
+fn p0_1_invalid_bit_widths_and_shifts_return_error_without_panic() {
+    // Bitfield bits == 0 and bits == 65 on patch
+    for bad_bits in [0u8, 65u8] {
+        let schema = SchemaDoc::new(
+            "synthetic.bad_bitfield",
+            Endian::Little,
+            BodySpec::SparseFields {
+                fields: vec![FieldSpec::new(
+                    "bf",
+                    0,
+                    FieldType::Bitfield {
+                        width: ScalarWidth::U32,
+                        shift: 0,
+                        bits: bad_bits,
+                        signed: false,
+                    },
+                )],
+            },
+        );
+        let buf = [0u8; 4];
+        assert!(matches!(
+            decode(&schema, &buf, &NoopHooks),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            patch(
+                &schema,
+                &buf,
+                &[FieldEdit::new("bf", Value::UInt(1))],
+                &NoopHooks
+            ),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+    }
+
+    // BitfieldArray bits_per_entry == 0 and 33 on patch
+    for bad_bpe in [0u8, 33u8] {
+        let schema = SchemaDoc::new(
+            "synthetic.bad_bfa",
+            Endian::Little,
+            BodySpec::SparseFields {
+                fields: vec![FieldSpec::new(
+                    "arr",
+                    0,
+                    FieldType::BitfieldArray {
+                        count: 2,
+                        bits_per_entry: bad_bpe,
+                    },
+                )],
+            },
+        );
+        let buf = [0u8; 16];
+        assert!(matches!(
+            patch(
+                &schema,
+                &buf,
+                &[FieldEdit::new(
+                    "arr",
+                    Value::Array(vec![Value::UInt(1), Value::UInt(2)])
+                )],
+                &NoopHooks
+            ),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+    }
+
+    // Bitflags bit >= 64 on decode and patch
+    let mut bad_flags = BTreeMap::new();
+    bad_flags.insert(64u8, "overflow_flag".into());
+    let bf_schema = SchemaDoc::new(
+        "synthetic.bad_bitflags",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "fl",
+                0,
+                FieldType::Bitflags {
+                    width: ScalarWidth::U64,
+                    flags: bad_flags,
+                },
+            )],
+        },
+    );
+    let buf8 = [0u8; 8];
+    assert!(matches!(
+        decode(&bf_schema, &buf8, &NoopHooks),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+    assert!(matches!(
+        patch(
+            &bf_schema,
+            &buf8,
+            &[FieldEdit::new(
+                "fl",
+                Value::Array(vec![Value::String("overflow_flag".into())])
+            )],
+            &NoopHooks
+        ),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+
+    // Linear pointer shift <= -64 or >= 64 and FarSegment16 paragraph_shift >= 64
+    let bad_encodings = [
+        PointerEncoding::Linear {
+            anchor: 0,
+            add: 0,
+            shift: -64,
+            width: 32,
+            mask: None,
+            align: 1,
+            below: None,
+        },
+        PointerEncoding::Linear {
+            anchor: 0,
+            add: 0,
+            shift: 64,
+            width: 32,
+            mask: None,
+            align: 1,
+            below: None,
+        },
+        PointerEncoding::FarSegment16 {
+            paragraph_shift: 64,
+            base_offset: 0,
+        },
+    ];
+    for enc in bad_encodings {
+        let ptr_schema = SchemaDoc::new(
+            "synthetic.bad_ptr_shift",
+            Endian::Little,
+            BodySpec::PointerTable {
+                index: PointerIndexSpec {
+                    table_offset: 0,
+                    entry_stride: 4,
+                    pointer_offset: 0,
+                    pointer_width: ScalarWidth::U32,
+                    endian: None,
+                    count: CountSpec::Fixed { count: 1 },
+                    encoding: enc,
+                    null_value: None,
+                    alignment: 1,
+                },
+                target: TargetPayloadSpec::RawBytes { len: Some(2) },
+                write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
+            },
+        );
+        let blob = [4, 0, 0, 0, 0xAA, 0xBB];
+        assert!(matches!(
+            decode(&ptr_schema, &blob, &NoopHooks),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+    }
+}
+
+/// P0.2: Empty terminator in `patch_pointer_table` returns `InvalidSchema` instead of panicking.
+#[test]
+fn p0_2_empty_terminator_in_patch_pointer_table_returns_invalid_schema() {
+    let schema = SchemaDoc::new(
+        "synthetic.empty_term",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: Vec::new(),
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::InPlace,
+        },
+    );
+    let blob = [4, 0, 0, 0, b'A', b'B', 0];
+    assert!(matches!(
+        patch(
+            &schema,
+            &blob,
+            &[FieldEdit::new("entries[0]", Value::String("X".into()))],
+            &NoopHooks
+        ),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+}
+
+/// P0.3: Huge counts are bounds-checked BEFORE `Vec::with_capacity`, preventing OOM DoS.
+#[test]
+fn p0_3_pre_bounds_check_prevents_oom_and_overflow() {
+    let huge = 1_000_000_000usize;
+    let tiny_buf = [0u8; 8];
+
+    // Array
+    let arr_schema = SchemaDoc::new(
+        "synthetic.oom_array",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "a",
+                0,
+                FieldType::Array {
+                    elem: Box::new(FieldType::U8),
+                    count: huge,
+                    stride: None,
+                },
+            )],
+        },
+    );
+    assert!(matches!(
+        decode(&arr_schema, &tiny_buf, &NoopHooks),
+        Err(SchemaError::Core(_))
+    ));
+
+    // PointerTable decode + patch
+    let ptr_schema = SchemaDoc::new(
+        "synthetic.oom_ptr",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: huge },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::RawBytes { len: Some(1) },
+            write_policy: RelayoutPolicy::InPlace,
+        },
+    );
+    assert!(matches!(
+        decode(&ptr_schema, &tiny_buf, &NoopHooks),
+        Err(SchemaError::Core(_))
+    ));
+    assert!(matches!(
+        patch(
+            &ptr_schema,
+            &tiny_buf,
+            &[FieldEdit::new("entries[0]", Value::Bytes(vec![1]))],
+            &NoopHooks
+        ),
+        Err(SchemaError::Core(_))
+    ));
+
+    // Container decode
+    let ctr_schema = SchemaDoc::new(
+        "synthetic.oom_container",
+        Endian::Little,
+        BodySpec::Container {
+            directory: DirectorySpec {
+                table_offset: 0,
+                stride: 8,
+                count: CountSpec::Fixed { count: huge },
+                offset_field: DirectoryIntField {
+                    offset: 0,
+                    width: ScalarWidth::U32,
+                    endian: None,
+                },
+                size_field: DirectoryIntField {
+                    offset: 4,
+                    width: ScalarWidth::U32,
+                    endian: None,
+                },
+                raw_size_field: None,
+                name_field: None,
+                pointer_encoding: PointerEncoding::FileRelative,
+            },
+            codec_column: None,
+            child_schema: None,
+        },
+    );
+    assert!(matches!(
+        decode(&ctr_schema, &tiny_buf, &NoopHooks),
+        Err(SchemaError::Core(_))
+    ));
+}
+
+/// P0.4: Deeply nested recursive schemas hit `MAX_SCHEMA_DEPTH` cleanly without stack overflow.
+#[test]
+fn p0_4_deeply_nested_schemas_hit_max_depth_without_stack_overflow() {
+    let depth = formatkit_schema::MAX_SCHEMA_DEPTH + 4;
+
+    // 1. Deeply nested FieldType::Array
+    let mut ft = FieldType::U8;
+    for _ in 0..depth {
+        ft = FieldType::Array {
+            elem: Box::new(ft),
+            count: 1,
+            stride: None,
+        };
+    }
+    assert_eq!(ft.byte_len(), None);
+    let arr_schema = SchemaDoc::new(
+        "synthetic.deep_array",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("nested", 0, ft)],
+        },
+    );
+    assert!(matches!(
+        decode(&arr_schema, &[1u8], &NoopHooks),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+
+    // 2. Deeply nested BodySpec::Segmented
+    let mut body = BodySpec::SparseFields {
+        fields: vec![FieldSpec::new("leaf", 0, FieldType::U8)],
+    };
+    let mut path = String::from("leaf");
+    for _ in 0..depth {
+        body = BodySpec::Segmented {
+            segments: vec![NamedSegment {
+                name: "s".into(),
+                offset: Some(0),
+                length: Some(1),
+                endian: None,
+                body,
+            }],
+        };
+        path = format!("s.{path}");
+    }
+    let seg_schema = SchemaDoc::new("synthetic.deep_seg", Endian::Little, body);
+    assert!(matches!(
+        decode(&seg_schema, &[1u8], &NoopHooks),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+    assert!(matches!(
+        patch(
+            &seg_schema,
+            &[1u8],
+            &[FieldEdit::new(path, Value::UInt(2))],
+            &NoopHooks
+        ),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+}
+
+/// P0.5: `BodySpec::Segmented` patching computes auto-cursor accurately and rejects unmatched edits.
+#[test]
+fn p0_5_segmented_patch_unmatched_edit_and_auto_cursor() {
+    let schema = SchemaDoc::new(
+        "synthetic.seg_auto_cursor",
+        Endian::Little,
+        BodySpec::Segmented {
+            segments: vec![
+                NamedSegment {
+                    name: "first".into(),
+                    offset: None,
+                    length: None,
+                    endian: None,
+                    body: BodySpec::Lut {
+                        header_bytes: 0,
+                        trailer_bytes: 0,
+                        elem: ScalarType::U8,
+                        endian: None,
+                        count: CountSpec::Fixed { count: 4 },
+                        invariants: LutInvariants::default(),
+                    },
+                },
+                NamedSegment {
+                    name: "second".into(),
+                    offset: None,
+                    length: None,
+                    endian: None,
+                    body: BodySpec::Lut {
+                        header_bytes: 0,
+                        trailer_bytes: 0,
+                        elem: ScalarType::U16,
+                        endian: None,
+                        count: CountSpec::Fixed { count: 3 },
+                        invariants: LutInvariants::default(),
+                    },
+                },
+            ],
+        },
+    );
+
+    // 4 bytes for `first` + 6 bytes for `second` = 10 bytes contiguous
+    let mut blob = vec![10, 20, 30, 40];
+    blob.extend_from_slice(&100u16.to_le_bytes());
+    blob.extend_from_slice(&200u16.to_le_bytes());
+    blob.extend_from_slice(&300u16.to_le_bytes());
+
+    // Patch segment #2 element #1 (byte offset 4 + 2 = 6..8)
+    let patched = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("second.lut[1]", Value::UInt(999))],
+        &NoopHooks,
+    )
+    .expect("patch second contiguous segment");
+    assert_eq!(&patched[0..4], &blob[0..4]);
+    assert_eq!(&patched[4..6], &100u16.to_le_bytes());
+    assert_eq!(&patched[6..8], &999u16.to_le_bytes());
+    assert_eq!(&patched[8..10], &300u16.to_le_bytes());
+
+    // Unmatched edit must fail loudly instead of silently returning Ok
+    let err = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("nonexistent.lut[0]", Value::UInt(1))],
+        &NoopHooks,
+    )
+    .expect_err("unmatched segment edit must fail");
+    assert!(matches!(err, SchemaError::EditFailed { .. }));
+}
+
+/// P1.1: `#[serde(deny_unknown_fields)]` rejects unknown fields in JSON schemas.
+#[cfg(feature = "serde")]
+#[test]
+fn p1_1_serde_deny_unknown_fields_rejects_typos() {
+    let schema = SchemaDoc::new(
+        "synthetic.serde_strict",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("hp", 0, FieldType::U16)],
+        },
+    );
+    let json = schema.to_json().expect("serialize valid schema");
+    let reloaded = SchemaDoc::from_json(&json).expect("deserialize valid schema");
+    assert_eq!(reloaded, schema);
+
+    // Inject an unknown top-level key
+    let bad_top = json.replacen('{', r#"{"unknown_top_key": 123,"#, 1);
+    assert!(SchemaDoc::from_json(&bad_top).is_err());
+
+    // Inject an unknown key inside FieldSpec
+    let bad_field = if json.contains(r#""name": "hp""#) {
+        json.replacen(r#""name": "hp""#, r#""name": "hp", "typo_field": true"#, 1)
+    } else {
+        json.replacen(r#""name":"hp""#, r#""name":"hp","typo_field":true"#, 1)
+    };
+    assert_ne!(bad_field, json);
+    assert!(SchemaDoc::from_json(&bad_field).is_err());
+}
+
+/// P1.2: `CoverageMode::Exact` rejects overlapping field claims in both `decode` and `verify`.
+#[test]
+fn p1_2_exact_coverage_rejects_overlapping_claims() {
+    let mut schema = SchemaDoc::new(
+        "synthetic.overlap_exact",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("a", 0, FieldType::U16), // claims 0..2
+                FieldSpec::new("b", 1, FieldType::U16), // claims 1..3 (overlaps byte 1!)
+                FieldSpec::new("c", 3, FieldType::U8),  // claims 3..4
+            ],
+        },
+    );
+    schema.coverage = CoverageMode::Exact;
+    let buf = [1u8, 2, 3, 4];
+
+    assert!(matches!(
+        decode(&schema, &buf, &NoopHooks),
+        Err(SchemaError::CoverageViolation(_))
+    ));
+    let rep = verify(&schema, &buf, &NoopHooks);
+    assert!(!rep.ok);
+    assert!(!rep.coverage_ok);
+
+    // Non-overlapping Struct with explicit padded size still passes Exact mode
+    let mut struct_schema = SchemaDoc::new(
+        "synthetic.struct_exact",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "hdr",
+                0,
+                FieldType::Struct {
+                    size: Some(4),
+                    fields: vec![FieldSpec::new("x", 0, FieldType::U16)],
+                },
+            )],
+        },
+    );
+    struct_schema.coverage = CoverageMode::Exact;
+    assert!(decode(&struct_schema, &buf, &NoopHooks).is_ok());
+    assert!(verify(&struct_schema, &buf, &NoopHooks).ok);
+}
+
+/// P1.3: `patch()` evaluates `FieldCondition` on post-transform bytes even with stale checksums,
+/// and does not double-run forward transforms.
+#[test]
+fn p1_3_patch_evaluates_field_condition_on_stale_checksum_without_double_transform() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingXorHooks {
+        forward_calls: AtomicUsize,
+    }
+    impl SchemaHooks for CountingXorHooks {
+        fn transform_forward(
+            &self,
+            _name: &str,
+            bytes: &[u8],
+            _params: &BTreeMap<String, String>,
+        ) -> Result<Vec<u8>, SchemaError> {
+            self.forward_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(bytes.iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn transform_reverse(
+            &self,
+            _name: &str,
+            bytes: &[u8],
+            _params: &BTreeMap<String, String>,
+        ) -> Result<Vec<u8>, SchemaError> {
+            Ok(bytes.iter().map(|b| b ^ 0x5A).collect())
+        }
+    }
+
+    let mut gated = FieldSpec::new("secret", 1, FieldType::U16);
+    gated.condition = Some(FieldCondition::Equals {
+        field: "flag".into(),
+        value: 1,
+    });
+    let mut schema = SchemaDoc::new(
+        "synthetic.cond_stale_cksum",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("flag", 0, FieldType::U8), gated],
+        },
+    );
+    schema.transforms.push(TransformSpec::Hook {
+        name: "xor5a".into(),
+        params: BTreeMap::new(),
+    });
+    schema.checksums.push(ChecksumSpec {
+        name: "sum8".into(),
+        algorithm: ChecksumAlgorithm::Sum8,
+        covered_ranges: vec![ByteRange::new(0, 3)],
+        stored_offset: 3,
+        stored_width: 1,
+        endian: None,
+        zero_stored_field: false,
+        seed: None,
+        xor_out: None,
+    });
+
+    // Logical bytes: flag=0, secret=0x0001, stale checksum=0xFF (wrong!)
+    let raw_flag0: Vec<u8> = [0u8, 1, 0, 0xFF].iter().map(|b| b ^ 0x5A).collect();
+    let hooks0 = CountingXorHooks {
+        forward_calls: AtomicUsize::new(0),
+    };
+    let err = patch(
+        &schema,
+        &raw_flag0,
+        &[FieldEdit::new("secret", Value::UInt(42))],
+        &hooks0,
+    )
+    .expect_err("condition must block edit even when checksum is stale");
+    assert!(matches!(err, SchemaError::EditFailed { .. }));
+    assert_eq!(
+        hooks0.forward_calls.load(Ordering::SeqCst),
+        1,
+        "forward transform must run only once"
+    );
+
+    // Logical bytes: flag=1, secret=0x0001, stale checksum=0xFF -> edit succeeds & repairs checksum
+    let raw_flag1: Vec<u8> = [1u8, 1, 0, 0xFF].iter().map(|b| b ^ 0x5A).collect();
+    let hooks1 = CountingXorHooks {
+        forward_calls: AtomicUsize::new(0),
+    };
+    let patched = patch(
+        &schema,
+        &raw_flag1,
+        &[FieldEdit::new("secret", Value::UInt(42))],
+        &hooks1,
+    )
+    .expect("patch should succeed when condition is satisfied");
+    assert_eq!(hooks1.forward_calls.load(Ordering::SeqCst), 1);
+    let rep = verify(&schema, &patched, &hooks1);
+    assert!(rep.ok, "repaired checksum should verify: {:?}", rep.issues);
+}
+
+/// P1.4: `RelayoutPolicy::Canvas` decouples an edited shared-pointer alias from unmodified siblings.
+#[test]
+fn p1_4_canvas_relayout_decouples_shared_pointer_alias() {
+    let schema = SchemaDoc::new(
+        "synthetic.canvas_shared_alias",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 2 },
+                encoding: PointerEncoding::FileRelative,
+                null_value: None,
+                alignment: 4,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: vec![0],
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::Canvas { fill_byte: 0x00 },
+        },
+    );
+
+    // Both entries point to offset 8 ("HI\0")
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&8u32.to_le_bytes());
+    blob.extend_from_slice(&8u32.to_le_bytes());
+    blob.extend_from_slice(b"HI\0");
+
+    // Edit ONLY entries[0] to a different (and longer) string; entries[1] must stay "HI".
+    let patched = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("entries[0]", Value::String("HELLO".into()))],
+        &NoopHooks,
+    )
+    .expect("canvas patch should decouple shared alias");
+
+    let decoded = decode(&schema, &patched, &NoopHooks).expect("decode patched canvas");
+    let entries = decoded
+        .value
+        .as_object()
+        .unwrap()
+        .get("entries")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        entries[0],
+        Value::TextEntry {
+            raw: b"HELLO".to_vec(),
+            text: Some("HELLO".into()),
+        }
+    );
+    assert_eq!(
+        entries[1],
+        Value::TextEntry {
+            raw: b"HI".to_vec(),
+            text: Some("HI".into()),
+        }
+    );
+}
+
+/// P1.5: `BodySpec::Lut` patching enforces `LutInvariants` before committing.
+#[test]
+fn p1_5_lut_patch_enforces_invariants() {
+    let schema = SchemaDoc::new(
+        "synthetic.lut_invariants_patch",
+        Endian::Little,
+        BodySpec::Lut {
+            header_bytes: 0,
+            trailer_bytes: 0,
+            elem: ScalarType::U16,
+            endian: None,
+            count: CountSpec::Fixed { count: 4 },
+            invariants: LutInvariants {
+                min: Some(0.0),
+                max: Some(100.0),
+                monotonic: Some(Monotonicity::NonDecreasing),
+                periodic: None,
+            },
+        },
+    );
+    let mut blob = Vec::new();
+    for v in [10u16, 20, 30, 40] {
+        blob.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // Breaking monotonicity (lut[2] = 15 < 20) must be rejected
+    assert!(matches!(
+        patch(
+            &schema,
+            &blob,
+            &[FieldEdit::new("lut[2]", Value::UInt(15))],
+            &NoopHooks
+        ),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+
+    // Exceeding max (lut[3] = 150 > 100) must be rejected
+    assert!(matches!(
+        patch(
+            &schema,
+            &blob,
+            &[FieldEdit::new("lut[3]", Value::UInt(150))],
+            &NoopHooks
+        ),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+
+    // Valid monotonic in-bounds edit succeeds
+    let ok_patched = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("lut[2]", Value::UInt(25))],
+        &NoopHooks,
+    )
+    .expect("valid lut edit");
+    assert!(verify(&schema, &ok_patched, &NoopHooks).ok);
+}
+
+/// P1.6: Non-finite floats (`NaN`, `inf`) are rejected by `Bounds` and `LutInvariants`.
+#[test]
+fn p1_6_nan_rejected_by_bounds_and_lut_invariants() {
+    let mut f = FieldSpec::new("ratio", 0, FieldType::F32);
+    f.bounds = Some(Bounds {
+        min: Some(0.0),
+        max: Some(10.0),
+    });
+    let schema = SchemaDoc::new(
+        "synthetic.nan_bounds",
+        Endian::Little,
+        BodySpec::SparseFields { fields: vec![f] },
+    );
+
+    let nan_bytes = f32::NAN.to_le_bytes();
+    assert!(matches!(
+        decode(&schema, &nan_bytes, &NoopHooks),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+    assert!(!verify(&schema, &nan_bytes, &NoopHooks).ok);
+
+    let ok_bytes = 5.0f32.to_le_bytes();
+    assert!(matches!(
+        patch(
+            &schema,
+            &ok_bytes,
+            &[FieldEdit::new("ratio", Value::Float(f64::NAN))],
+            &NoopHooks
+        ),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+
+    // Also test NaN in LutInvariants
+    let lut_schema = SchemaDoc::new(
+        "synthetic.nan_lut",
+        Endian::Little,
+        BodySpec::Lut {
+            header_bytes: 0,
+            trailer_bytes: 0,
+            elem: ScalarType::F32,
+            endian: None,
+            count: CountSpec::Fixed { count: 1 },
+            invariants: LutInvariants {
+                min: Some(0.0),
+                max: Some(10.0),
+                monotonic: None,
+                periodic: None,
+            },
+        },
+    );
+    assert!(matches!(
+        decode(&lut_schema, &nan_bytes, &NoopHooks),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+    assert!(matches!(
+        patch(
+            &lut_schema,
+            &ok_bytes,
+            &[FieldEdit::new("lut[0]", Value::Float(f64::NAN))],
+            &NoopHooks
+        ),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+}
+
+/// P1.7: Conflicting edits to distinct mirror slots in the same `CopyGroup` fail loudly.
+#[test]
+fn p1_7_copy_group_rejects_conflicting_edits() {
+    let mut schema = SchemaDoc::new(
+        "synthetic.copy_group_conflict",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("slot_a_val", 0, FieldType::U32),
+                FieldSpec::new("slot_b_val", 4, FieldType::U32),
+            ],
+        },
+    );
+    schema.slots = vec![
+        SlotSpec {
+            name: "slot_a".into(),
+            offset: 0,
+            length: 4,
+            copy_group: Some("mirror".into()),
+        },
+        SlotSpec {
+            name: "slot_b".into(),
+            offset: 4,
+            length: 4,
+            copy_group: Some("mirror".into()),
+        },
+    ];
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+
+    // Conflicting edits across slot_a and slot_b must fail
+    let err = patch(
+        &schema,
+        &buf,
+        &[
+            FieldEdit::new("slot_a_val", Value::UInt(10)),
+            FieldEdit::new("slot_b_val", Value::UInt(20)),
+        ],
+        &NoopHooks,
+    )
+    .expect_err("conflicting CopyGroup edits must fail");
+    assert!(matches!(err, SchemaError::EditFailed { .. }));
+
+    // Consistent edits to both slots succeed
+    let ok = patch(
+        &schema,
+        &buf,
+        &[
+            FieldEdit::new("slot_a_val", Value::UInt(10)),
+            FieldEdit::new("slot_b_val", Value::UInt(10)),
+        ],
+        &NoopHooks,
+    )
+    .expect("consistent CopyGroup edits should succeed");
+    assert_eq!(&ok[0..4], &10u32.to_le_bytes());
+    assert_eq!(&ok[4..8], &10u32.to_le_bytes());
+}

@@ -2,9 +2,11 @@
 
 use crate::checksum::resign_checksums;
 use crate::decode::{
-    apply_transforms_forward, apply_transforms_reverse, check_field_constraints, check_guards,
-    decode, encode_pointer, encode_text, eval_condition, read_uint, resolve_count, resolve_pointer,
-    write_int, write_scalar_value, write_uint,
+    apply_transforms_forward, apply_transforms_reverse, check_depth, check_field_constraints,
+    check_guards, check_lut_invariants, checked_add, checked_align_up, checked_mul, checked_sub,
+    decode_body, decode_body_with_issues, encode_pointer, encode_text, eval_condition,
+    read_scalar_value, read_uint, resolve_count, resolve_pointer, write_int, write_scalar_value,
+    write_uint,
 };
 use crate::ir::*;
 use crate::prelude::*;
@@ -79,7 +81,9 @@ fn encode_field_into(
     path: &str,
     hooks: &dyn SchemaHooks,
     authorized: &mut Vec<AuthorizedSpan>,
+    depth: usize,
 ) -> Result<(), SchemaError> {
+    check_depth(depth)?;
     match field_type {
         FieldType::U8 => {
             let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
@@ -232,6 +236,11 @@ fn encode_field_into(
             bits,
             signed,
         } => {
+            if *bits == 0 || *bits > 64 {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "Bitfield bits must be 1..=64, got {bits}"
+                )));
+            }
             let mask = if *bits == 64 {
                 u64::MAX
             } else {
@@ -272,6 +281,11 @@ fn encode_field_into(
                                 path: path.into(),
                                 detail: format!("unknown flag `{name}`"),
                             })?;
+                        if bit >= 64 {
+                            return Err(SchemaError::InvalidSchema(format!(
+                                "Bitflags bit index {bit} must be < 64"
+                            )));
+                        }
                         mask |= 1u64 << bit;
                     }
                     mask
@@ -290,6 +304,11 @@ fn encode_field_into(
             count,
             bits_per_entry,
         } => {
+            if *bits_per_entry == 0 || *bits_per_entry > 32 {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "BitfieldArray bits_per_entry must be 1..=32, got {bits_per_entry}"
+                )));
+            }
             let items = value.as_array().ok_or_else(|| SchemaError::EditFailed {
                 path: path.into(),
                 detail: "expected array for BitfieldArray".into(),
@@ -370,7 +389,7 @@ fn encode_field_into(
                     })
                 }
             };
-            let needed = encoded.len() + terminator.len();
+            let needed = checked_add(encoded.len(), terminator.len(), "TerminatedString length")?;
             if needed > *max_len {
                 return Err(SchemaError::EditFailed {
                     path: path.into(),
@@ -382,7 +401,7 @@ fn encode_field_into(
             let dst = formatkit_core::bytes_at_mut(buf, offset, *max_len)?;
             dst[..encoded.len()].copy_from_slice(&encoded);
             dst[encoded.len()..needed].copy_from_slice(terminator);
-            authorized.push((offset, offset + needed));
+            authorized.push((offset, checked_add(offset, needed, "TerminatedString end")?));
         }
         FieldType::Bytes { len } | FieldType::OpaqueBytes { len } => {
             let raw = match value {
@@ -419,19 +438,24 @@ fn encode_field_into(
                     detail: format!("expected {count} elements, got {}", items.len()),
                 });
             }
-            let elem_stride = (*stride).or_else(|| elem.byte_len()).ok_or_else(|| {
-                SchemaError::InvalidSchema("Array element has unknown stride".into())
-            })?;
+            let elem_stride = (*stride)
+                .or_else(|| elem.checked_byte_len(depth + 1))
+                .ok_or_else(|| {
+                    SchemaError::InvalidSchema("Array element has unknown stride".into())
+                })?;
             for (i, item) in items.iter().enumerate() {
+                let delta = checked_mul(i, elem_stride, "Array element offset")?;
+                let elem_off = checked_add(offset, delta, "Array element offset")?;
                 encode_field_into(
                     elem,
                     buf,
-                    offset + i * elem_stride,
+                    elem_off,
                     endian,
                     item,
                     &format!("{path}[{i}]"),
                     hooks,
                     authorized,
+                    depth + 1,
                 )?;
             }
         }
@@ -443,15 +467,17 @@ fn encode_field_into(
             for f in fields {
                 if let Some(sub_val) = map.get(&f.name) {
                     validate_field_edit_value(f, &format!("{path}.{}", f.name), sub_val)?;
+                    let field_off = checked_add(offset, f.offset, "Struct field offset")?;
                     encode_field_into(
                         &f.field_type,
                         buf,
-                        offset + f.offset,
+                        field_off,
                         f.endian.unwrap_or(endian),
                         sub_val,
                         &format!("{path}.{}", f.name),
                         hooks,
                         authorized,
+                        depth + 1,
                     )?;
                 }
             }
@@ -478,7 +504,9 @@ fn apply_field_list_edit(
     value: &Value,
     hooks: &dyn SchemaHooks,
     authorized: &mut Vec<AuthorizedSpan>,
+    depth: usize,
 ) -> Result<(), SchemaError> {
+    check_depth(depth)?;
     let (head, rest) = split_first_path(edit_path);
     // Support array element path like `arr[2]`
     let (field_name, array_idx) = if let Some(bracket) = head.find('[') {
@@ -510,7 +538,7 @@ fn apply_field_list_edit(
     }
 
     let f_endian = field.endian.unwrap_or(endian);
-    let abs_off = base_offset + field.offset;
+    let abs_off = checked_add(base_offset, field.offset, "field offset")?;
 
     if let Some(idx) = array_idx {
         match &field.field_type {
@@ -525,15 +553,27 @@ fn apply_field_list_edit(
                         detail: format!("array index {idx} out of bounds (count {count})"),
                     });
                 }
-                let elem_stride = (*stride).or_else(|| elem.byte_len()).ok_or_else(|| {
-                    SchemaError::InvalidSchema("Array element has unknown stride".into())
-                })?;
-                let elem_off = abs_off + idx * elem_stride;
+                let elem_stride = (*stride)
+                    .or_else(|| elem.checked_byte_len(depth + 1))
+                    .ok_or_else(|| {
+                        SchemaError::InvalidSchema("Array element has unknown stride".into())
+                    })?;
+                let delta = checked_mul(idx, elem_stride, "Array element offset")?;
+                let elem_off = checked_add(abs_off, delta, "Array element offset")?;
                 if let Some(sub) = rest {
                     if let FieldType::Struct { fields: sf, .. } = elem.as_ref() {
                         return apply_field_list_edit(
-                            sf, None, buf, elem_off, f_endian, sub, full_path, value, hooks,
+                            sf,
+                            None,
+                            buf,
+                            elem_off,
+                            f_endian,
+                            sub,
+                            full_path,
+                            value,
+                            hooks,
                             authorized,
+                            depth + 1,
                         );
                     }
                     return Err(SchemaError::EditFailed {
@@ -542,7 +582,15 @@ fn apply_field_list_edit(
                     });
                 }
                 return encode_field_into(
-                    elem, buf, elem_off, f_endian, value, full_path, hooks, authorized,
+                    elem,
+                    buf,
+                    elem_off,
+                    f_endian,
+                    value,
+                    full_path,
+                    hooks,
+                    authorized,
+                    depth + 1,
                 );
             }
             _ => {
@@ -560,7 +608,17 @@ fn apply_field_list_edit(
                 .and_then(|s| s.get(field_name))
                 .and_then(Value::as_object);
             return apply_field_list_edit(
-                sf, sub_sib, buf, abs_off, f_endian, sub, full_path, value, hooks, authorized,
+                sf,
+                sub_sib,
+                buf,
+                abs_off,
+                f_endian,
+                sub,
+                full_path,
+                value,
+                hooks,
+                authorized,
+                depth + 1,
             );
         }
         return Err(SchemaError::EditFailed {
@@ -579,6 +637,7 @@ fn apply_field_list_edit(
         full_path,
         hooks,
         authorized,
+        depth + 1,
     )
 }
 
@@ -593,36 +652,43 @@ fn patch_pointer_table(
     edits: &[(&str, &FieldEdit)],
     hooks: &dyn SchemaHooks,
     authorized: &mut Vec<AuthorizedSpan>,
+    depth: usize,
 ) -> Result<(), SchemaError> {
+    check_depth(depth)?;
     let enc = index.endian.unwrap_or(endian);
+    let region_slice = buf
+        .get(region_base..)
+        .ok_or(SchemaError::Core(CoreError::Truncated {
+            offset: region_base,
+            needed: 1,
+            available: 0,
+        }))?;
     let count = resolve_count(
         &index.count,
-        &buf[region_base..],
+        region_slice,
         index.table_offset,
         0,
         index.entry_stride,
         enc,
     )?;
-    let table_start = region_base + index.table_offset;
-    let table_len = count
-        .checked_mul(index.entry_stride)
-        .ok_or_else(|| SchemaError::InvalidSchema("PointerTable overflow".into()))?;
-    let table_end = table_start + table_len;
+    let table_start = checked_add(region_base, index.table_offset, "PointerTable start")?;
+    let table_len = checked_mul(count, index.entry_stride, "PointerTable size")?;
+    let table_end = checked_add(table_start, table_len, "PointerTable end")?;
+    // Validate table bounds BEFORE allocating entry vectors.
+    let _ = formatkit_core::bytes_at(buf.as_slice(), table_start, table_len)?;
 
     // 1. Read original pointer table and claim every byte via ClaimedReader.
     let mut reader = ClaimedReader::new(buf.as_slice());
     if let CountSpec::HeaderField { offset, width, .. } = &index.count {
-        reader.claim(
-            "pointer_table_count",
-            region_base + *offset,
-            width.byte_len(),
-        )?;
+        let count_abs = checked_add(region_base, *offset, "PointerTable count header")?;
+        reader.claim("pointer_table_count", count_abs, width.byte_len())?;
     }
     let mut orig_entries: Vec<Option<(usize, Vec<u8>)>> = Vec::with_capacity(count);
     let mut raw_ptrs: Vec<u64> = Vec::with_capacity(count);
 
     for i in 0..count {
-        let entry_at = table_start + i * index.entry_stride;
+        let entry_delta = checked_mul(i, index.entry_stride, "PointerTable entry offset")?;
+        let entry_at = checked_add(table_start, entry_delta, "PointerTable entry")?;
         let entry_slice = reader.bytes("pointer_entry", entry_at, index.entry_stride)?;
         let raw = read_uint(entry_slice, index.pointer_offset, index.pointer_width, enc)?;
         raw_ptrs.push(raw);
@@ -637,11 +703,23 @@ fn patch_pointer_table(
                 max_len,
                 ..
             } => {
+                if terminator.is_empty() {
+                    return Err(SchemaError::InvalidSchema(
+                        "TerminatedString terminator must be non-empty".into(),
+                    ));
+                }
                 let data = reader.data();
                 let limit = max_len
                     .map(|m| resolved.saturating_add(m).min(data.len()))
                     .unwrap_or(data.len());
-                let pos = data[resolved..limit]
+                let search =
+                    data.get(resolved..limit)
+                        .ok_or(SchemaError::Core(CoreError::Truncated {
+                            offset: resolved,
+                            needed: terminator.len(),
+                            available: 0,
+                        }))?;
+                let pos = search
                     .windows(terminator.len())
                     .position(|w| w == terminator.as_slice())
                     .ok_or_else(|| {
@@ -649,8 +727,9 @@ fn patch_pointer_table(
                             "unterminated string at {resolved:#x}"
                         )))
                     })?;
+                let total_len = checked_add(pos, terminator.len(), "TerminatedString length")?;
                 reader
-                    .bytes("terminated_string", resolved, pos + terminator.len())?
+                    .bytes("terminated_string", resolved, total_len)?
                     .to_vec()
             }
             TargetPayloadSpec::CountedRecords {
@@ -662,10 +741,19 @@ fn patch_pointer_table(
                 let r_enc = rec_endian.unwrap_or(enc);
                 let cw = count_width.byte_len();
                 let cb = reader.bytes("counted_records_count", resolved, cw)?;
-                let rec_count = read_uint(cb, 0, *count_width, r_enc)? as usize;
-                let total = cw + rec_count * *record_stride;
+                let rec_count_u64 = read_uint(cb, 0, *count_width, r_enc)?;
+                let rec_count = usize::try_from(rec_count_u64).map_err(|_| {
+                    SchemaError::InvalidSchema("CountedRecords count overflow".into())
+                })?;
+                if rec_count > 0 && *record_stride == 0 {
+                    return Err(SchemaError::InvalidSchema(
+                        "CountedRecords record_stride must be nonzero".into(),
+                    ));
+                }
+                let body_len = checked_mul(rec_count, *record_stride, "CountedRecords body size")?;
+                let body_start = checked_add(resolved, cw, "CountedRecords body start")?;
                 let mut full = cb.to_vec();
-                let body = reader.bytes("counted_records_body", resolved + cw, total - cw)?;
+                let body = reader.bytes("counted_records_body", body_start, body_len)?;
                 full.extend_from_slice(body);
                 full
             }
@@ -717,6 +805,11 @@ fn patch_pointer_table(
                 terminator,
                 ..
             } => {
+                if terminator.is_empty() {
+                    return Err(SchemaError::InvalidSchema(
+                        "TerminatedString terminator must be non-empty".into(),
+                    ));
+                }
                 let raw = match &edit.value {
                     Value::String(s) => encode_text(s, encoding, hooks)?,
                     Value::TextEntry { raw, text: None } | Value::Bytes(raw) => raw.clone(),
@@ -763,25 +856,31 @@ fn patch_pointer_table(
                     path: edit.path.clone(),
                     detail: "missing field name after `records[j]`".into(),
                 })?;
-                let rec_count = read_uint(&bytes_copy, 0, *count_width, r_enc)? as usize;
+                let rec_count_u64 = read_uint(&bytes_copy, 0, *count_width, r_enc)?;
+                let rec_count = usize::try_from(rec_count_u64).map_err(|_| {
+                    SchemaError::InvalidSchema("CountedRecords count overflow".into())
+                })?;
                 if rec_idx >= rec_count {
                     return Err(SchemaError::EditFailed {
                         path: edit.path.clone(),
                         detail: format!("record index {rec_idx} out of bounds (count {rec_count})"),
                     });
                 }
+                let rec_delta = checked_mul(rec_idx, *record_stride, "CountedRecords record")?;
+                let rec_base = checked_add(cw, rec_delta, "CountedRecords record offset")?;
                 let mut dummy_auth = Vec::new();
                 apply_field_list_edit(
                     fields,
                     None,
                     &mut bytes_copy,
-                    cw + rec_idx * *record_stride,
+                    rec_base,
                     r_enc,
                     field_path,
                     &edit.path,
                     &edit.value,
                     hooks,
                     &mut dummy_auth,
+                    depth + 1,
                 )?;
                 new_entries[idx] = Some((orig_off, bytes_copy));
             }
@@ -809,6 +908,7 @@ fn patch_pointer_table(
                     &edit.value,
                     hooks,
                     &mut dummy_auth,
+                    depth + 1,
                 )?;
                 new_entries[idx] = Some((orig_off, bytes_copy));
             }
@@ -841,14 +941,28 @@ fn patch_pointer_table(
                                 ),
                             });
                         }
-                        buf[*off..*off + new_bytes.len()].copy_from_slice(new_bytes);
-                        authorized.push((*off, *off + new_bytes.len()));
+                        let dst = formatkit_core::bytes_at_mut(buf, *off, new_bytes.len())?;
+                        dst.copy_from_slice(new_bytes);
+                        let end = checked_add(*off, new_bytes.len(), "InPlace edit end")?;
+                        authorized.push((*off, end));
                     }
                     (_, None) => {
-                        let null_v = index.null_value.unwrap();
-                        let ptr_off = table_start + idx * index.entry_stride + index.pointer_offset;
+                        let null_v = index.null_value.ok_or_else(|| SchemaError::EditFailed {
+                            path: format!("entries[{idx}]"),
+                            detail: "pointer table has no null_value configured".into(),
+                        })?;
+                        let entry_delta =
+                            checked_mul(idx, index.entry_stride, "PointerTable entry offset")?;
+                        let entry_at = checked_add(table_start, entry_delta, "PointerTable entry")?;
+                        let ptr_off =
+                            checked_add(entry_at, index.pointer_offset, "PointerTable ptr offset")?;
                         write_uint(buf, ptr_off, index.pointer_width, enc, null_v)?;
-                        authorized.push((ptr_off, ptr_off + index.pointer_width.byte_len()));
+                        let ptr_end = checked_add(
+                            ptr_off,
+                            index.pointer_width.byte_len(),
+                            "PointerTable ptr end",
+                        )?;
+                        authorized.push((ptr_off, ptr_end));
                     }
                     (None, Some(_)) => {
                         return Err(SchemaError::EditFailed {
@@ -860,20 +974,64 @@ fn patch_pointer_table(
             }
         }
         RelayoutPolicy::Canvas { fill_byte } => {
-            // Propagate edits made to any shared offset across sibling aliases if only one alias was edited
+            // Decouple edited entries that would conflict with unedited sibling aliases
+            // at the same offset, materialize previously NULL entries, or overflow their
+            // original target slot by allocating fresh aligned placements at the tail.
+            let mut next_free = buf.len();
+            let mut claimed_at_off: Vec<(usize, Vec<u8>)> = Vec::new();
+            // Reserve offsets of all unedited entries first so unedited aliases stay put.
+            for (i, entry) in new_entries.iter().enumerate().take(count) {
+                if !edited_indices.contains(&i) {
+                    if let Some((off, payload)) = entry {
+                        claimed_at_off.push((*off, payload.clone()));
+                    }
+                }
+            }
+            for i in 0..count {
+                if !edited_indices.contains(&i) {
+                    continue;
+                }
+                let Some((off, payload)) = new_entries[i].clone() else {
+                    continue;
+                };
+                let orig_len = orig_entries[i].as_ref().map(|(_, b)| b.len());
+                let grew_or_materialized = match orig_len {
+                    None => true,
+                    Some(olen) => payload.len() > olen,
+                };
+                let conflicts_at_off = claimed_at_off
+                    .iter()
+                    .any(|(o, existing)| *o == off && existing != &payload);
+                if grew_or_materialized || conflicts_at_off {
+                    let aligned = checked_align_up(next_free, index.alignment, "canvas placement")?;
+                    next_free = checked_add(aligned, payload.len(), "canvas size")?;
+                    new_entries[i] = Some((aligned, payload.clone()));
+                    claimed_at_off.push((aligned, payload));
+                } else {
+                    claimed_at_off.push((off, payload));
+                }
+            }
+
             let mut canvas =
-                PlacementCanvas::new(buf.len(), fill_byte, OverlapPolicy::RejectConflicting);
+                PlacementCanvas::new(next_free, fill_byte, OverlapPolicy::RejectConflicting);
             // Place leading header bytes (e.g. count header) verbatim
             if let CountSpec::HeaderField { offset, width, .. } = &index.count {
-                let h_off = region_base + *offset;
+                let h_off = checked_add(region_base, *offset, "PointerTable count header")?;
                 let h_len = width.byte_len();
-                canvas.put("pointer_table_count", h_off, &buf[h_off..h_off + h_len])?;
+                let h_slice = formatkit_core::bytes_at(buf.as_slice(), h_off, h_len)?;
+                canvas.put("pointer_table_count", h_off, h_slice)?;
             }
             for (i, entry) in new_entries.iter().enumerate().take(count) {
-                let entry_at = table_start + i * index.entry_stride;
-                let mut entry_bytes = buf[entry_at..entry_at + index.entry_stride].to_vec();
+                let entry_delta = checked_mul(i, index.entry_stride, "PointerTable entry offset")?;
+                let entry_at = checked_add(table_start, entry_delta, "PointerTable entry")?;
+                let mut entry_bytes =
+                    formatkit_core::bytes_at(buf.as_slice(), entry_at, index.entry_stride)?
+                        .to_vec();
                 let new_raw = match entry {
-                    None => index.null_value.unwrap(),
+                    None => index.null_value.ok_or_else(|| SchemaError::EditFailed {
+                        path: format!("entries[{i}]"),
+                        detail: "pointer table has no null_value configured".into(),
+                    })?,
                     Some((off, _)) => {
                         encode_pointer(*off, &index.encoding, table_start, table_end)?
                     }
@@ -889,11 +1047,14 @@ fn patch_pointer_table(
                 if let Some((off, payload)) = entry {
                     canvas.put("target_payload", *off, payload)?;
                     if edited_indices.contains(&i) {
-                        authorized.push((*off, *off + payload.len()));
+                        let end = checked_add(*off, payload.len(), "canvas target end")?;
+                        authorized.push((*off, end));
                     }
                 }
                 if edited_indices.contains(&i) {
-                    authorized.push((entry_at, entry_at + index.entry_stride));
+                    let entry_end =
+                        checked_add(entry_at, index.entry_stride, "PointerTable entry end")?;
+                    authorized.push((entry_at, entry_end));
                 }
             }
             canvas.put_gaps(&gaps)?;
@@ -915,11 +1076,15 @@ fn patch_pointer_table(
 
             let mut placed_by_orig_and_bytes: Vec<(usize, Vec<u8>, usize)> = Vec::new();
             for (i, entry) in new_entries.iter().enumerate().take(count) {
-                let entry_at = table_start + i * index.entry_stride;
-                let ptr_at = entry_at + index.pointer_offset;
+                let entry_delta = checked_mul(i, index.entry_stride, "PointerTable entry offset")?;
+                let entry_at = checked_add(table_start, entry_delta, "PointerTable entry")?;
+                let ptr_at = checked_add(entry_at, index.pointer_offset, "PointerTable ptr")?;
                 match entry {
                     None => {
-                        let null_v = index.null_value.unwrap();
+                        let null_v = index.null_value.ok_or_else(|| SchemaError::EditFailed {
+                            path: format!("entries[{i}]"),
+                            detail: "pointer table has no null_value configured".into(),
+                        })?;
                         write_uint(&mut out, ptr_at, index.pointer_width, enc, null_v)?;
                     }
                     Some((orig_off, payload)) => {
@@ -932,7 +1097,7 @@ fn patch_pointer_table(
                         let target_off = if let Some(off) = existing_off {
                             off
                         } else {
-                            let aligned = out.len().div_ceil(align) * align;
+                            let aligned = checked_align_up(out.len(), align, "RebuildPool align")?;
                             out.resize(aligned, pad_byte);
                             let off = out.len();
                             out.extend_from_slice(payload);
@@ -944,7 +1109,9 @@ fn patch_pointer_table(
                         write_uint(&mut out, ptr_at, index.pointer_width, enc, raw_ptr)?;
                     }
                 }
-                authorized.push((entry_at, entry_at + index.entry_stride));
+                let entry_end =
+                    checked_add(entry_at, index.entry_stride, "PointerTable entry end")?;
+                authorized.push((entry_at, entry_end));
             }
             authorized.push((pool_base, out.len()));
             *buf = out;
@@ -964,7 +1131,9 @@ fn patch_body(
     edits: &[(&str, &FieldEdit)],
     hooks: &dyn SchemaHooks,
     authorized: &mut Vec<AuthorizedSpan>,
+    depth: usize,
 ) -> Result<(), SchemaError> {
+    check_depth(depth)?;
     if edits.is_empty() {
         return Ok(());
     }
@@ -983,6 +1152,7 @@ fn patch_body(
                     &edit.value,
                     hooks,
                     authorized,
+                    depth + 1,
                 )?;
             }
         }
@@ -995,7 +1165,7 @@ fn patch_body(
             discriminator,
             ..
         } => {
-            let region = &buf[region_base..region_base + region_len];
+            let region = formatkit_core::bytes_at(buf.as_slice(), region_base, region_len)?;
             let max_rows = resolve_count(
                 count,
                 region,
@@ -1008,6 +1178,7 @@ fn patch_body(
                 .and_then(Value::as_object)
                 .and_then(|o| o.get("rows"))
                 .and_then(Value::as_array);
+            let rows_start = checked_add(region_base, *header_bytes, "RecordTable rows start")?;
 
             for &(rel_path, edit) in edits {
                 let (head, rest) = split_first_path(rel_path);
@@ -1026,7 +1197,8 @@ fn patch_body(
                     path: edit.path.clone(),
                     detail: "missing field name after `rows[i]`".into(),
                 })?;
-                let row_base = region_base + *header_bytes + row_idx * *stride;
+                let row_delta = checked_mul(row_idx, *stride, "RecordTable row offset")?;
+                let row_base = checked_add(rows_start, row_delta, "RecordTable row base")?;
                 let row_siblings = decoded_rows
                     .and_then(|r| r.get(row_idx))
                     .and_then(Value::as_object);
@@ -1045,10 +1217,12 @@ fn patch_body(
                         &edit.value,
                         hooks,
                         authorized,
+                        depth + 1,
                     )?;
                 } else if let Some(disc) = discriminator {
+                    let row_slice = formatkit_core::bytes_at(buf.as_slice(), row_base, *stride)?;
                     let tag = read_uint(
-                        &buf[row_base..row_base + *stride],
+                        row_slice,
                         disc.tag_offset,
                         disc.tag_width,
                         disc.endian.unwrap_or(endian),
@@ -1073,6 +1247,7 @@ fn patch_body(
                         &edit.value,
                         hooks,
                         authorized,
+                        depth + 1,
                     )?;
                 } else {
                     return Err(SchemaError::EditFailed {
@@ -1088,12 +1263,13 @@ fn patch_body(
             elem,
             endian: lut_endian,
             count,
-            ..
+            invariants,
         } => {
             let enc = lut_endian.unwrap_or(endian);
             let elem_len = elem.byte_len();
-            let region = &buf[region_base..region_base + region_len];
+            let region = formatkit_core::bytes_at(buf.as_slice(), region_base, region_len)?;
             let n = resolve_count(count, region, *header_bytes, *trailer_bytes, elem_len, enc)?;
+            let data_start = checked_add(region_base, *header_bytes, "LUT data start")?;
 
             for &(rel_path, edit) in edits {
                 let idx = parse_indexed_prefix(rel_path, "lut").ok_or_else(|| {
@@ -1108,9 +1284,29 @@ fn patch_body(
                         detail: format!("LUT index {idx} out of bounds (count {n})"),
                     });
                 }
-                let off = region_base + *header_bytes + idx * elem_len;
+                let delta = checked_mul(idx, elem_len, "LUT element offset")?;
+                let off = checked_add(data_start, delta, "LUT element offset")?;
                 write_scalar_value(buf, off, *elem, enc, &edit.value)?;
-                authorized.push((off, off + elem_len));
+                let end = checked_add(off, elem_len, "LUT element end")?;
+                authorized.push((off, end));
+            }
+
+            // Enforce LutInvariants on the patched LUT before committing.
+            let data_len = checked_mul(n, elem_len, "LUT size")?;
+            let data_slice = formatkit_core::bytes_at(buf.as_slice(), data_start, data_len)?;
+            let mut nums = Vec::with_capacity(n);
+            for i in 0..n {
+                let elem_off = checked_mul(i, elem_len, "LUT element offset")?;
+                let val = read_scalar_value(data_slice, elem_off, *elem, enc)?;
+                nums.push(val.as_f64().unwrap_or(0.0));
+            }
+            let mut issues = Vec::new();
+            check_lut_invariants(&nums, invariants, "", &mut issues);
+            if let Some(issue) = issues.into_iter().next() {
+                return Err(SchemaError::BoundsViolation {
+                    path: issue.path.unwrap_or_default(),
+                    detail: issue.message,
+                });
             }
         }
         BodySpec::PointerTable {
@@ -1128,6 +1324,7 @@ fn patch_body(
                 edits,
                 hooks,
                 authorized,
+                depth + 1,
             )?;
         }
         BodySpec::Container { .. } => {
@@ -1138,20 +1335,45 @@ fn patch_body(
         }
         BodySpec::Segmented { segments } => {
             let mut cursor = 0usize;
-            let mut seg_ranges: Vec<(&NamedSegment, usize, usize)> =
-                Vec::with_capacity(segments.len());
+            let mut matched = vec![false; edits.len()];
             for seg in segments {
                 let start = seg.offset.unwrap_or(cursor);
-                let len = seg.length.unwrap_or(region_len.saturating_sub(start));
-                seg_ranges.push((seg, region_base + start, len));
-                cursor = start + len;
-            }
-            for (seg, seg_base, seg_len) in seg_ranges {
+                let seg_base = checked_add(region_base, start, "segment start")?;
+                let avail = checked_sub(region_len, start, "segment available length")?;
+                let seg_len = match seg.length {
+                    Some(l) => {
+                        let _ = formatkit_core::bytes_at(buf.as_slice(), seg_base, l)?;
+                        l
+                    }
+                    None => {
+                        let seg_slice = formatkit_core::bytes_at(buf.as_slice(), seg_base, avail)?;
+                        let mut dummy_claimed = Vec::new();
+                        let mut dummy_issues = Vec::new();
+                        let (_, consumed) = decode_body(
+                            &seg.body,
+                            seg_slice,
+                            buf.as_slice(),
+                            seg_base,
+                            seg.endian.unwrap_or(endian),
+                            hooks,
+                            &mut dummy_claimed,
+                            "",
+                            &mut dummy_issues,
+                            depth + 1,
+                        )?;
+                        consumed
+                    }
+                };
+                cursor = checked_add(start, seg_len, "segment cursor")?;
+
                 let prefix = format!("{}.", seg.name);
-                let seg_edits: Vec<(&str, &FieldEdit)> = edits
-                    .iter()
-                    .filter_map(|&(rel, edit)| rel.strip_prefix(&prefix).map(|r| (r, edit)))
-                    .collect();
+                let mut seg_edits: Vec<(&str, &FieldEdit)> = Vec::new();
+                for (edit_idx, &(rel, edit)) in edits.iter().enumerate() {
+                    if let Some(rest) = rel.strip_prefix(&prefix) {
+                        matched[edit_idx] = true;
+                        seg_edits.push((rest, edit));
+                    }
+                }
                 if seg_edits.is_empty() {
                     continue;
                 }
@@ -1168,7 +1390,19 @@ fn patch_body(
                     &seg_edits,
                     hooks,
                     authorized,
+                    depth + 1,
                 )?;
+            }
+            for (edit_idx, was_matched) in matched.into_iter().enumerate() {
+                if !was_matched {
+                    return Err(SchemaError::EditFailed {
+                        path: edits[edit_idx].1.path.clone(),
+                        detail: format!(
+                            "edit path `{}` did not match any segment",
+                            edits[edit_idx].0
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1203,8 +1437,12 @@ pub fn patch(
     let logical_orig = apply_transforms_forward(&schema.transforms, original_bytes, hooks)?;
     check_guards(&schema.inner_guards, &logical_orig, schema.endian)?;
 
-    // Decode current state so conditions on sibling fields can be evaluated.
-    let decoded_val = decode(schema, original_bytes, hooks).ok().map(|d| d.value);
+    // Decode current logical body state (post-transform, tolerating stale checksums)
+    // so FieldCondition predicates on sibling fields are always evaluated accurately.
+    let mut decode_issues = Vec::new();
+    let decoded_val = decode_body_with_issues(schema, &logical_orig, hooks, &mut decode_issues, 0)
+        .ok()
+        .map(|(d, _)| d.value);
 
     let mut working = logical_orig.clone();
     let mut authorized: Vec<AuthorizedSpan> = Vec::new();
@@ -1222,6 +1460,7 @@ pub fn patch(
         &edit_refs,
         hooks,
         &mut authorized,
+        0,
     )?;
 
     // Use EditPlan to validate & materialize in-place byte patches when length is unchanged.
@@ -1243,34 +1482,58 @@ pub fn patch(
         }
         let mut plan = EditPlan::new();
         for &(s, e) in &merged {
-            plan.patch(s, &working[s..e]);
+            let patch_slice = working
+                .get(s..e)
+                .ok_or(SchemaError::Core(CoreError::Truncated {
+                    offset: s,
+                    needed: e.saturating_sub(s),
+                    available: working.len().saturating_sub(s),
+                }))?;
+            plan.patch(s, patch_slice);
         }
         working = plan.apply_cloned(&logical_orig)?;
     }
 
-    // Synchronize CopyGroup mirror slots whenever any slot in the group was touched.
+    // Synchronize CopyGroup mirror slots whenever any slot in the group was touched,
+    // rejecting conflicting edits across distinct slots in the same group.
     for group in schema.copy_groups() {
         if group.slots.len() < 2 {
             continue;
         }
-        let source_slot = group.slots.iter().find(|slot| {
-            let s_end = slot.offset.saturating_add(slot.length);
-            authorized
-                .iter()
-                .any(|&(a_start, a_end)| a_start < s_end && a_end > slot.offset)
-        });
-        if let Some(src) = source_slot {
+        let touched: Vec<&SlotSpec> = group
+            .slots
+            .iter()
+            .filter(|slot| {
+                let s_end = slot.offset.saturating_add(slot.length);
+                authorized
+                    .iter()
+                    .any(|&(a_start, a_end)| a_start < s_end && a_end > slot.offset)
+            })
+            .collect();
+        if let Some(&src) = touched.first() {
             let src_end = src.offset.checked_add(src.length).ok_or_else(|| {
                 SchemaError::InvalidSchema(format!("slot `{}` offset overflow", src.name))
             })?;
-            if src_end > working.len() {
-                return Err(SchemaError::Core(CoreError::Truncated {
-                    offset: src.offset,
-                    needed: src.length,
-                    available: working.len().saturating_sub(src.offset),
-                }));
+            let snapshot = formatkit_core::bytes_at(&working, src.offset, src.length)?.to_vec();
+            for &other in &touched[1..] {
+                if other.length != src.length {
+                    return Err(SchemaError::InvalidSchema(format!(
+                        "CopyGroup `{}` slot `{}` length {} != source length {}",
+                        group.name, other.name, other.length, src.length
+                    )));
+                }
+                let other_slice = formatkit_core::bytes_at(&working, other.offset, other.length)?;
+                if other_slice != snapshot.as_slice() {
+                    return Err(SchemaError::EditFailed {
+                        path: format!("copy_group:{}", group.name),
+                        detail: format!(
+                            "conflicting edits to mirror slots `{}` and `{}` in CopyGroup `{}`",
+                            src.name, other.name, group.name
+                        ),
+                    });
+                }
             }
-            let snapshot = working[src.offset..src_end].to_vec();
+            let _ = src_end;
             for dst in &group.slots {
                 if dst.offset == src.offset {
                     continue;
@@ -1284,14 +1547,8 @@ pub fn patch(
                 let dst_end = dst.offset.checked_add(dst.length).ok_or_else(|| {
                     SchemaError::InvalidSchema(format!("slot `{}` offset overflow", dst.name))
                 })?;
-                if dst_end > working.len() {
-                    return Err(SchemaError::Core(CoreError::Truncated {
-                        offset: dst.offset,
-                        needed: dst.length,
-                        available: working.len().saturating_sub(dst.offset),
-                    }));
-                }
-                working[dst.offset..dst_end].copy_from_slice(&snapshot);
+                let dst_slice = formatkit_core::bytes_at_mut(&mut working, dst.offset, dst.length)?;
+                dst_slice.copy_from_slice(&snapshot);
                 authorized.push((dst.offset, dst_end));
             }
         }
@@ -1300,7 +1557,8 @@ pub fn patch(
     // Re-sign checksums in declared order.
     resign_checksums(&schema.checksums, &mut working, schema.endian, hooks)?;
     for spec in &schema.checksums {
-        authorized.push((spec.stored_offset, spec.stored_offset + spec.stored_width));
+        let end = checked_add(spec.stored_offset, spec.stored_width, "checksum stored end")?;
+        authorized.push((spec.stored_offset, end));
     }
 
     // Strict untouched-byte conservation check in Sparse mode (when size is preserved).

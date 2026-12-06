@@ -7,7 +7,7 @@ use crate::value::Value;
 use crate::verify::VerificationIssue;
 use crate::{
     compute_unclaimed_gaps, normalize_ranges, range_to_source_range, SchemaError, SchemaHooks,
-    SCHEMA_VERSION_1,
+    MAX_SCHEMA_DEPTH, SCHEMA_VERSION_1,
 };
 use formatkit_core::{Endian, Error as CoreError, LsbBitCursor, SourceRange};
 use formatkit_layout::{
@@ -28,6 +28,42 @@ pub struct DecodedDoc {
     pub unclaimed_gaps: Vec<UnclaimedGap>,
     /// Verification status for every declared checksum.
     pub checksum_results: Vec<ChecksumStatus>,
+}
+
+/// Ensure structural nesting depth does not exceed [`MAX_SCHEMA_DEPTH`].
+pub(crate) fn check_depth(depth: usize) -> Result<(), SchemaError> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(SchemaError::InvalidSchema(
+            "schema nesting exceeds maximum depth".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checked addition returning [`SchemaError::InvalidSchema`] on overflow.
+pub(crate) fn checked_add(a: usize, b: usize, what: &str) -> Result<usize, SchemaError> {
+    a.checked_add(b)
+        .ok_or_else(|| SchemaError::InvalidSchema(format!("{what} overflow")))
+}
+
+/// Checked multiplication returning [`SchemaError::InvalidSchema`] on overflow.
+pub(crate) fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize, SchemaError> {
+    a.checked_mul(b)
+        .ok_or_else(|| SchemaError::InvalidSchema(format!("{what} overflow")))
+}
+
+/// Checked subtraction returning [`SchemaError::InvalidSchema`] on underflow.
+pub(crate) fn checked_sub(a: usize, b: usize, what: &str) -> Result<usize, SchemaError> {
+    a.checked_sub(b)
+        .ok_or_else(|| SchemaError::InvalidSchema(format!("{what} underflow")))
+}
+
+/// Checked round-up to the next multiple of `align` (`align.max(1)`).
+pub(crate) fn checked_align_up(val: usize, align: usize, what: &str) -> Result<usize, SchemaError> {
+    let a = align.max(1);
+    val.div_ceil(a)
+        .checked_mul(a)
+        .ok_or_else(|| SchemaError::InvalidSchema(format!("{what} alignment overflow")))
 }
 
 /// Read an unsigned integer of `width` at `offset` in `bytes`.
@@ -352,6 +388,11 @@ pub(crate) fn resolve_pointer(
             ..
         } => {
             let masked = raw & mask.unwrap_or(u64::MAX);
+            if shift.unsigned_abs() >= 64 {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "Linear pointer shift {shift} out of range (-63..=63)"
+                )));
+            }
             let shifted = if *shift >= 0 {
                 masked
                     .checked_shl(u32::from(*shift as u8))
@@ -392,9 +433,17 @@ pub(crate) fn resolve_pointer(
             paragraph_shift,
             base_offset,
         } => {
+            if *paragraph_shift >= 64 {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "FarSegment16 paragraph_shift {paragraph_shift} must be < 64"
+                )));
+            }
             let off16 = raw & 0xFFFF;
             let seg16 = (raw >> 16) & 0xFFFF;
-            let linear = (seg16 << u32::from(*paragraph_shift)) + off16;
+            let linear = seg16
+                .checked_shl(u32::from(*paragraph_shift))
+                .and_then(|s| s.checked_add(off16))
+                .ok_or_else(|| SchemaError::InvalidSchema("far segment shift overflow".into()))?;
             let signed_val = i128::from(linear) + i128::from(*base_offset);
             if signed_val < 0 {
                 return Err(SchemaError::Core(CoreError::InvalidField {
@@ -495,6 +544,11 @@ pub(crate) fn encode_pointer(
                 path: "pointer".into(),
                 detail: "linear pointer overflow".into(),
             })?;
+            if shift.unsigned_abs() >= 64 {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "Linear pointer shift {shift} out of range (-63..=63)"
+                )));
+            }
             let raw = if *shift >= 0 {
                 let s = u32::from(*shift as u8);
                 if s > 0 && (shifted_u64 & ((1u64 << s) - 1)) != 0 {
@@ -505,7 +559,12 @@ pub(crate) fn encode_pointer(
                 }
                 shifted_u64 >> s
             } else {
-                shifted_u64 << u32::from(shift.unsigned_abs())
+                shifted_u64
+                    .checked_shl(u32::from(shift.unsigned_abs()))
+                    .ok_or_else(|| SchemaError::EditFailed {
+                        path: "pointer".into(),
+                        detail: "linear pointer left-shift overflow".into(),
+                    })?
             };
             if let Some(m) = mask {
                 if (raw & !m) != 0 {
@@ -532,6 +591,11 @@ pub(crate) fn encode_pointer(
                 path: "pointer".into(),
                 detail: "far segment pointer overflow".into(),
             })?;
+            if *paragraph_shift >= 64 {
+                return Err(SchemaError::InvalidSchema(format!(
+                    "FarSegment16 paragraph_shift {paragraph_shift} must be < 64"
+                )));
+            }
             let shift = u32::from(*paragraph_shift);
             let seg = linear_u64 >> shift;
             let off = linear_u64 & ((1u64 << shift) - 1);
@@ -697,22 +761,30 @@ pub(crate) fn check_field_constraints(
 ) {
     if let Some(bounds) = &field.bounds {
         if let Some(num) = val.as_f64() {
-            if let Some(min) = bounds.min {
-                if num < min {
-                    issues.push(VerificationIssue {
-                        category: "bounds".into(),
-                        path: Some(path.to_owned()),
-                        message: format!("value {num} is below minimum {min}"),
-                    });
+            if !num.is_finite() {
+                issues.push(VerificationIssue {
+                    category: "bounds".into(),
+                    path: Some(path.to_owned()),
+                    message: format!("non-finite value {num} violates bounds"),
+                });
+            } else {
+                if let Some(min) = bounds.min {
+                    if num < min {
+                        issues.push(VerificationIssue {
+                            category: "bounds".into(),
+                            path: Some(path.to_owned()),
+                            message: format!("value {num} is below minimum {min}"),
+                        });
+                    }
                 }
-            }
-            if let Some(max) = bounds.max {
-                if num > max {
-                    issues.push(VerificationIssue {
-                        category: "bounds".into(),
-                        path: Some(path.to_owned()),
-                        message: format!("value {num} exceeds maximum {max}"),
-                    });
+                if let Some(max) = bounds.max {
+                    if num > max {
+                        issues.push(VerificationIssue {
+                            category: "bounds".into(),
+                            path: Some(path.to_owned()),
+                            message: format!("value {num} exceeds maximum {max}"),
+                        });
+                    }
                 }
             }
         }
@@ -749,9 +821,12 @@ fn decode_field_type(
     claimed: &mut Vec<SourceRange>,
     path: &str,
     issues: &mut Vec<VerificationIssue>,
+    depth: usize,
 ) -> Result<Value, SchemaError> {
+    check_depth(depth)?;
+    let abs_base = checked_add(region_base, offset, "field offset")?;
     let claim_len = |claimed: &mut Vec<SourceRange>, len: usize| {
-        claimed.push(range_to_source_range(region_base + offset, len));
+        claimed.push(range_to_source_range(abs_base, len));
     };
 
     match ft {
@@ -879,7 +954,12 @@ fn decode_field_type(
             claim_len(claimed, width.byte_len());
             let mut active = Vec::new();
             for (&bit, name) in flags {
-                if bit < 64 && ((raw >> bit) & 1) != 0 {
+                if bit >= 64 {
+                    return Err(SchemaError::InvalidSchema(format!(
+                        "Bitflags bit index {bit} must be < 64"
+                    )));
+                }
+                if ((raw >> bit) & 1) != 0 {
                     active.push(name.clone());
                 }
             }
@@ -967,12 +1047,29 @@ fn decode_field_type(
             count,
             stride,
         } => {
-            let elem_stride = (*stride).or_else(|| elem.byte_len()).ok_or_else(|| {
-                SchemaError::InvalidSchema("Array element has unknown stride".into())
-            })?;
+            let elem_stride = (*stride)
+                .or_else(|| elem.checked_byte_len(depth + 1))
+                .ok_or_else(|| {
+                    SchemaError::InvalidSchema("Array element has unknown stride".into())
+                })?;
+            if *count > 0 && elem_stride == 0 {
+                return Err(SchemaError::InvalidSchema(
+                    "Array element stride must be nonzero".into(),
+                ));
+            }
+            let total_bytes = checked_mul(*count, elem_stride, "Array byte length")?;
+            let end = checked_add(offset, total_bytes, "Array end offset")?;
+            if end > region.len() {
+                return Err(SchemaError::Core(CoreError::Truncated {
+                    offset,
+                    needed: total_bytes,
+                    available: region.len().saturating_sub(offset),
+                }));
+            }
             let mut items = Vec::with_capacity(*count);
             for idx in 0..*count {
-                let elem_off = offset + idx * elem_stride;
+                let delta = checked_mul(idx, elem_stride, "Array element offset")?;
+                let elem_off = checked_add(offset, delta, "Array element offset")?;
                 let item_path = format!("{path}[{idx}]");
                 let val = decode_field_type(
                     elem,
@@ -985,6 +1082,7 @@ fn decode_field_type(
                     claimed,
                     &item_path,
                     issues,
+                    depth + 1,
                 )?;
                 items.push(val);
             }
@@ -992,29 +1090,50 @@ fn decode_field_type(
         }
         FieldType::Struct { size, fields } => {
             let mut map = BTreeMap::new();
+            let mut struct_claims = Vec::new();
             for f in fields {
                 if !eval_condition(f.condition.as_ref(), &map) {
                     continue;
                 }
                 let f_path = format!("{path}.{}", f.name);
                 let f_endian = f.endian.unwrap_or(endian);
+                let field_off = checked_add(offset, f.offset, "Struct field offset")?;
                 let val = decode_field_type(
                     &f.field_type,
                     region,
                     full_carrier,
                     region_base,
-                    offset + f.offset,
+                    field_off,
                     f_endian,
                     hooks,
-                    claimed,
+                    &mut struct_claims,
                     &f_path,
                     issues,
+                    depth + 1,
                 )?;
                 check_field_constraints(f, &f_path, &val, issues);
                 map.insert(f.name.clone(), val);
             }
+            claimed.extend(struct_claims.iter().copied());
             if let Some(sz) = size {
-                claim_len(claimed, *sz);
+                let _ = formatkit_core::bytes_at(region, offset, *sz)?;
+                let struct_end = checked_add(abs_base, *sz, "Struct end offset")?;
+                let merged_sub = normalize_ranges(struct_claims);
+                let mut cursor = abs_base as u64;
+                let end_u64 = struct_end as u64;
+                for r in merged_sub {
+                    let r_start = r.start.max(abs_base as u64).min(end_u64);
+                    let r_end = r.start.saturating_add(r.length).min(end_u64);
+                    if r_start > cursor {
+                        claimed.push(SourceRange::new(cursor, r_start - cursor));
+                    }
+                    if r_end > cursor {
+                        cursor = r_end;
+                    }
+                }
+                if cursor < end_u64 {
+                    claimed.push(SourceRange::new(cursor, end_u64 - cursor));
+                }
             }
             Ok(Value::Object(map))
         }
@@ -1029,13 +1148,9 @@ fn decode_field_type(
             if *null_value == Some(raw) {
                 return Ok(Value::Null);
             }
-            let resolved = resolve_pointer(
-                raw,
-                encoding,
-                region_base,
-                region_base + region.len(),
-                full_carrier.len(),
-            )?;
+            let region_end = checked_add(region_base, region.len(), "region end")?;
+            let resolved =
+                resolve_pointer(raw, encoding, region_base, region_end, full_carrier.len())?;
             let mut reader = ClaimedReader::new(full_carrier);
             let val = decode_target_payload(
                 &mut reader,
@@ -1046,6 +1161,7 @@ fn decode_field_type(
                 hooks,
                 path,
                 issues,
+                depth + 1,
             )?;
             claim_from_reader(&reader, claimed);
             Ok(val)
@@ -1079,7 +1195,9 @@ pub(crate) fn decode_target_payload(
     hooks: &dyn SchemaHooks,
     path: &str,
     issues: &mut Vec<VerificationIssue>,
+    depth: usize,
 ) -> Result<Value, SchemaError> {
+    check_depth(depth)?;
     match target {
         TargetPayloadSpec::TerminatedString {
             encoding,
@@ -1092,23 +1210,22 @@ pub(crate) fn decode_target_payload(
                 ));
             }
             let data = reader.data();
-            if offset > data.len() {
-                return Err(SchemaError::Core(CoreError::Truncated {
-                    offset,
-                    needed: terminator.len(),
-                    available: 0,
-                }));
-            }
             let limit = max_len
                 .map(|m| offset.saturating_add(m).min(data.len()))
                 .unwrap_or(data.len());
-            let search = &data[offset..limit];
+            let search =
+                data.get(offset..limit)
+                    .ok_or(SchemaError::Core(CoreError::Truncated {
+                        offset,
+                        needed: terminator.len(),
+                        available: 0,
+                    }))?;
             let pos = find_subslice(search, terminator).ok_or_else(|| {
                 SchemaError::Core(CoreError::Malformed(format!(
                     "unterminated string at {offset:#x}"
                 )))
             })?;
-            let total_len = pos + terminator.len();
+            let total_len = checked_add(pos, terminator.len(), "TerminatedString length")?;
             let claimed_slice = reader.bytes("terminated_string", offset, total_len)?;
             let raw = &claimed_slice[..pos];
             let text = decode_text_lossy(raw, encoding, hooks);
@@ -1126,16 +1243,23 @@ pub(crate) fn decode_target_payload(
             let enc = endian.unwrap_or(default_endian);
             let cw = count_width.byte_len();
             let count_bytes = reader.bytes("counted_records_count", offset, cw)?;
-            let count = read_uint(count_bytes, 0, *count_width, enc)? as usize;
-            let body_start = offset + cw;
-            let total_body = count
-                .checked_mul(*record_stride)
-                .ok_or_else(|| SchemaError::InvalidSchema("CountedRecords size overflow".into()))?;
+            let count_u64 = read_uint(count_bytes, 0, *count_width, enc)?;
+            let count = usize::try_from(count_u64)
+                .map_err(|_| SchemaError::InvalidSchema("CountedRecords count overflow".into()))?;
+            if count > 0 && *record_stride == 0 {
+                return Err(SchemaError::InvalidSchema(
+                    "CountedRecords record_stride must be nonzero".into(),
+                ));
+            }
+            let body_start = checked_add(offset, cw, "CountedRecords body start")?;
+            let total_body = checked_mul(count, *record_stride, "CountedRecords size")?;
             let body_bytes = reader.bytes("counted_records_body", body_start, total_body)?;
             let mut records = Vec::with_capacity(count);
             let mut dummy_claimed = Vec::new();
             for idx in 0..count {
-                let rec_slice = &body_bytes[idx * *record_stride..(idx + 1) * *record_stride];
+                let rec_off = checked_mul(idx, *record_stride, "CountedRecords record offset")?;
+                let rec_slice = formatkit_core::bytes_at(body_bytes, rec_off, *record_stride)?;
+                let rec_base = checked_add(body_start, rec_off, "CountedRecords record base")?;
                 let mut map = BTreeMap::new();
                 for f in fields {
                     if !eval_condition(f.condition.as_ref(), &map) {
@@ -1146,13 +1270,14 @@ pub(crate) fn decode_target_payload(
                         &f.field_type,
                         rec_slice,
                         reader.data(),
-                        body_start + idx * *record_stride,
+                        rec_base,
                         f.offset,
                         f.endian.unwrap_or(enc),
                         hooks,
                         &mut dummy_claimed,
                         &f_path,
                         issues,
+                        depth + 1,
                     )?;
                     check_field_constraints(f, &f_path, &val, issues);
                     map.insert(f.name.clone(), val);
@@ -1184,6 +1309,7 @@ pub(crate) fn decode_target_payload(
                     &mut dummy_claimed,
                     &f_path,
                     issues,
+                    depth + 1,
                 )?;
                 check_field_constraints(f, &f_path, &val, issues);
                 map.insert(f.name.clone(), val);
@@ -1200,7 +1326,7 @@ pub(crate) fn decode_target_payload(
     }
 }
 
-fn read_scalar_value(
+pub(crate) fn read_scalar_value(
     bytes: &[u8],
     offset: usize,
     elem: ScalarType,
@@ -1418,8 +1544,8 @@ pub(crate) fn resolve_count(
                 }));
             }
             let avail = region.len() - overhead;
-            let records =
-                RuntimeFixedRecords::new(&region[header_bytes..header_bytes + avail], stride)?;
+            let body = formatkit_core::bytes_at(region, header_bytes, avail)?;
+            let records = RuntimeFixedRecords::new(body, stride)?;
             Ok(records.len())
         }
         CountSpec::HeaderField {
@@ -1466,6 +1592,97 @@ fn matches_sentinel(
     }
 }
 
+/// Validate all [`LutInvariants`] over `nums` and append any violations to `issues`.
+pub(crate) fn check_lut_invariants(
+    nums: &[f64],
+    invariants: &LutInvariants,
+    prefix: &str,
+    issues: &mut Vec<VerificationIssue>,
+) {
+    let any_invariant = invariants.min.is_some()
+        || invariants.max.is_some()
+        || invariants.monotonic.is_some()
+        || invariants.periodic.is_some();
+
+    for (i, &num) in nums.iter().enumerate() {
+        if any_invariant && !num.is_finite() {
+            issues.push(VerificationIssue {
+                category: "lut_invariant".into(),
+                path: Some(format!("{prefix}lut[{i}]")),
+                message: format!("LUT value {num} is non-finite"),
+            });
+            continue;
+        }
+        if let Some(min) = invariants.min {
+            if num < min {
+                issues.push(VerificationIssue {
+                    category: "lut_invariant".into(),
+                    path: Some(format!("{prefix}lut[{i}]")),
+                    message: format!("LUT value {num} below min {min}"),
+                });
+            }
+        }
+        if let Some(max) = invariants.max {
+            if num > max {
+                issues.push(VerificationIssue {
+                    category: "lut_invariant".into(),
+                    path: Some(format!("{prefix}lut[{i}]")),
+                    message: format!("LUT value {num} above max {max}"),
+                });
+            }
+        }
+    }
+
+    if let Some(mono) = invariants.monotonic {
+        for i in 1..nums.len() {
+            let ok = match mono {
+                Monotonicity::NonDecreasing => nums[i] >= nums[i - 1],
+                Monotonicity::StrictlyIncreasing => nums[i] > nums[i - 1],
+                Monotonicity::NonIncreasing => nums[i] <= nums[i - 1],
+                Monotonicity::StrictlyDecreasing => nums[i] < nums[i - 1],
+            };
+            if !ok {
+                issues.push(VerificationIssue {
+                    category: "lut_invariant".into(),
+                    path: Some(format!("{prefix}lut[{i}]")),
+                    message: format!(
+                        "LUT monotonicity {:?} violated between {} and {}",
+                        mono,
+                        nums[i - 1],
+                        nums[i]
+                    ),
+                });
+            }
+        }
+    }
+
+    if let Some(period) = invariants.periodic {
+        if period == 0 {
+            issues.push(VerificationIssue {
+                category: "lut_invariant".into(),
+                path: None,
+                message: "LUT period must be nonzero".into(),
+            });
+        } else {
+            for i in 0..nums.len().saturating_sub(period) {
+                if nums[i] != nums[i + period] {
+                    issues.push(VerificationIssue {
+                        category: "lut_invariant".into(),
+                        path: Some(format!("{prefix}lut[{i}]")),
+                        message: format!(
+                            "LUT periodicity ({period}) violated: [{}]={} != [{}]={}",
+                            i,
+                            nums[i],
+                            i + period,
+                            nums[i + period]
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_body(
     body: &BodySpec,
@@ -1477,7 +1694,9 @@ pub(crate) fn decode_body(
     claimed: &mut Vec<SourceRange>,
     prefix: &str,
     issues: &mut Vec<VerificationIssue>,
+    depth: usize,
 ) -> Result<(Value, usize), SchemaError> {
+    check_depth(depth)?;
     match body {
         BodySpec::SparseFields { fields } => {
             let mut map = BTreeMap::new();
@@ -1503,10 +1722,11 @@ pub(crate) fn decode_body(
                     claimed,
                     &f_path,
                     issues,
+                    depth + 1,
                 )?;
                 check_field_constraints(f, &f_path, &val, issues);
-                if let Some(len) = f.field_type.byte_len() {
-                    max_end = max_end.max(f.offset + len);
+                if let Some(len) = f.field_type.checked_byte_len(depth + 1) {
+                    max_end = max_end.max(f.offset.saturating_add(len));
                 }
                 map.insert(f.name.clone(), val);
             }
@@ -1533,36 +1753,31 @@ pub(crate) fn decode_body(
                 *stride,
                 endian,
             )?;
-            let table_byte_len = max_rows
-                .checked_mul(*stride)
-                .ok_or_else(|| SchemaError::InvalidSchema("RecordTable size overflow".into()))?;
+            let table_byte_len = checked_mul(max_rows, *stride, "RecordTable size")?;
             let table_slice = formatkit_core::bytes_at(region, *header_bytes, table_byte_len)?;
             let records = RuntimeFixedRecords::new(table_slice, *stride)?;
 
             let mut decoded_rows = Vec::new();
             let mut consumed_rows = 0usize;
             let ignore_last = matches!(terminator, Some(SentinelSpec::IgnoreLastRow));
+            let rows_start = checked_add(region_base, *header_bytes, "RecordTable rows start")?;
 
             for (row_idx, row_bytes) in records.iter().enumerate() {
                 consumed_rows = row_idx + 1;
+                let row_delta = checked_mul(row_idx, *stride, "RecordTable row offset")?;
+                let row_base = checked_add(rows_start, row_delta, "RecordTable row base")?;
                 if let Some(sent) = terminator {
                     if matches_sentinel(row_bytes, sent, endian)? {
-                        claimed.push(range_to_source_range(
-                            region_base + *header_bytes + row_idx * *stride,
-                            *stride,
-                        ));
+                        claimed.push(range_to_source_range(row_base, *stride));
                         break;
                     }
                 }
                 if ignore_last && row_idx + 1 == records.len() {
-                    claimed.push(range_to_source_range(
-                        region_base + *header_bytes + row_idx * *stride,
-                        *stride,
-                    ));
+                    claimed.push(range_to_source_range(row_base, *stride));
                     continue;
                 }
 
-                let row_base = region_base + *header_bytes + row_idx * *stride;
+                let row_claims_start = claimed.len();
                 let mut row_map = BTreeMap::new();
                 for f in fields {
                     if !eval_condition(f.condition.as_ref(), &row_map) {
@@ -1584,6 +1799,7 @@ pub(crate) fn decode_body(
                         claimed,
                         &f_path,
                         issues,
+                        depth + 1,
                     )?;
                     check_field_constraints(f, &f_path, &val, issues);
                     row_map.insert(f.name.clone(), val);
@@ -1596,10 +1812,17 @@ pub(crate) fn decode_body(
                         disc.tag_width,
                         disc.endian.unwrap_or(endian),
                     )?;
-                    claimed.push(range_to_source_range(
-                        row_base + disc.tag_offset,
-                        disc.tag_width.byte_len(),
-                    ));
+                    let tag_abs = checked_add(row_base, disc.tag_offset, "discriminator tag")?;
+                    let tag_len = disc.tag_width.byte_len();
+                    let tag_start = tag_abs as u64;
+                    let tag_end = tag_start.saturating_add(tag_len as u64);
+                    // Only claim the discriminator tag if no common row field already claimed it.
+                    let already_claimed = claimed[row_claims_start..].iter().any(|r| {
+                        r.start <= tag_start && r.start.saturating_add(r.length) >= tag_end
+                    });
+                    if !already_claimed {
+                        claimed.push(range_to_source_range(tag_abs, tag_len));
+                    }
                     if let Some(variant) = disc.variants.get(&tag) {
                         row_map.insert("_variant".into(), Value::String(variant.name.clone()));
                         for vf in &variant.fields {
@@ -1622,6 +1845,7 @@ pub(crate) fn decode_body(
                                 claimed,
                                 &f_path,
                                 issues,
+                                depth + 1,
                             )?;
                             check_field_constraints(vf, &f_path, &val, issues);
                             row_map.insert(vf.name.clone(), val);
@@ -1637,15 +1861,14 @@ pub(crate) fn decode_body(
                 decoded_rows.push(Value::Object(row_map));
             }
 
-            let rows_end = *header_bytes + consumed_rows * *stride;
+            let consumed_bytes = checked_mul(consumed_rows, *stride, "RecordTable consumed bytes")?;
+            let rows_end = checked_add(*header_bytes, consumed_bytes, "RecordTable rows end")?;
             if *trailer_bytes > 0 {
                 let _ = formatkit_core::bytes_at(region, rows_end, *trailer_bytes)?;
-                claimed.push(range_to_source_range(
-                    region_base + rows_end,
-                    *trailer_bytes,
-                ));
+                let trailer_abs = checked_add(region_base, rows_end, "RecordTable trailer")?;
+                claimed.push(range_to_source_range(trailer_abs, *trailer_bytes));
             }
-            let total_consumed = rows_end + *trailer_bytes;
+            let total_consumed = checked_add(rows_end, *trailer_bytes, "RecordTable total")?;
 
             let mut obj = BTreeMap::new();
             obj.insert("rows".into(), Value::Array(decoded_rows));
@@ -1666,96 +1889,33 @@ pub(crate) fn decode_body(
             let enc = lut_endian.unwrap_or(endian);
             let elem_len = elem.byte_len();
             let n = resolve_count(count, region, *header_bytes, *trailer_bytes, elem_len, enc)?;
-            let data_len = n
-                .checked_mul(elem_len)
-                .ok_or_else(|| SchemaError::InvalidSchema("LUT size overflow".into()))?;
+            let data_len = checked_mul(n, elem_len, "LUT size")?;
             let data_slice = formatkit_core::bytes_at(region, *header_bytes, data_len)?;
-            claimed.push(range_to_source_range(region_base + *header_bytes, data_len));
+            let data_abs = checked_add(region_base, *header_bytes, "LUT data offset")?;
+            claimed.push(range_to_source_range(data_abs, data_len));
 
             let mut values = Vec::with_capacity(n);
             let mut nums = Vec::with_capacity(n);
             for i in 0..n {
-                let val = read_scalar_value(data_slice, i * elem_len, *elem, enc)?;
+                let elem_off = checked_mul(i, elem_len, "LUT element offset")?;
+                let val = read_scalar_value(data_slice, elem_off, *elem, enc)?;
                 let num = val.as_f64().unwrap_or(0.0);
-                if let Some(min) = invariants.min {
-                    if num < min {
-                        issues.push(VerificationIssue {
-                            category: "lut_invariant".into(),
-                            path: Some(format!("{prefix}lut[{i}]")),
-                            message: format!("LUT value {num} below min {min}"),
-                        });
-                    }
-                }
-                if let Some(max) = invariants.max {
-                    if num > max {
-                        issues.push(VerificationIssue {
-                            category: "lut_invariant".into(),
-                            path: Some(format!("{prefix}lut[{i}]")),
-                            message: format!("LUT value {num} above max {max}"),
-                        });
-                    }
-                }
                 nums.push(num);
                 values.push(val);
             }
 
-            if let Some(mono) = invariants.monotonic {
-                for i in 1..nums.len() {
-                    let ok = match mono {
-                        Monotonicity::NonDecreasing => nums[i] >= nums[i - 1],
-                        Monotonicity::StrictlyIncreasing => nums[i] > nums[i - 1],
-                        Monotonicity::NonIncreasing => nums[i] <= nums[i - 1],
-                        Monotonicity::StrictlyDecreasing => nums[i] < nums[i - 1],
-                    };
-                    if !ok {
-                        issues.push(VerificationIssue {
-                            category: "lut_invariant".into(),
-                            path: Some(format!("{prefix}lut[{i}]")),
-                            message: format!(
-                                "LUT monotonicity {:?} violated between {} and {}",
-                                mono,
-                                nums[i - 1],
-                                nums[i]
-                            ),
-                        });
-                    }
-                }
-            }
+            check_lut_invariants(&nums, invariants, prefix, issues);
 
-            if let Some(period) = invariants.periodic {
-                if period == 0 {
-                    issues.push(VerificationIssue {
-                        category: "lut_invariant".into(),
-                        path: None,
-                        message: "LUT period must be nonzero".into(),
-                    });
-                } else {
-                    for i in 0..nums.len().saturating_sub(period) {
-                        if nums[i] != nums[i + period] {
-                            issues.push(VerificationIssue {
-                                category: "lut_invariant".into(),
-                                path: Some(format!("{prefix}lut[{i}]")),
-                                message: format!(
-                                    "LUT periodicity ({period}) violated: [{}]={} != [{}]={}",
-                                    i,
-                                    nums[i],
-                                    i + period,
-                                    nums[i + period]
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-
-            let lut_end = *header_bytes + data_len;
+            let lut_end = checked_add(*header_bytes, data_len, "LUT end")?;
             if *trailer_bytes > 0 {
                 let _ = formatkit_core::bytes_at(region, lut_end, *trailer_bytes)?;
-                claimed.push(range_to_source_range(region_base + lut_end, *trailer_bytes));
+                let trailer_abs = checked_add(region_base, lut_end, "LUT trailer")?;
+                claimed.push(range_to_source_range(trailer_abs, *trailer_bytes));
             }
+            let total_consumed = checked_add(lut_end, *trailer_bytes, "LUT total")?;
             let mut obj = BTreeMap::new();
             obj.insert("lut".into(), Value::Array(values));
-            Ok((Value::Object(obj), lut_end + *trailer_bytes))
+            Ok((Value::Object(obj), total_consumed))
         }
         BodySpec::PointerTable { index, target, .. } => {
             let enc = index.endian.unwrap_or(endian);
@@ -1767,21 +1927,18 @@ pub(crate) fn decode_body(
                 index.entry_stride,
                 enc,
             )?;
-            let table_start = region_base + index.table_offset;
-            let table_bytes_len = count
-                .checked_mul(index.entry_stride)
-                .ok_or_else(|| SchemaError::InvalidSchema("PointerTable index overflow".into()))?;
-            let table_end = table_start + table_bytes_len;
+            let table_start = checked_add(region_base, index.table_offset, "PointerTable start")?;
+            let table_bytes_len = checked_mul(count, index.entry_stride, "PointerTable index")?;
+            let table_end = checked_add(table_start, table_bytes_len, "PointerTable end")?;
+            // Validate table bounds BEFORE allocating `entries` capacity.
+            let _ = formatkit_core::bytes_at(full_carrier, table_start, table_bytes_len)?;
 
             let mut reader = ClaimedReader::new(full_carrier);
             if index.table_offset > 0 {
                 // Claim any leading header bytes (for example count header) if covered by HeaderField
                 if let CountSpec::HeaderField { offset, width, .. } = &index.count {
-                    reader.claim(
-                        "pointer_table_count",
-                        region_base + *offset,
-                        width.byte_len(),
-                    )?;
+                    let count_abs = checked_add(region_base, *offset, "PointerTable count header")?;
+                    reader.claim("pointer_table_count", count_abs, width.byte_len())?;
                 }
             }
 
@@ -1792,7 +1949,8 @@ pub(crate) fn decode_body(
             };
 
             for i in 0..count {
-                let entry_at = table_start + i * index.entry_stride;
+                let entry_delta = checked_mul(i, index.entry_stride, "PointerTable entry offset")?;
+                let entry_at = checked_add(table_start, entry_delta, "PointerTable entry")?;
                 let entry_slice = reader.bytes("pointer_entry", entry_at, index.entry_stride)?;
                 let raw = read_uint(entry_slice, index.pointer_offset, index.pointer_width, enc)?;
 
@@ -1807,11 +1965,8 @@ pub(crate) fn decode_body(
                             SchemaError::InvalidSchema("SizeTable entry overflow".into())
                         })?;
                         let start = size_cursor;
-                        let align_v = (*align).max(1);
-                        let step = sz.div_ceil(align_v) * align_v;
-                        size_cursor = size_cursor.checked_add(step).ok_or_else(|| {
-                            SchemaError::InvalidSchema("SizeTable cursor overflow".into())
-                        })?;
+                        let step = checked_align_up(sz, *align, "SizeTable entry")?;
+                        size_cursor = checked_add(size_cursor, step, "SizeTable cursor")?;
                         (start, Some(sz))
                     }
                     other => {
@@ -1846,6 +2001,7 @@ pub(crate) fn decode_body(
                     hooks,
                     &entry_path,
                     issues,
+                    depth + 1,
                 )?;
                 entries.push(val);
             }
@@ -1868,45 +2024,51 @@ pub(crate) fn decode_body(
                 directory.stride,
                 endian,
             )?;
-            let table_start = region_base + directory.table_offset;
-            let table_len = count
-                .checked_mul(directory.stride)
-                .ok_or_else(|| SchemaError::InvalidSchema("Container directory overflow".into()))?;
-            let table_end = table_start + table_len;
+            let table_start = checked_add(region_base, directory.table_offset, "Container table")?;
+            let table_len = checked_mul(count, directory.stride, "Container directory")?;
+            let table_end = checked_add(table_start, table_len, "Container directory end")?;
+            // Validate directory bounds BEFORE allocating `members` capacity.
+            let _ = formatkit_core::bytes_at(full_carrier, table_start, table_len)?;
+
             if let CountSpec::HeaderField { offset, width, .. } = &directory.count {
-                claimed.push(range_to_source_range(
-                    region_base + *offset,
-                    width.byte_len(),
-                ));
+                let count_abs = checked_add(region_base, *offset, "Container count header")?;
+                claimed.push(range_to_source_range(count_abs, width.byte_len()));
             }
             claimed.push(range_to_source_range(table_start, table_len));
 
             let mut members = Vec::with_capacity(count);
             for i in 0..count {
-                let entry_slice = formatkit_core::bytes_at(
-                    full_carrier,
-                    table_start + i * directory.stride,
-                    directory.stride,
-                )?;
+                let entry_delta = checked_mul(i, directory.stride, "Container entry offset")?;
+                let entry_at = checked_add(table_start, entry_delta, "Container entry")?;
+                let entry_slice =
+                    formatkit_core::bytes_at(full_carrier, entry_at, directory.stride)?;
                 let raw_off = read_uint(
                     entry_slice,
                     directory.offset_field.offset,
                     directory.offset_field.width,
                     directory.offset_field.endian.unwrap_or(endian),
                 )?;
-                let stored_size = read_uint(
+                let stored_size_u64 = read_uint(
                     entry_slice,
                     directory.size_field.offset,
                     directory.size_field.width,
                     directory.size_field.endian.unwrap_or(endian),
-                )? as usize;
+                )?;
+                let stored_size = usize::try_from(stored_size_u64).map_err(|_| {
+                    SchemaError::InvalidSchema("Container stored_size overflow".into())
+                })?;
                 let raw_size = match &directory.raw_size_field {
-                    Some(rf) => Some(read_uint(
-                        entry_slice,
-                        rf.offset,
-                        rf.width,
-                        rf.endian.unwrap_or(endian),
-                    )? as usize),
+                    Some(rf) => {
+                        let rs_u64 = read_uint(
+                            entry_slice,
+                            rf.offset,
+                            rf.width,
+                            rf.endian.unwrap_or(endian),
+                        )?;
+                        Some(usize::try_from(rs_u64).map_err(|_| {
+                            SchemaError::InvalidSchema("Container raw_size overflow".into())
+                        })?)
+                    }
                     None => None,
                 };
                 let offset = resolve_pointer(
@@ -1947,7 +2109,7 @@ pub(crate) fn decode_body(
                     member_obj.insert("raw_size".into(), Value::UInt(rs as u64));
                 }
                 if let Some(child) = child_schema {
-                    let decoded_child = decode(child, &payload_bytes, hooks)?;
+                    let decoded_child = decode_with_depth(child, &payload_bytes, hooks, depth + 1)?;
                     member_obj.insert("decoded".into(), decoded_child.value);
                 } else {
                     member_obj.insert("data".into(), Value::Bytes(payload_bytes));
@@ -1964,17 +2126,18 @@ pub(crate) fn decode_body(
             let mut seg_map = BTreeMap::new();
             for seg in segments {
                 let seg_start = seg.offset.unwrap_or(cursor);
-                if seg_start > region.len() {
-                    return Err(SchemaError::Core(CoreError::Truncated {
-                        offset: region_base + seg_start,
-                        needed: seg.length.unwrap_or(1),
-                        available: 0,
-                    }));
-                }
-                let seg_slice = match seg.length {
-                    Some(len) => formatkit_core::bytes_at(region, seg_start, len)?,
-                    None => &region[seg_start..],
-                };
+                let seg_abs = checked_add(region_base, seg_start, "segment start")?;
+                let seg_slice =
+                    match seg.length {
+                        Some(len) => formatkit_core::bytes_at(region, seg_start, len)?,
+                        None => region.get(seg_start..).ok_or(SchemaError::Core(
+                            CoreError::Truncated {
+                                offset: seg_abs,
+                                needed: 1,
+                                available: 0,
+                            },
+                        ))?,
+                    };
                 let seg_prefix = if prefix.is_empty() {
                     seg.name.clone()
                 } else {
@@ -1984,15 +2147,16 @@ pub(crate) fn decode_body(
                     &seg.body,
                     seg_slice,
                     full_carrier,
-                    region_base + seg_start,
+                    seg_abs,
                     seg.endian.unwrap_or(endian),
                     hooks,
                     claimed,
                     &seg_prefix,
                     issues,
+                    depth + 1,
                 )?;
                 let adv = seg.length.unwrap_or(consumed);
-                cursor = seg_start + adv;
+                cursor = checked_add(seg_start, adv, "segment cursor")?;
                 seg_map.insert(seg.name.clone(), val);
             }
             Ok((Value::Object(seg_map), cursor))
@@ -2000,30 +2164,38 @@ pub(crate) fn decode_body(
     }
 }
 
-/// Audit `claimed` ranges against `coverage` and `total_len`.
+/// Audit raw (unmerged) `claimed` ranges against `coverage` and `total_len`.
+///
+/// Under [`CoverageMode::Exact`], overlapping claims are NOT silently merged
+/// before calling [`audit_exact_tiling`], so overlapping fields or segments
+/// fail loudly with [`SchemaError::CoverageViolation`].
 pub(crate) fn audit_coverage(
     coverage: CoverageMode,
-    normalized_claimed: &[SourceRange],
+    raw_claimed: &[SourceRange],
     total_len: usize,
 ) -> Result<(), SchemaError> {
     if coverage == CoverageMode::Exact {
-        audit_exact_tiling(
-            normalized_claimed.iter().copied().enumerate(),
-            0,
-            total_len as u64,
-        )
-        .map_err(|e| SchemaError::CoverageViolation(e.to_string()))?;
+        let mut sorted: Vec<SourceRange> = raw_claimed
+            .iter()
+            .copied()
+            .filter(|r| r.length > 0)
+            .collect();
+        sorted.sort_unstable_by_key(|r| (r.start, r.length));
+        audit_exact_tiling(sorted.into_iter().enumerate(), 0, total_len as u64)
+            .map_err(|e| SchemaError::CoverageViolation(e.to_string()))?;
     }
     Ok(())
 }
 
-/// Internal decode helper shared by [`decode`] and [`crate::verify`].
+/// Internal decode helper shared by [`decode`], [`crate::patch`], and [`crate::verify`].
 pub(crate) fn decode_body_with_issues(
     schema: &SchemaDoc,
     transformed: &[u8],
     hooks: &dyn SchemaHooks,
     issues: &mut Vec<VerificationIssue>,
+    depth: usize,
 ) -> Result<(DecodedDoc, Vec<SourceRange>), SchemaError> {
+    check_depth(depth)?;
     let mut claimed = Vec::new();
     for spec in &schema.checksums {
         claimed.push(range_to_source_range(spec.stored_offset, spec.stored_width));
@@ -2038,6 +2210,7 @@ pub(crate) fn decode_body_with_issues(
         &mut claimed,
         "",
         issues,
+        depth,
     )?;
     let normalized = normalize_ranges(claimed.clone());
     let gaps = compute_unclaimed_gaps(transformed, &normalized);
@@ -2051,22 +2224,13 @@ pub(crate) fn decode_body_with_issues(
     Ok((doc, claimed))
 }
 
-/// Decode `bytes` using `schema` and `hooks`.
-///
-/// Pipeline order:
-/// 1. Validate `schema_version` (`formatkit.schema/1`).
-/// 2. Verify `outer_guards` on raw `bytes`.
-/// 3. Apply `transforms` in forward order.
-/// 4. Verify `inner_guards` on transformed bytes.
-/// 5. Decode `body` and collect claimed byte ranges & unclaimed gaps.
-/// 6. Enforce [`CoverageMode::Exact`] tiling when configured.
-/// 7. Verify all declared `checksums`.
-/// 8. Run `metadata.validator_hook` when configured.
-pub fn decode(
+fn decode_with_depth(
     schema: &SchemaDoc,
     bytes: &[u8],
     hooks: &dyn SchemaHooks,
+    depth: usize,
 ) -> Result<DecodedDoc, SchemaError> {
+    check_depth(depth)?;
     if schema.schema_version != SCHEMA_VERSION_1 {
         return Err(SchemaError::InvalidSchema(format!(
             "unsupported schema_version `{}`, expected `{SCHEMA_VERSION_1}`",
@@ -2078,9 +2242,10 @@ pub fn decode(
     check_guards(&schema.inner_guards, &transformed, schema.endian)?;
 
     let mut issues = Vec::new();
-    let (mut doc, _) = decode_body_with_issues(schema, &transformed, hooks, &mut issues)?;
+    let (mut doc, raw_claimed) =
+        decode_body_with_issues(schema, &transformed, hooks, &mut issues, depth)?;
 
-    audit_coverage(schema.coverage, &doc.claimed_ranges, transformed.len())?;
+    audit_coverage(schema.coverage, &raw_claimed, transformed.len())?;
 
     if let Some(issue) = issues.into_iter().next() {
         return Err(SchemaError::BoundsViolation {
@@ -2108,4 +2273,23 @@ pub fn decode(
     }
 
     Ok(doc)
+}
+
+/// Decode `bytes` using `schema` and `hooks`.
+///
+/// Pipeline order:
+/// 1. Validate `schema_version` (`formatkit.schema/1`).
+/// 2. Verify `outer_guards` on raw `bytes`.
+/// 3. Apply `transforms` in forward order.
+/// 4. Verify `inner_guards` on transformed bytes.
+/// 5. Decode `body` and collect claimed byte ranges & unclaimed gaps.
+/// 6. Enforce [`CoverageMode::Exact`] tiling when configured.
+/// 7. Verify all declared `checksums`.
+/// 8. Run `metadata.validator_hook` when configured.
+pub fn decode(
+    schema: &SchemaDoc,
+    bytes: &[u8],
+    hooks: &dyn SchemaHooks,
+) -> Result<DecodedDoc, SchemaError> {
+    decode_with_depth(schema, bytes, hooks, 0)
 }

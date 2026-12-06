@@ -7,6 +7,10 @@ use formatkit_core::Endian;
 /// Canonical version identifier for SchemaDoc v1.
 pub const SCHEMA_VERSION_1: &str = "formatkit.schema/1";
 
+/// Maximum allowed structural nesting depth for recursive schemas (`Segmented`,
+/// `Container::child_schema`, `Array`, `Struct`, and `Pointer`).
+pub const MAX_SCHEMA_DEPTH: usize = 32;
+
 #[cfg(feature = "serde")]
 mod endian_serde {
     use formatkit_core::Endian;
@@ -162,7 +166,11 @@ fn default_one() -> usize {
 
 /// Top-level declarative binary schema document.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SchemaDoc {
     /// Schema format version (expected: [`SCHEMA_VERSION_1`]).
     #[cfg_attr(feature = "serde", serde(default = "default_schema_version"))]
@@ -299,7 +307,7 @@ impl ScalarWidth {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum GuardSpec {
     /// Exact byte sequence expected at `offset`.
@@ -338,7 +346,7 @@ pub enum GuardSpec {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum TransformSpec {
     /// Repeating-key XOR over `[offset .. offset + length]` (or to EOF when `length` is `None`).
@@ -384,7 +392,11 @@ pub enum TransformSpec {
 
 /// Named region within a carrier, optionally participating in a mirror copy group.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SlotSpec {
     /// Logical slot name.
     pub name: String,
@@ -399,7 +411,11 @@ pub struct SlotSpec {
 
 /// Group of mirror slots that must remain synchronized when any member is patched.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct CopyGroup {
     /// Mirror group identifier.
     pub name: String,
@@ -409,7 +425,11 @@ pub struct CopyGroup {
 
 /// Half-open byte range `[start, end)` used by checksum coverage specs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct ByteRange {
     /// Inclusive start byte offset.
     pub start: usize,
@@ -427,7 +447,11 @@ impl ByteRange {
 
 /// Declarative checksum descriptor verified on decode and re-signed on patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct ChecksumSpec {
     /// Logical checksum name.
     pub name: String,
@@ -459,7 +483,7 @@ pub struct ChecksumSpec {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum ChecksumAlgorithm {
     /// Wrapping 8-bit sum of bytes.
@@ -582,7 +606,7 @@ pub enum ChecksumAlgorithm {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum BodySpec {
     /// Sparse or dense collection of positioned fields.
@@ -663,7 +687,7 @@ pub enum BodySpec {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum CountSpec {
     /// Fixed compile-time/schema-time element count.
@@ -692,7 +716,7 @@ pub enum CountSpec {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum SentinelSpec {
     /// Stop when the integer at `offset` within a row equals `value`.
@@ -718,7 +742,11 @@ pub enum SentinelSpec {
 
 /// Discriminated (tagged-union) row extension for a [`BodySpec::RecordTable`].
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct TaggedUnionSpec {
     /// Byte offset of the tag integer within each row.
     pub tag_offset: usize,
@@ -734,7 +762,11 @@ pub struct TaggedUnionSpec {
 
 /// One variant of a [`TaggedUnionSpec`].
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct VariantSpec {
     /// Logical name of this variant.
     pub name: String,
@@ -810,7 +842,11 @@ pub enum Monotonicity {
 
 /// Mathematical invariants verified over a [`BodySpec::Lut`].
 #[derive(Debug, Clone, PartialEq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct LutInvariants {
     /// Optional inclusive minimum element value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -828,7 +864,11 @@ pub struct LutInvariants {
 
 /// Pointer table index specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct PointerIndexSpec {
     /// Byte offset where the pointer index table starts.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -857,7 +897,11 @@ pub struct PointerIndexSpec {
 
 /// One virtual-to-file segment mapping for [`PointerEncoding::SegmentMap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SegmentMapping {
     /// Virtual address start of this segment.
     pub vaddr: u64,
@@ -872,7 +916,7 @@ pub struct SegmentMapping {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum PointerEncoding {
     /// Raw value is an offset from byte 0 of the carrier.
@@ -945,7 +989,7 @@ pub enum PointerEncoding {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum TargetPayloadSpec {
     /// Delimiter-terminated string payload with decoupled raw-byte framing.
@@ -990,7 +1034,7 @@ pub enum TargetPayloadSpec {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum RelayoutPolicy {
     /// Only allow edits whose encoded length fits within the original target slot.
@@ -1022,7 +1066,11 @@ impl Default for RelayoutPolicy {
 
 /// Integer column descriptor inside a [`DirectorySpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct DirectoryIntField {
     /// Byte offset within each directory entry.
     pub offset: usize,
@@ -1035,7 +1083,11 @@ pub struct DirectoryIntField {
 
 /// Optional name column descriptor inside a [`DirectorySpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct DirectoryNameField {
     /// Byte offset within each directory entry.
     pub offset: usize,
@@ -1050,7 +1102,11 @@ pub struct DirectoryNameField {
 
 /// Directory table layout for [`BodySpec::Container`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct DirectorySpec {
     /// Byte offset of the first directory entry.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -1075,7 +1131,11 @@ pub struct DirectorySpec {
 
 /// Conditional codec dispatch rule for [`BodySpec::Container`] members.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct CodecDispatchSpec {
     /// Codec hook name resolved via [`crate::SchemaHooks`].
     pub codec_name: String,
@@ -1086,7 +1146,11 @@ pub struct CodecDispatchSpec {
 
 /// One named segment within [`BodySpec::Segmented`].
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct NamedSegment {
     /// Segment identifier.
     pub name: String,
@@ -1105,7 +1169,11 @@ pub struct NamedSegment {
 
 /// Declarative descriptor for a single positioned field.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct FieldSpec {
     /// Logical field name.
     pub name: String,
@@ -1160,7 +1228,7 @@ impl FieldSpec {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum FieldType {
     /// Unsigned 8-bit integer.
@@ -1295,9 +1363,20 @@ pub enum FieldType {
 }
 
 impl FieldType {
-    /// Return the static byte length of this field type, if fixed.
+    /// Return the static byte length of this field type, if fixed and within
+    /// [`MAX_SCHEMA_DEPTH`].
     #[must_use]
     pub fn byte_len(&self) -> Option<usize> {
+        self.checked_byte_len(0)
+    }
+
+    /// Return the static byte length of this field type while enforcing
+    /// [`MAX_SCHEMA_DEPTH`] against deeply nested recursive schemas.
+    #[must_use]
+    pub fn checked_byte_len(&self, depth: usize) -> Option<usize> {
+        if depth > MAX_SCHEMA_DEPTH {
+            return None;
+        }
         match self {
             Self::U8 | Self::I8 | Self::Bool => Some(1),
             Self::U16 | Self::I16 => Some(2),
@@ -1329,7 +1408,7 @@ impl FieldType {
                 count,
                 stride,
             } => {
-                let elem_stride = (*stride).or_else(|| elem.byte_len())?;
+                let elem_stride = (*stride).or_else(|| elem.checked_byte_len(depth + 1))?;
                 elem_stride.checked_mul(*count)
             }
             Self::Struct { size, fields } => {
@@ -1338,7 +1417,7 @@ impl FieldType {
                 }
                 let mut max_end = 0usize;
                 for f in fields {
-                    let flen = f.field_type.byte_len()?;
+                    let flen = f.field_type.checked_byte_len(depth + 1)?;
                     let end = f.offset.checked_add(flen)?;
                     if end > max_end {
                         max_end = end;
@@ -1356,7 +1435,7 @@ impl FieldType {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum TextEncoding {
     /// 7-bit ASCII (invalid bytes cause a decode error or raw fallback).
@@ -1379,7 +1458,11 @@ pub enum TextEncoding {
 
 /// Inclusive numeric bounds for a scalar or fixed-point field.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Bounds {
     /// Optional inclusive minimum value.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -1391,7 +1474,11 @@ pub struct Bounds {
 
 /// Reference to a key field in another schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct ForeignKeyRef {
     /// Target schema identifier.
     pub target_schema: String,
@@ -1404,7 +1491,7 @@ pub struct ForeignKeyRef {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(tag = "kind", rename_all = "snake_case")
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum FieldCondition {
     /// Field is active when sibling `field` equals `value`.
@@ -1434,7 +1521,11 @@ pub enum FieldCondition {
 
 /// Optional UI, confidence, and display hints for editors.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct FieldUiMeta {
     /// Human-readable field label.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -1455,7 +1546,11 @@ pub struct FieldUiMeta {
 
 /// Non-normative schema document metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SchemaMetadata {
     /// Human-readable summary of the schema.
     #[cfg_attr(feature = "serde", serde(default))]

@@ -116,6 +116,102 @@ impl<const WIDTH: usize> FixedRecords<WIDTH> {
     }
 }
 
+/// A borrowed view over contiguous fixed-stride records whose `stride` is
+/// determined at runtime.
+///
+/// Unlike [`FixedRecords`], which fixes the record width at compile time via a
+/// const generic, `RuntimeFixedRecords` accepts any nonzero runtime `stride`
+/// and validates that `bytes.len()` is an exact multiple of `stride`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeFixedRecords<'a> {
+    bytes: &'a [u8],
+    stride: usize,
+}
+
+impl<'a> RuntimeFixedRecords<'a> {
+    /// Wrap `bytes` as a sequence of fixed-stride records of `stride` bytes each.
+    ///
+    /// Returns [`LayoutError::InvalidSpec`] if `stride == 0` and
+    /// [`LayoutError::TrailingBytes`] if `bytes.len()` is not a multiple of `stride`.
+    pub fn new(bytes: &'a [u8], stride: usize) -> core::result::Result<Self, LayoutError> {
+        if stride == 0 {
+            return Err(LayoutError::InvalidSpec {
+                field: "stride",
+                reason: "must be nonzero",
+            });
+        }
+        let rem = bytes.len() % stride;
+        if rem != 0 {
+            return Err(LayoutError::TrailingBytes {
+                offset: bytes.len() - rem,
+                remaining: rem,
+            });
+        }
+        Ok(Self { bytes, stride })
+    }
+
+    /// Return the number of records in this view.
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.bytes.len() / self.stride
+    }
+
+    /// Return `true` if this view contains zero records.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Return the runtime byte stride of each record.
+    #[must_use]
+    #[inline]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Return the record slice at `index`, or `None` if out of bounds.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&'a [u8]> {
+        let start = index.checked_mul(self.stride)?;
+        let end = start.checked_add(self.stride)?;
+        self.bytes.get(start..end)
+    }
+
+    /// Iterate over every record slice in order.
+    #[inline]
+    pub fn iter(&self) -> core::slice::ChunksExact<'a, u8> {
+        self.bytes.chunks_exact(self.stride)
+    }
+
+    /// Return the underlying contiguous byte slice.
+    #[must_use]
+    #[inline]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
+impl<'a> IntoIterator for RuntimeFixedRecords<'a> {
+    type Item = &'a [u8];
+    type IntoIter = core::slice::ChunksExact<'a, u8>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &RuntimeFixedRecords<'a> {
+    type Item = &'a [u8];
+    type IntoIter = core::slice::ChunksExact<'a, u8>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +382,50 @@ mod tests {
     #[should_panic(expected = "record width must be nonzero")]
     fn zero_width_configuration_is_invalid() {
         let _ = FixedRecords::<0>::new(0);
+    }
+
+    #[test]
+    fn runtime_fixed_records_validates_stride_and_indexes_cleanly() {
+        assert_eq!(
+            RuntimeFixedRecords::new(&[], 0),
+            Err(LayoutError::InvalidSpec {
+                field: "stride",
+                reason: "must be nonzero",
+            })
+        );
+        assert_eq!(
+            RuntimeFixedRecords::new(&[1, 2, 3, 4, 5], 4),
+            Err(LayoutError::TrailingBytes {
+                offset: 4,
+                remaining: 1,
+            })
+        );
+
+        let empty = RuntimeFixedRecords::new(&[], 6).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.stride(), 6);
+        assert_eq!(empty.get(0), None);
+        assert_eq!(empty.bytes(), &[]);
+        assert_eq!(empty.iter().len(), 0);
+
+        let data = [10u8, 11, 12, 20, 21, 22, 30, 31, 32];
+        let records = RuntimeFixedRecords::new(&data, 3).unwrap();
+        assert!(!records.is_empty());
+        assert_eq!(records.len(), 3);
+        assert_eq!(records.stride(), 3);
+        assert_eq!(records.bytes(), &data);
+        assert_eq!(records.get(0), Some(&[10, 11, 12][..]));
+        assert_eq!(records.get(2), Some(&[30, 31, 32][..]));
+        assert_eq!(records.get(3), None);
+        assert_eq!(records.get(usize::MAX), None);
+
+        let collected: alloc::vec::Vec<&[u8]> = records.iter().collect();
+        assert_eq!(
+            collected,
+            alloc::vec![&[10, 11, 12][..], &[20, 21, 22][..], &[30, 31, 32][..]]
+        );
+        let via_into_iter: alloc::vec::Vec<&[u8]> = (&records).into_iter().collect();
+        assert_eq!(via_into_iter, collected);
     }
 }

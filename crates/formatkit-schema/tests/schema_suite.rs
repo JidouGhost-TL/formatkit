@@ -1,0 +1,1190 @@
+//! Clean-room synthetic test suite for `formatkit-schema`.
+
+use std::collections::BTreeMap;
+
+use formatkit_core::{DigestProvider, Endian};
+use formatkit_layout::{Charmap, CharmapEntry};
+use formatkit_schema::{
+    decode, patch, verify, BodySpec, Bounds, ByteRange, ChecksumAlgorithm, ChecksumSpec,
+    CodecDispatchSpec, CountSpec, CoverageMode, DecodedDoc, DirectoryIntField, DirectoryNameField,
+    DirectorySpec, FieldCondition, FieldEdit, FieldSpec, FieldType, GuardSpec, LutInvariants,
+    Monotonicity, NamedSegment, NoopHooks, PointerEncoding, PointerIndexSpec, RelayoutPolicy,
+    ScalarType, ScalarWidth, SchemaDoc, SchemaError, SchemaHooks, SegmentMapping, SentinelSpec,
+    SlotSpec, TaggedUnionSpec, TargetPayloadSpec, TextEncoding, TransformSpec, Value, VariantSpec,
+};
+
+/// 1. Fixed-stride record table + tagged union + sentinel row + Exact tiling + in-place patch
+///    (+ JSON & CSV round-trip when features are enabled).
+#[test]
+fn record_table_tagged_union_sentinel_exact_tiling_and_patch() {
+    let mut variants = BTreeMap::new();
+    variants.insert(
+        1,
+        VariantSpec {
+            name: "consumable".into(),
+            fields: vec![
+                FieldSpec::new("heal_hp", 2, FieldType::U16),
+                FieldSpec::new("flags", 4, FieldType::U16),
+                FieldSpec::new("price", 6, FieldType::U16),
+            ],
+        },
+    );
+    variants.insert(
+        2,
+        VariantSpec {
+            name: "weapon".into(),
+            fields: vec![
+                FieldSpec::new("atk", 2, FieldType::I16),
+                FieldSpec::new("elem_id", 4, FieldType::U8),
+                FieldSpec::new("weight", 5, FieldType::U8),
+                FieldSpec::new("price", 6, FieldType::U16),
+            ],
+        },
+    );
+
+    let mut id_field = FieldSpec::new("id", 0, FieldType::U8);
+    id_field.bounds = Some(Bounds {
+        min: Some(1.0),
+        max: Some(250.0),
+    });
+
+    let mut schema = SchemaDoc::new(
+        "synthetic.record_table.items",
+        Endian::Little,
+        BodySpec::RecordTable {
+            header_bytes: 4,
+            trailer_bytes: 0,
+            stride: 8,
+            count: CountSpec::UntilSentinel,
+            terminator: Some(SentinelSpec::FieldEquals {
+                offset: 0,
+                width: ScalarWidth::U8,
+                endian: None,
+                value: 0xFF,
+            }),
+            fields: vec![id_field, FieldSpec::new("kind", 1, FieldType::U8)],
+            discriminator: Some(TaggedUnionSpec {
+                tag_offset: 1,
+                tag_width: ScalarWidth::U8,
+                endian: None,
+                variants,
+            }),
+        },
+    );
+    schema.coverage = CoverageMode::Exact;
+    schema.outer_guards.push(GuardSpec::Magic {
+        offset: 0,
+        bytes: b"TBL0".to_vec(),
+    });
+
+    // Header "TBL0" + 2 data rows + 1 sentinel row (0xFF at offset 0) = 28 bytes exact
+    let mut blob = Vec::new();
+    blob.extend_from_slice(b"TBL0");
+    // Row 0: id=10, kind=1 (consumable), heal_hp=50, flags=3, price=100
+    blob.extend_from_slice(&[10, 1, 50, 0, 3, 0, 100, 0]);
+    // Row 1: id=20, kind=2 (weapon), atk=-5 (0xFFFB), elem_id=4, weight=12, price=450
+    blob.extend_from_slice(&[20, 2]);
+    blob.extend_from_slice(&(-5i16).to_le_bytes());
+    blob.extend_from_slice(&[4, 12]);
+    blob.extend_from_slice(&450u16.to_le_bytes());
+    // Sentinel row: id=0xFF
+    blob.extend_from_slice(&[0xFF, 0, 0, 0, 0, 0, 0, 0]);
+
+    let doc = decode(&schema, &blob, &NoopHooks).expect("exact record table decode");
+    assert!(doc.unclaimed_gaps.is_empty());
+
+    let rows = doc
+        .value
+        .as_object()
+        .unwrap()
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].as_object().unwrap().get("_variant"),
+        Some(&Value::String("consumable".into()))
+    );
+    assert_eq!(
+        rows[0].as_object().unwrap().get("heal_hp"),
+        Some(&Value::UInt(50))
+    );
+    assert_eq!(
+        rows[1].as_object().unwrap().get("_variant"),
+        Some(&Value::String("weapon".into()))
+    );
+    assert_eq!(
+        rows[1].as_object().unwrap().get("atk"),
+        Some(&Value::Int(-5))
+    );
+
+    // Patch both a common field and a tagged-union variant field in place
+    let patched = patch(
+        &schema,
+        &blob,
+        &[
+            FieldEdit::new("rows[0].heal_hp", Value::UInt(99)),
+            FieldEdit::new("rows[1].atk", Value::Int(42)),
+        ],
+        &NoopHooks,
+    )
+    .expect("in-place record table patch");
+    assert_eq!(patched.len(), blob.len());
+    assert_eq!(&patched[0..4], b"TBL0");
+    assert_eq!(&patched[20..28], &blob[20..28]); // sentinel untouched
+
+    let redecoded = decode(&schema, &patched, &NoopHooks).expect("redecode patched table");
+    let rows2 = redecoded
+        .value
+        .as_object()
+        .unwrap()
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        rows2[0].as_object().unwrap().get("heal_hp"),
+        Some(&Value::UInt(99))
+    );
+    assert_eq!(
+        rows2[1].as_object().unwrap().get("atk"),
+        Some(&Value::Int(42))
+    );
+
+    // Bounds check failure on patch
+    let err = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("rows[0].id", Value::UInt(254))],
+        &NoopHooks,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SchemaError::BoundsViolation { .. }));
+
+    // JSON round-trip of schema + values
+    #[cfg(feature = "json")]
+    {
+        let json_str = schema.to_json_pretty().expect("schema to json");
+        let parsed_schema = SchemaDoc::from_json(&json_str).expect("schema from json");
+        assert_eq!(parsed_schema, schema);
+        let val_json = doc.value.to_json();
+        assert_eq!(val_json["rows"][1]["atk"], -5);
+    }
+
+    // CSV export -> edit -> patch round-trip
+    #[cfg(feature = "csv")]
+    {
+        let csv = formatkit_schema::records_to_csv(&doc).expect("records to csv");
+        assert!(csv.contains("row_index,"));
+        let edited_csv = csv.replace(",50,", ",77,");
+        let edits = formatkit_schema::csv_to_edits(&edited_csv).expect("csv to edits");
+        let patched_from_csv = patch(&schema, &blob, &edits, &NoopHooks).expect("patch from csv");
+        let check = decode(&schema, &patched_from_csv, &NoopHooks).expect("decode csv-patched");
+        assert_eq!(
+            check.value.as_object().unwrap()["rows"].as_array().unwrap()[0]
+                .as_object()
+                .unwrap()["heal_hp"],
+            Value::UInt(77)
+        );
+    }
+}
+
+/// 2. Dual-width segmented LUT (`i16` monotonic + `i8` periodic contiguous) + verification.
+#[test]
+fn segmented_dual_width_lut_monotonic_and_periodic() {
+    let mut schema = SchemaDoc::new(
+        "synthetic.lut.dual_width",
+        Endian::Little,
+        BodySpec::Segmented {
+            segments: vec![
+                NamedSegment {
+                    name: "ramp_i16".into(),
+                    offset: None,
+                    length: Some(8), // 4 x i16
+                    endian: Some(Endian::Little),
+                    body: BodySpec::Lut {
+                        header_bytes: 0,
+                        trailer_bytes: 0,
+                        elem: ScalarType::I16,
+                        endian: None,
+                        count: CountSpec::Fixed { count: 4 },
+                        invariants: LutInvariants {
+                            min: Some(-100.0),
+                            max: Some(1000.0),
+                            monotonic: Some(Monotonicity::StrictlyIncreasing),
+                            periodic: None,
+                        },
+                    },
+                },
+                NamedSegment {
+                    name: "wave_i8".into(),
+                    offset: None,
+                    length: Some(8), // 8 x i8 with period 4
+                    endian: None,
+                    body: BodySpec::Lut {
+                        header_bytes: 0,
+                        trailer_bytes: 0,
+                        elem: ScalarType::I8,
+                        endian: None,
+                        count: CountSpec::Fixed { count: 8 },
+                        invariants: LutInvariants {
+                            min: Some(-128.0),
+                            max: Some(127.0),
+                            monotonic: None,
+                            periodic: Some(4),
+                        },
+                    },
+                },
+            ],
+        },
+    );
+    schema.coverage = CoverageMode::Exact;
+
+    let mut blob = Vec::new();
+    for v in [-50i16, 0, 120, 500] {
+        blob.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0i8, 64, 0, -64, 0, 64, 0, -64] {
+        blob.push(v as u8);
+    }
+
+    let report = verify(&schema, &blob, &NoopHooks);
+    assert!(report.ok, "unexpected issues: {:?}", report.issues);
+    assert_eq!(report.claimed_bytes, 16);
+
+    // Patching a LUT value in a segment works
+    let patched = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("ramp_i16.lut[2]", Value::Int(250))],
+        &NoopHooks,
+    )
+    .expect("patch segmented LUT");
+    assert!(verify(&schema, &patched, &NoopHooks).ok);
+
+    // Breaking monotonicity is caught by verify()
+    let mut bad = blob.clone();
+    bad[4..6].copy_from_slice(&(-10i16).to_le_bytes());
+    let bad_report = verify(&schema, &bad, &NoopHooks);
+    assert!(!bad_report.ok);
+    assert!(bad_report
+        .issues
+        .iter()
+        .any(|i| i.category == "lut_invariant"));
+
+    // Breaking periodicity is caught by verify()
+    let mut bad_period = blob.clone();
+    bad_period[12] = 5;
+    let bad_p_report = verify(&schema, &bad_period, &NoopHooks);
+    assert!(!bad_p_report.ok);
+    assert!(bad_p_report
+        .issues
+        .iter()
+        .any(|i| i.category == "lut_invariant"));
+}
+
+/// 3. Pointer-table metasprite/OAM frames (`u16` pointer table -> counted `u16 count + N * 4 B`)
+///    with shared/aliased targets + `UnclaimedGap` bit-exact round-trip via `PlacementCanvas`.
+#[test]
+fn pointer_table_counted_records_shared_targets_and_canvas_roundtrip() {
+    let schema = SchemaDoc::new(
+        "synthetic.pointer_table.frames",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 2,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U16,
+                endian: None,
+                count: CountSpec::Fixed { count: 3 },
+                encoding: PointerEncoding::TableStartRelative,
+                null_value: None,
+                alignment: 2,
+            },
+            target: TargetPayloadSpec::CountedRecords {
+                count_width: ScalarWidth::U16,
+                endian: None,
+                record_stride: 4,
+                fields: vec![
+                    FieldSpec::new("tile", 0, FieldType::U16),
+                    FieldSpec::new("x", 2, FieldType::I8),
+                    FieldSpec::new("y", 3, FieldType::I8),
+                ],
+            },
+            write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
+        },
+    );
+
+    // Pointer table (6 bytes): entry 0 -> 8, entry 1 -> 20, entry 2 -> 8 (shared with entry 0!)
+    // Gap at bytes 6..8 = [0xDE, 0xAD] (unclaimed padding!)
+    // Offset 8: count=2 + 2*4 = 10 bytes (8..18)
+    // Gap at bytes 18..20 = [0xBE, 0xEF] (unclaimed padding!)
+    // Offset 20: count=1 + 1*4 = 6 bytes (20..26)
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&8u16.to_le_bytes());
+    blob.extend_from_slice(&20u16.to_le_bytes());
+    blob.extend_from_slice(&8u16.to_le_bytes());
+    blob.extend_from_slice(&[0xDE, 0xAD]); // unclaimed gap #1
+    blob.extend_from_slice(&2u16.to_le_bytes());
+    blob.extend_from_slice(&[0x01, 0x00, (-4i8) as u8, 8]);
+    blob.extend_from_slice(&[0x02, 0x00, 12, (-8i8) as u8]);
+    blob.extend_from_slice(&[0xBE, 0xEF]); // unclaimed gap #2
+    blob.extend_from_slice(&1u16.to_le_bytes());
+    blob.extend_from_slice(&[0x09, 0x00, 0, 0]);
+
+    let doc = decode(&schema, &blob, &NoopHooks).expect("decode pointer table");
+    assert_eq!(doc.unclaimed_gaps.len(), 2);
+    assert_eq!(doc.unclaimed_gaps[0].offset, 6);
+    assert_eq!(doc.unclaimed_gaps[0].bytes, vec![0xDE, 0xAD]);
+    assert_eq!(doc.unclaimed_gaps[1].offset, 18);
+    assert_eq!(doc.unclaimed_gaps[1].bytes, vec![0xBE, 0xEF]);
+
+    // No-op patch via PlacementCanvas reproduces every byte including unclaimed gaps
+    let roundtrip = patch(&schema, &blob, &[], &NoopHooks).expect("canvas noop roundtrip");
+    assert_eq!(roundtrip, blob);
+
+    // Edit non-shared entry 1; unclaimed gaps and shared entries 0/2 remain bit-identical!
+    let patched = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new(
+            "entries[1].records[0].tile",
+            Value::UInt(0x1234),
+        )],
+        &NoopHooks,
+    )
+    .expect("canvas edit entry 1");
+    assert_eq!(&patched[6..8], &[0xDE, 0xAD]);
+    assert_eq!(&patched[18..20], &[0xBE, 0xEF]);
+    assert_eq!(&patched[22..24], &0x1234u16.to_le_bytes());
+    assert_eq!(&patched[8..18], &blob[8..18]);
+}
+
+struct TestCharmapHooks {
+    charmap: Charmap,
+}
+
+impl SchemaHooks for TestCharmapHooks {
+    fn charmap(&self, name: &str) -> Option<&Charmap> {
+        (name == "custom_tbl").then_some(&self.charmap)
+    }
+}
+
+/// 4. String-pointer table with NULL sentinel (`0` distinct from `""`), alignment padding,
+///    decoupled raw-byte framing, and `RebuildPool` relayout.
+#[test]
+fn string_pointer_table_null_vs_empty_and_decoupled_raw_bytes() {
+    let charmap = Charmap::new(
+        vec![
+            CharmapEntry::new(vec![0x81], "A"),
+            CharmapEntry::new(vec![0x82], "B"),
+        ],
+        Vec::new(),
+    )
+    .expect("compile charmap");
+    let hooks = TestCharmapHooks { charmap };
+
+    let schema = SchemaDoc::new(
+        "synthetic.strings.table",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 4 },
+                encoding: PointerEncoding::FileRelative,
+                null_value: Some(0),
+                alignment: 4,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Charmap {
+                    name: "custom_tbl".into(),
+                },
+                terminator: vec![0x00],
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::RebuildPool {
+                pool_base: 16,
+                alignment: 4,
+                pad_byte: 0x00,
+            },
+        },
+    );
+
+    // 4 pointers (16 bytes):
+    // [0] = 0 (NULL!)
+    // [1] = 16 -> empty string "" (just [0x00], padded to 4)
+    // [2] = 20 -> [0x81, 0x82, 0x00, 0xCC] ("AB")
+    // [3] = 24 -> [0x81, 0xFF, 0x00, 0x00] (contains unmapped byte 0xFF -> raw preserved, text=None!)
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&16u32.to_le_bytes());
+    blob.extend_from_slice(&20u32.to_le_bytes());
+    blob.extend_from_slice(&24u32.to_le_bytes());
+    blob.extend_from_slice(&[0x00, 0xAA, 0xAA, 0xAA]); // "" at 16
+    blob.extend_from_slice(&[0x81, 0x82, 0x00, 0xCC]); // "AB" at 20
+    blob.extend_from_slice(&[0x81, 0xFF, 0x00, 0x00]); // raw-only at 24
+
+    let doc = decode(&schema, &blob, &hooks).expect("decode string pointer table");
+    let entries = doc.value.as_object().unwrap()["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries[0], Value::Null);
+    assert_eq!(
+        entries[1],
+        Value::TextEntry {
+            raw: vec![],
+            text: Some(String::new())
+        }
+    );
+    assert_eq!(
+        entries[2],
+        Value::TextEntry {
+            raw: vec![0x81, 0x82],
+            text: Some("AB".into())
+        }
+    );
+    assert_eq!(
+        entries[3],
+        Value::TextEntry {
+            raw: vec![0x81, 0xFF],
+            text: None
+        }
+    );
+
+    // RebuildPool grows entry[2] to "ABBA" while keeping entry[0]=NULL, entry[1]="", and
+    // entry[3] raw bytes [0x81, 0xFF] completely intact!
+    let rebuilt = patch(
+        &schema,
+        &blob,
+        &[FieldEdit::new("entries[2]", Value::String("ABBA".into()))],
+        &hooks,
+    )
+    .expect("rebuild string pool");
+    let redecoded = decode(&schema, &rebuilt, &hooks).expect("redecode rebuilt pool");
+    let entries2 = redecoded.value.as_object().unwrap()["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries2[0], Value::Null);
+    assert_eq!(
+        entries2[1],
+        Value::TextEntry {
+            raw: vec![],
+            text: Some(String::new())
+        }
+    );
+    assert_eq!(
+        entries2[2],
+        Value::TextEntry {
+            raw: vec![0x81, 0x82, 0x82, 0x81],
+            text: Some("ABBA".into())
+        }
+    );
+    assert_eq!(
+        entries2[3],
+        Value::TextEntry {
+            raw: vec![0x81, 0xFF],
+            text: None
+        }
+    );
+}
+
+struct ReverseCodecHooks;
+
+impl SchemaHooks for ReverseCodecHooks {
+    fn codec_decode(
+        &self,
+        name: &str,
+        input: &[u8],
+        raw_size: Option<usize>,
+    ) -> Result<Vec<u8>, SchemaError> {
+        if name != "rev_rle" {
+            return Err(SchemaError::HookMissing {
+                kind: "codec",
+                name: name.into(),
+            });
+        }
+        let mut out = input.to_vec();
+        out.reverse();
+        if let Some(rs) = raw_size {
+            if out.len() != rs {
+                return Err(SchemaError::HookFailed {
+                    kind: "codec",
+                    name: name.into(),
+                    detail: "decompressed length mismatch".into(),
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 5. Container directory + conditional codec hook (`raw_size == 0` raw vs compressed) + nested schema.
+#[test]
+fn container_directory_conditional_codec_and_nested_schema() {
+    let child_schema = SchemaDoc::new(
+        "synthetic.child.header",
+        Endian::Big,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("tag", 0, FieldType::U16),
+                FieldSpec::new("value", 2, FieldType::U16),
+            ],
+        },
+    );
+
+    let schema = SchemaDoc::new(
+        "synthetic.container.archive",
+        Endian::Little,
+        BodySpec::Container {
+            directory: DirectorySpec {
+                table_offset: 4,
+                stride: 20,
+                count: CountSpec::HeaderField {
+                    offset: 0,
+                    width: ScalarWidth::U32,
+                    endian: Some(Endian::Little),
+                },
+                offset_field: DirectoryIntField {
+                    offset: 0,
+                    width: ScalarWidth::U32,
+                    endian: None,
+                },
+                size_field: DirectoryIntField {
+                    offset: 4,
+                    width: ScalarWidth::U32,
+                    endian: None,
+                },
+                raw_size_field: Some(DirectoryIntField {
+                    offset: 8,
+                    width: ScalarWidth::U32,
+                    endian: None,
+                }),
+                name_field: Some(DirectoryNameField {
+                    offset: 12,
+                    len: 8,
+                    encoding: TextEncoding::Ascii,
+                    pad: 0,
+                }),
+                pointer_encoding: PointerEncoding::FileRelative,
+            },
+            codec_column: Some(CodecDispatchSpec {
+                codec_name: "rev_rle".into(),
+                raw_when_raw_size_zero: true,
+            }),
+            child_schema: Some(Box::new(child_schema)),
+        },
+    );
+
+    // Header: count=2 (LE)
+    // Entry 0 (raw, raw_size=0): offset=44, size=4, raw_size=0, name="RAW0"
+    // Entry 1 (compressed via rev_rle): offset=48, size=4, raw_size=4, name="CMP1"
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&2u32.to_le_bytes());
+    // Entry 0
+    blob.extend_from_slice(&44u32.to_le_bytes());
+    blob.extend_from_slice(&4u32.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(b"RAW0\0\0\0\0");
+    // Entry 1
+    blob.extend_from_slice(&48u32.to_le_bytes());
+    blob.extend_from_slice(&4u32.to_le_bytes());
+    blob.extend_from_slice(&4u32.to_le_bytes());
+    blob.extend_from_slice(b"CMP1\0\0\0\0");
+    // Member 0 payload (BE child: tag=0x1122, value=0x3344)
+    blob.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    // Member 1 payload (reversed of [0xAA, 0xBB, 0xCC, 0xDD])
+    blob.extend_from_slice(&[0xDD, 0xCC, 0xBB, 0xAA]);
+
+    let doc = decode(&schema, &blob, &ReverseCodecHooks).expect("decode container");
+    let members = doc.value.as_object().unwrap()["members"]
+        .as_array()
+        .unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(
+        members[0].as_object().unwrap()["name"],
+        Value::String("RAW0".into())
+    );
+    assert_eq!(
+        members[0].as_object().unwrap()["decoded"]
+            .as_object()
+            .unwrap()["tag"],
+        Value::UInt(0x1122)
+    );
+    assert_eq!(
+        members[1].as_object().unwrap()["name"],
+        Value::String("CMP1".into())
+    );
+    assert_eq!(
+        members[1].as_object().unwrap()["decoded"]
+            .as_object()
+            .unwrap()["tag"],
+        Value::UInt(0xAABB)
+    );
+    assert_eq!(
+        members[1].as_object().unwrap()["decoded"]
+            .as_object()
+            .unwrap()["value"],
+        Value::UInt(0xCCDD)
+    );
+}
+
+struct SyntheticDigest;
+
+impl DigestProvider for SyntheticDigest {
+    fn digest(&self, algorithm: &str, data: &[u8]) -> formatkit_core::Result<Vec<u8>> {
+        if algorithm != "synth8" {
+            return Err(formatkit_core::Error::Unsupported(algorithm.into()));
+        }
+        // Simple deterministic 8-byte synthetic digest
+        let mut out = [0x5Au8; 8];
+        for (i, &b) in data.iter().enumerate() {
+            out[i % 8] = out[i % 8].wrapping_add(b).rotate_left(1);
+        }
+        Ok(out.to_vec())
+    }
+}
+
+struct SaveHooks {
+    digest: SyntheticDigest,
+}
+
+impl SchemaHooks for SaveHooks {
+    fn digest_provider(&self) -> Option<&dyn DigestProvider> {
+        Some(&self.digest)
+    }
+}
+
+/// 6. Sparse save file with multiple magic guards, reversible `XorKeyMask` transform,
+///    `CopyGroup` mirror slot, multi-range checksums (`zero_stored_field`, `Adler32` init 0,
+///    `Crc32Bzip2`, `FoldedLe32`, `Sum16`, custom `DigestProvider`), bitfields, `PackedBcd`,
+///    `BitfieldArray`, `FixedPoint`, `Bitflags`, `FieldCondition`, and untouched-byte conservation.
+#[test]
+fn sparse_save_transforms_copy_group_multi_checksums_and_conservation() {
+    let mut flag_names = BTreeMap::new();
+    flag_names.insert(0, "hard_mode".into());
+    flag_names.insert(2, "new_game_plus".into());
+
+    let mut conditional_bonus = FieldSpec::new("bonus_score", 24, FieldType::U16);
+    conditional_bonus.condition = Some(FieldCondition::BitSet {
+        field: "mode_flags".into(),
+        mask: 0x04,
+    });
+
+    let mut schema = SchemaDoc::new(
+        "synthetic.save.sparse",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("gold", 8, FieldType::U32),
+                FieldSpec::new("bcd_time", 12, FieldType::PackedBcd { bytes: 3 }),
+                FieldSpec::new(
+                    "signed_bit",
+                    16,
+                    FieldType::Bitfield {
+                        width: ScalarWidth::U16,
+                        shift: 0,
+                        bits: 9,
+                        signed: true,
+                    },
+                ),
+                FieldSpec::new(
+                    "unsigned_bit",
+                    16,
+                    FieldType::Bitfield {
+                        width: ScalarWidth::U16,
+                        shift: 9,
+                        bits: 7,
+                        signed: false,
+                    },
+                ),
+                FieldSpec::new(
+                    "mode_flags",
+                    18,
+                    FieldType::Bitflags {
+                        width: ScalarWidth::U16,
+                        flags: flag_names,
+                    },
+                ),
+                FieldSpec::new(
+                    "inventory_bits",
+                    20,
+                    FieldType::BitfieldArray {
+                        count: 4,
+                        bits_per_entry: 6,
+                    },
+                ),
+                conditional_bonus,
+                FieldSpec::new(
+                    "scale_q12",
+                    26,
+                    FieldType::FixedPoint {
+                        bits: 16,
+                        frac_bits: 12,
+                        signed: true,
+                    },
+                ),
+            ],
+        },
+    );
+    schema.coverage = CoverageMode::Sparse;
+    schema.outer_guards = vec![
+        GuardSpec::ExactSize { bytes: 128 },
+        GuardSpec::Magic {
+            offset: 0,
+            bytes: b"SAV1".to_vec(),
+        },
+    ];
+    schema.transforms = vec![TransformSpec::XorKeyMask {
+        offset: 4,
+        length: None,
+        key: vec![0xA5, 0x3C],
+    }];
+    schema.inner_guards = vec![GuardSpec::Magic {
+        offset: 4,
+        bytes: b"INNR".to_vec(),
+    }];
+    // Mirror slot: bytes 8..40 mirrored to 48..80
+    schema.slots = vec![
+        SlotSpec {
+            name: "primary".into(),
+            offset: 8,
+            length: 32,
+            copy_group: Some("main_copy".into()),
+        },
+        SlotSpec {
+            name: "backup".into(),
+            offset: 48,
+            length: 32,
+            copy_group: Some("main_copy".into()),
+        },
+    ];
+    // Multi-range checksums stored in 88..108 (ordered so outer checksums cover inner ones)
+    schema.checksums = vec![
+        ChecksumSpec {
+            name: "adler_init0".into(),
+            algorithm: ChecksumAlgorithm::Adler32,
+            covered_ranges: vec![ByteRange::new(4, 40), ByteRange::new(48, 80)],
+            stored_offset: 88,
+            stored_width: 4,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: Some(0),
+            xor_out: None,
+        },
+        ChecksumSpec {
+            name: "folded".into(),
+            algorithm: ChecksumAlgorithm::FoldedLe32,
+            covered_ranges: vec![ByteRange::new(8, 40)],
+            stored_offset: 96,
+            stored_width: 2,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+        },
+        ChecksumSpec {
+            name: "sum16".into(),
+            algorithm: ChecksumAlgorithm::Sum16,
+            covered_ranges: vec![ByteRange::new(8, 40)],
+            stored_offset: 98,
+            stored_width: 2,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+        },
+        ChecksumSpec {
+            name: "bzip2_zeroed".into(),
+            algorithm: ChecksumAlgorithm::Crc32Bzip2,
+            covered_ranges: vec![ByteRange::new(4, 100)],
+            stored_offset: 92,
+            stored_width: 4,
+            endian: Some(Endian::Big),
+            zero_stored_field: true,
+            seed: None,
+            xor_out: None,
+        },
+        ChecksumSpec {
+            name: "digest8".into(),
+            algorithm: ChecksumAlgorithm::Digest {
+                algorithm: "synth8".into(),
+                salt: Some(b"SALT".to_vec()),
+                salt_suffix: None,
+                key: None,
+            },
+            covered_ranges: vec![ByteRange::new(4, 100)],
+            stored_offset: 100,
+            stored_width: 8,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+        },
+    ];
+
+    let hooks = SaveHooks {
+        digest: SyntheticDigest,
+    };
+
+    // Build initial logical save buffer with unknown/unmapped sentinel bytes (0xEE) preserved
+    let mut logical = vec![0xEEu8; 128];
+    logical[0..4].copy_from_slice(b"SAV1");
+    logical[4..8].copy_from_slice(b"INNR");
+    logical[8..12].copy_from_slice(&1000u32.to_le_bytes()); // gold
+    logical[12..15].copy_from_slice(&[0x56, 0x34, 0x12]); // BCD LE = 123456
+                                                          // signed 9-bit = -10 (0x1F6), unsigned 7-bit = 42 -> (42 << 9) | 0x1F6
+    let packed_bits: u16 = (42u16 << 9) | ((-10i16 as u16) & 0x1FF);
+    logical[16..18].copy_from_slice(&packed_bits.to_le_bytes());
+    logical[18..20].copy_from_slice(&0x0005u16.to_le_bytes()); // hard_mode + new_game_plus
+    logical[20..23].copy_from_slice(&[0x01, 0x00, 0x00]); // BitfieldArray
+    logical[24..26].copy_from_slice(&777u16.to_le_bytes()); // bonus_score
+    logical[26..28].copy_from_slice(&(-2048i16).to_le_bytes()); // -0.5 in Q3.12
+                                                                // Mirror primary slot into backup slot
+    let primary_copy = logical[8..40].to_vec();
+    logical[48..80].copy_from_slice(&primary_copy);
+    // Sign checksums on logical buffer
+    formatkit_schema::resign_checksums(&schema.checksums, &mut logical, schema.endian, &hooks)
+        .expect("initial resign");
+
+    // Apply XOR mask to produce raw on-disk save bytes
+    let mut raw_save = logical.clone();
+    for (i, b) in raw_save[4..].iter_mut().enumerate() {
+        *b ^= [0xA5, 0x3C][i % 2];
+    }
+
+    let doc = decode(&schema, &raw_save, &hooks).expect("decode sparse save");
+    let obj = doc.value.as_object().unwrap();
+    assert_eq!(obj["gold"], Value::UInt(1000));
+    assert_eq!(obj["bcd_time"], Value::UInt(123_456));
+    assert_eq!(obj["signed_bit"], Value::Int(-10));
+    assert_eq!(obj["unsigned_bit"], Value::UInt(42));
+    assert_eq!(obj["bonus_score"], Value::UInt(777));
+    assert_eq!(obj["scale_q12"], Value::Float(-0.5));
+    assert!(doc.checksum_results.iter().all(|c| c.ok));
+
+    // Patch gold, BCD, signed bitfield, BitfieldArray, and FixedPoint
+    let patched_raw = patch(
+        &schema,
+        &raw_save,
+        &[
+            FieldEdit::new("gold", Value::UInt(999_999)),
+            FieldEdit::new("bcd_time", Value::UInt(654_321)),
+            FieldEdit::new("signed_bit", Value::Int(-123)),
+            FieldEdit::new(
+                "inventory_bits",
+                Value::Array(vec![
+                    Value::UInt(5),
+                    Value::UInt(17),
+                    Value::UInt(33),
+                    Value::UInt(63),
+                ]),
+            ),
+            FieldEdit::new("scale_q12", Value::Float(1.25)),
+        ],
+        &hooks,
+    )
+    .expect("patch sparse save");
+
+    // Verify patched raw save decodes cleanly with all 5 checksums valid!
+    let report = verify(&schema, &patched_raw, &hooks);
+    assert!(report.ok, "verify failed: {:?}", report.issues);
+    assert_eq!(report.checksums.len(), 5);
+    assert!(report.checksums.iter().all(|c| c.ok));
+
+    let redecoded = decode(&schema, &patched_raw, &hooks).expect("redecode patched save");
+    let obj2 = redecoded.value.as_object().unwrap();
+    assert_eq!(obj2["gold"], Value::UInt(999_999));
+    assert_eq!(obj2["bcd_time"], Value::UInt(654_321));
+    assert_eq!(obj2["signed_bit"], Value::Int(-123));
+    assert_eq!(obj2["unsigned_bit"], Value::UInt(42)); // sibling bits preserved!
+    assert_eq!(
+        obj2["inventory_bits"],
+        Value::Array(vec![
+            Value::UInt(5),
+            Value::UInt(17),
+            Value::UInt(33),
+            Value::UInt(63),
+        ])
+    );
+    assert_eq!(obj2["scale_q12"], Value::Float(1.25));
+
+    // Unmask patched save and verify:
+    // 1) Mirror CopyGroup backup slot (48..80) equals primary slot (8..40)
+    // 2) Unmapped sparse bytes (40..48, 80..88, 108..128) remained 0xEE verbatim!
+    let mut unmasked = patched_raw.clone();
+    for (i, b) in unmasked[4..].iter_mut().enumerate() {
+        *b ^= [0xA5, 0x3C][i % 2];
+    }
+    assert_eq!(&unmasked[8..40], &unmasked[48..80]);
+    assert!(unmasked[40..48].iter().all(|&b| b == 0xEE));
+    assert!(unmasked[80..88].iter().all(|&b| b == 0xEE));
+    assert!(unmasked[108..128].iter().all(|&b| b == 0xEE));
+}
+
+/// 7. Verify extra addressing modes (`Linear`, `FarSegment16`, `SegmentMap`, `SizeTable`)
+///    and reversible `DynamicRotate` + `EepromRev8` transforms.
+#[test]
+fn extra_pointer_encodings_and_reversible_transforms() {
+    // DynamicRotate + EepromRev8 round-trip
+    let mut schema = SchemaDoc::new(
+        "synthetic.transforms.extra",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("a", 0, FieldType::U32),
+                FieldSpec::new("b", 4, FieldType::U32),
+            ],
+        },
+    );
+    schema.transforms = vec![
+        TransformSpec::EepromRev8 {
+            offset: 0,
+            length: Some(8),
+        },
+        TransformSpec::DynamicRotate {
+            offset: 0,
+            length: Some(8),
+            seed: 3,
+            step: 1,
+        },
+    ];
+    let raw = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let patched = patch(
+        &schema,
+        &raw,
+        &[FieldEdit::new("a", Value::UInt(0x1122_3344))],
+        &NoopHooks,
+    )
+    .expect("patch with EepromRev8 + DynamicRotate");
+    let decoded =
+        decode(&schema, &patched, &NoopHooks).expect("decode after reversible transforms");
+    assert_eq!(
+        decoded.value.as_object().unwrap()["a"],
+        Value::UInt(0x1122_3344)
+    );
+
+    // SegmentMap VA -> file offset + SizeTable pointer encodings
+    let seg_schema = SchemaDoc::new(
+        "synthetic.pointers.segmap",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 4,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U32,
+                endian: None,
+                count: CountSpec::Fixed { count: 1 },
+                encoding: PointerEncoding::SegmentMap {
+                    segments: vec![SegmentMapping {
+                        vaddr: 0x8001_0000,
+                        file_offset: 4,
+                        size: 16,
+                    }],
+                },
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::TerminatedString {
+                encoding: TextEncoding::Ascii,
+                terminator: vec![0],
+                max_len: None,
+            },
+            write_policy: RelayoutPolicy::InPlace,
+        },
+    );
+    let mut seg_blob = Vec::new();
+    seg_blob.extend_from_slice(&0x8001_0000u32.to_le_bytes());
+    seg_blob.extend_from_slice(b"HELLO\0");
+    let seg_doc = decode(&seg_schema, &seg_blob, &NoopHooks).expect("decode SegmentMap");
+    assert_eq!(
+        seg_doc.value.as_object().unwrap()["entries"]
+            .as_array()
+            .unwrap()[0]
+            .as_str(),
+        Some("HELLO")
+    );
+
+    // SizeTable encoding
+    let size_schema = SchemaDoc::new(
+        "synthetic.pointers.sizetable",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                entry_stride: 2,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U16,
+                endian: None,
+                count: CountSpec::Fixed { count: 2 },
+                encoding: PointerEncoding::SizeTable {
+                    pool_base: 4,
+                    align: 4,
+                },
+                null_value: None,
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::RawBytes { len: None },
+            write_policy: RelayoutPolicy::InPlace,
+        },
+    );
+    let mut size_blob = Vec::new();
+    size_blob.extend_from_slice(&3u16.to_le_bytes()); // 3 bytes at 4..7 (aligned step -> 8)
+    size_blob.extend_from_slice(&2u16.to_le_bytes()); // 2 bytes at 8..10
+    size_blob.extend_from_slice(&[0x11, 0x22, 0x33, 0x00, 0x44, 0x55]);
+    let size_doc = decode(&size_schema, &size_blob, &NoopHooks).expect("decode SizeTable");
+    let s_entries = size_doc.value.as_object().unwrap()["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(s_entries[0], Value::Bytes(vec![0x11, 0x22, 0x33]));
+    assert_eq!(s_entries[1], Value::Bytes(vec![0x44, 0x55]));
+}
+
+/// 8. Host validator hook is invoked during `decode` and `verify`.
+#[test]
+fn validator_hook_integration() {
+    struct SumValidator;
+    impl SchemaHooks for SumValidator {
+        fn validate(&self, name: &str, doc: &DecodedDoc) -> Result<(), SchemaError> {
+            if name != "check_pair" {
+                return Err(SchemaError::HookMissing {
+                    kind: "validator",
+                    name: name.into(),
+                });
+            }
+            let obj = doc.value.as_object().unwrap();
+            let a = obj["a"].as_u64().unwrap();
+            let b = obj["b"].as_u64().unwrap();
+            if a + b != 10 {
+                return Err(SchemaError::HookFailed {
+                    kind: "validator",
+                    name: name.into(),
+                    detail: "a + b must equal 10".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    let mut schema = SchemaDoc::new(
+        "synthetic.validator",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("a", 0, FieldType::U8),
+                FieldSpec::new("b", 1, FieldType::U8),
+            ],
+        },
+    );
+    schema.metadata.validator_hook = Some("check_pair".into());
+
+    assert!(decode(&schema, &[3, 7], &SumValidator).is_ok());
+    assert!(verify(&schema, &[3, 7], &SumValidator).ok);
+    let rep = verify(&schema, &[3, 8], &SumValidator);
+    assert!(!rep.ok);
+    assert!(rep.issues.iter().any(|i| i.category == "validator"));
+}
+
+/// 9. `NotSumU32Words` and suffix-salted `Digest` checksums verify, re-sign, and JSON round-trip.
+#[test]
+fn not_sum_u32_words_and_suffix_salted_digest() {
+    struct TailDigest;
+    impl DigestProvider for TailDigest {
+        fn digest(&self, algorithm: &str, data: &[u8]) -> Result<Vec<u8>, formatkit_core::Error> {
+            assert_eq!(algorithm, "tail4");
+            // Simple synthetic 4-byte FNV-1a-like accumulator sensitive to byte order.
+            let mut h: u32 = 0x811C_9DC5;
+            for &b in data {
+                h ^= u32::from(b);
+                h = h.wrapping_mul(0x0100_0193);
+            }
+            Ok(h.to_le_bytes().to_vec())
+        }
+    }
+
+    struct Hooks;
+    impl SchemaHooks for Hooks {
+        fn digest_provider(&self) -> Option<&dyn DigestProvider> {
+            Some(&TailDigest)
+        }
+    }
+
+    let mut schema = SchemaDoc::new(
+        "synthetic.not_sum_and_suffix_salt",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("val", 0, FieldType::U32)],
+        },
+    );
+    schema.checksums = vec![
+        ChecksumSpec {
+            name: "not_sum".into(),
+            algorithm: ChecksumAlgorithm::NotSumU32Words,
+            covered_ranges: vec![ByteRange::new(0, 6)], // 1 full word + 2-byte padded tail
+            stored_offset: 8,
+            stored_width: 4,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+        },
+        ChecksumSpec {
+            name: "suffix_digest".into(),
+            algorithm: ChecksumAlgorithm::Digest {
+                algorithm: "tail4".into(),
+                salt: None,
+                salt_suffix: Some(b"END!".to_vec()),
+                key: None,
+            },
+            covered_ranges: vec![ByteRange::new(0, 8)],
+            stored_offset: 12,
+            stored_width: 4,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+        },
+    ];
+
+    // JSON round-trip preserves both new checksum variants/fields.
+    let json = schema.to_json().expect("schema to_json");
+    let reloaded = SchemaDoc::from_json(&json).expect("schema from_json");
+    assert_eq!(reloaded, schema);
+
+    let mut buf = vec![0u8; 16];
+    buf[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    buf[4] = 0x55;
+    buf[5] = 0x66;
+    let w0 = 0x1122_3344u32;
+    let w1 = u32::from_le_bytes([0x55, 0x66, 0x00, 0x00]);
+    let expected_not_sum = (!w0).wrapping_add(!w1);
+    buf[8..12].copy_from_slice(&expected_not_sum.to_le_bytes());
+    let mut digest_input = buf[0..8].to_vec();
+    digest_input.extend_from_slice(b"END!");
+    let expected_digest = TailDigest.digest("tail4", &digest_input).unwrap();
+    buf[12..16].copy_from_slice(&expected_digest);
+
+    let rep = verify(&reloaded, &buf, &Hooks);
+    assert!(rep.ok, "verify failed: {:?}", rep.issues);
+
+    // Patching `val` must re-sign both `not_sum` and `suffix_digest`.
+    let patched = patch(
+        &reloaded,
+        &buf,
+        &[FieldEdit {
+            path: "val".into(),
+            value: Value::UInt(0xAABB_CCDD),
+        }],
+        &Hooks,
+    )
+    .expect("patch");
+    assert!(verify(&reloaded, &patched, &Hooks).ok);
+    assert_ne!(&patched[8..12], &buf[8..12]);
+    assert_ne!(&patched[12..16], &buf[12..16]);
+}

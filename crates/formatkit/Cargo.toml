@@ -26,6 +26,7 @@ std = [
     "formatkit-audio?/std",
     "formatkit-patch?/std",
     "formatkit-gltf?/std",
+    "formatkit-schema?/std",
 ]
 shift-jis = ["formatkit-core/shift-jis"]
 patch = ["dep:formatkit-patch"]
@@ -40,6 +41,8 @@ corpus = ["std", "dep:formatkit-corpus", "dep:formatkit-corpus-test"]
 archive = ["dep:formatkit-archive"]
 gltf = ["dep:formatkit-gltf"]
 gltf-png = ["gltf", "formatkit-gltf/png"]
+schema = ["dep:formatkit-schema"]
+schema-json = ["schema", "formatkit-schema/json"]
 
 [dependencies]
 formatkit-core = { workspace = true }
@@ -55,3 +58,4 @@ formatkit-corpus = { workspace = true, optional = true }
 formatkit-corpus-test = { workspace = true, optional = true }
 formatkit-patch = { workspace = true, optional = true }
 formatkit-gltf = { workspace = true, optional = true }
+formatkit-schema = { workspace = true, optional = true }

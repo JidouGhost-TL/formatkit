@@ -200,11 +200,12 @@ pub use bcd::{bcd_to_u8, u8_to_bcd};
 /// Incremental CRC-8, CRC-16, CRC-32, Adler-32, Fletcher, one's-complement, and configurable fold checksums.
 pub mod checksum;
 pub use checksum::{
-    adler32, compute_with_segments_and_exclusions, compute_with_zeroed_range, crc32_iso_hdlc,
-    crc32_mpeg2, feed_masked_segments, fletcher16, fletcher32, ones_complement_16,
-    rfc1071_checksum, sum_bytes_u16, xor_bytes, Adler32, Crc16, Crc16Params, Crc32, Crc32IsoHdlc,
-    Crc32Mpeg2, Crc32Params, Crc8, Crc8Params, Fletcher16, Fletcher32, FoldChecksum, FoldOp,
-    FoldTailPolicy, FoldUnit, MaskMode, OnesComplement16,
+    adler32, adler32_with_init, compute_with_segments_and_exclusions, compute_with_zeroed_range,
+    crc32_iso_hdlc, crc32_mpeg2, feed_masked_segments, fletcher16, fletcher32, folded_le32,
+    ones_complement_16, rfc1071_checksum, sum_bytes_u16, xor_bytes, Adler32, Crc16, Crc16Params,
+    Crc32, Crc32IsoHdlc, Crc32Mpeg2, Crc32Params, Crc8, Crc8Params, DigestProvider, Fletcher16,
+    Fletcher32, FoldChecksum, FoldOp, FoldTailPolicy, FoldUnit, FoldedLe32, MaskMode,
+    OnesComplement16,
 };
 
 /// Scanner for contiguous aligned 32-bit pointer tables.

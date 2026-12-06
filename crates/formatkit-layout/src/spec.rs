@@ -250,6 +250,295 @@ impl IntFieldSpec {
         let merged = (existing & !field_mask) | ((value & self.bit_mask) << self.bit_shift);
         write_int_at(bytes, self.offset, self.width, self.endian, merged)
     }
+
+    fn signed_bit_width(self) -> Result<(u8, u64), LayoutError> {
+        self.validate()?;
+        if !self.is_masked() {
+            return Ok((self.width.bit_len(), self.width.max_value()));
+        }
+        let available_mask = self.width.max_value() >> self.bit_shift;
+        let effective_mask = self.bit_mask & available_mask;
+        let is_contiguous = effective_mask == u64::MAX || (effective_mask + 1).is_power_of_two();
+        if !is_contiguous {
+            return Err(LayoutError::InvalidSpec {
+                field: "bit_mask",
+                reason: "signed field requires a contiguous low bit mask",
+            });
+        }
+        Ok((effective_mask.count_ones() as u8, effective_mask))
+    }
+
+    /// Decode this integer field from `record` as a sign-extended two's-complement `i64`.
+    ///
+    /// Sign-extends from the effective bit width (`8`, `16`, `24`, `32`, or `64`
+    /// when unmasked, or the width of a contiguous low [`IntFieldSpec::bit_mask`]
+    /// when masked).
+    pub fn read_i64(&self, record: &[u8]) -> Result<i64, LayoutError> {
+        let (bits, _) = self.signed_bit_width()?;
+        let raw = self.read(record)?;
+        let shift = 64 - bits;
+        Ok(((raw << shift) as i64) >> shift)
+    }
+
+    /// Encode a signed `value` into `record` at this field's offset.
+    ///
+    /// Validates that `value` fits within the two's-complement signed range of
+    /// the effective bit width (for example `-128..=127` for `U8`,
+    /// `-8_388_608..=8_388_607` for `U24`, `i64::MIN..=i64::MAX` for `U64`)
+    /// before mutating `record`.
+    pub fn write_i64(&self, record: &mut [u8], value: i64) -> Result<(), LayoutError> {
+        let (bits, effective_mask) = self.signed_bit_width()?;
+        let (min, max) = if bits == 64 {
+            (i64::MIN, i64::MAX)
+        } else {
+            (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+        };
+        if value < min || value > max {
+            return Err(LayoutError::InvalidInput {
+                index: 0,
+                reason: "signed integer value out of range for field width",
+            });
+        }
+        let raw = (value as u64) & effective_mask;
+        self.write(record, raw)
+    }
+}
+
+/// Decode a multi-byte packed binary-coded decimal (BCD) integer in `endian` byte order.
+///
+/// Each byte encodes two decimal digits (`0..=9`): the high nibble is the tens
+/// digit and the low nibble is the ones digit. Under [`Endian::Big`], byte `0`
+/// is the most-significant digit pair; under [`Endian::Little`], byte `0` is
+/// the least-significant digit pair.
+///
+/// Rejects any nibble outside `0..=9` and rejects decoded values exceeding
+/// `u64::MAX`.
+pub fn decode_packed_bcd(bytes: &[u8], endian: Endian) -> Result<u64, LayoutError> {
+    let mut acc: u64 = 0;
+    match endian {
+        Endian::Big => {
+            for (index, &byte) in bytes.iter().enumerate() {
+                let pair = formatkit_core::bcd_to_u8(byte).ok_or(LayoutError::InvalidInput {
+                    index,
+                    reason: "invalid packed BCD digit",
+                })?;
+                acc = acc
+                    .checked_mul(100)
+                    .and_then(|v| v.checked_add(u64::from(pair)))
+                    .ok_or(LayoutError::Overflow { what: "packed_bcd" })?;
+            }
+        }
+        Endian::Little => {
+            for (index, &byte) in bytes.iter().enumerate().rev() {
+                let pair = formatkit_core::bcd_to_u8(byte).ok_or(LayoutError::InvalidInput {
+                    index,
+                    reason: "invalid packed BCD digit",
+                })?;
+                acc = acc
+                    .checked_mul(100)
+                    .and_then(|v| v.checked_add(u64::from(pair)))
+                    .ok_or(LayoutError::Overflow { what: "packed_bcd" })?;
+            }
+        }
+    }
+    Ok(acc)
+}
+
+/// Encode `value` into `out` as a multi-byte packed BCD integer in `endian` byte order.
+///
+/// Validates capacity before mutating `out`: if `value` requires more than
+/// `out.len() * 2` decimal digits, returns [`LayoutError::ValueOutOfRange`]
+/// without modifying `out`.
+pub fn encode_packed_bcd(value: u64, out: &mut [u8], endian: Endian) -> Result<(), LayoutError> {
+    if out.len() < 10 {
+        let max = if out.is_empty() {
+            0
+        } else {
+            10u64.pow((out.len() * 2) as u32) - 1
+        };
+        if value > max {
+            return Err(LayoutError::ValueOutOfRange { value, max });
+        }
+    }
+    let mut rem = value;
+    match endian {
+        Endian::Little => {
+            for slot in out.iter_mut() {
+                let pair = (rem % 100) as u8;
+                rem /= 100;
+                *slot = formatkit_core::u8_to_bcd(pair).expect("pair < 100");
+            }
+        }
+        Endian::Big => {
+            for slot in out.iter_mut().rev() {
+                let pair = (rem % 100) as u8;
+                rem /= 100;
+                *slot = formatkit_core::u8_to_bcd(pair).expect("pair < 100");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Declarative descriptor for a binary fixed-point scalar (`Q(bits - frac_bits).frac_bits`).
+///
+/// Supports 8-, 16-, 24-, 32-, and 64-bit signed or unsigned integer carriers
+/// scaled by `2^(-frac_bits)` (for example signed Q4.12 with `bits = 16, frac_bits = 12`,
+/// or signed Q1.19.12 with `bits = 32, frac_bits = 12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedPointSpec {
+    /// Total carrier bit width (`8`, `16`, `24`, `32`, or `64`).
+    pub bits: u8,
+    /// Number of fractional bits (`0..=bits`).
+    pub frac_bits: u8,
+    /// Whether the underlying carrier is two's-complement signed.
+    pub signed: bool,
+    /// Byte order of the encoded carrier.
+    pub endian: Endian,
+}
+
+impl FixedPointSpec {
+    /// Construct a new fixed-point scalar descriptor.
+    #[must_use]
+    pub const fn new(bits: u8, frac_bits: u8, signed: bool, endian: Endian) -> Self {
+        Self {
+            bits,
+            frac_bits,
+            signed,
+            endian,
+        }
+    }
+
+    /// Return the encoded byte length of this fixed-point carrier, or `None` if
+    /// [`Self::bits`] is not one of `8`, `16`, `24`, `32`, or `64`.
+    #[must_use]
+    pub const fn byte_len(self) -> Option<usize> {
+        match self.bits {
+            8 => Some(1),
+            16 => Some(2),
+            24 => Some(3),
+            32 => Some(4),
+            64 => Some(8),
+            _ => None,
+        }
+    }
+
+    fn width(self) -> Result<IntWidth, LayoutError> {
+        let width = match self.bits {
+            8 => IntWidth::U8,
+            16 => IntWidth::U16,
+            24 => IntWidth::U24,
+            32 => IntWidth::U32,
+            64 => IntWidth::U64,
+            _ => {
+                return Err(LayoutError::InvalidSpec {
+                    field: "bits",
+                    reason: "must be 8, 16, 24, 32, or 64",
+                });
+            }
+        };
+        if self.frac_bits > self.bits {
+            return Err(LayoutError::InvalidSpec {
+                field: "frac_bits",
+                reason: "must not exceed bits",
+            });
+        }
+        Ok(width)
+    }
+
+    #[inline]
+    fn scale_f64(self) -> f64 {
+        // Exact IEEE-754 power of two `2^frac_bits` for `0 <= frac_bits <= 64`.
+        f64::from_bits((1023u64 + u64::from(self.frac_bits)) << 52)
+    }
+
+    /// Decode a fixed-point scalar from the start of `bytes` as an `f64`.
+    pub fn decode_f64(&self, bytes: &[u8]) -> Result<f64, LayoutError> {
+        let width = self.width()?;
+        let field = IntFieldSpec::new(0, width, self.endian);
+        let scale = self.scale_f64();
+        if self.signed {
+            let raw = field.read_i64(bytes)?;
+            Ok((raw as f64) / scale)
+        } else {
+            let raw = field.read(bytes)?;
+            Ok((raw as f64) / scale)
+        }
+    }
+
+    /// Encode `value` into the start of `out` using nearest-integer rounding
+    /// (ties away from zero).
+    ///
+    /// Rejects non-finite values (`NaN`, `±inf`) and values whose rounded
+    /// representation falls outside the configured carrier range without
+    /// mutating `out`.
+    pub fn encode_f64(&self, value: f64, out: &mut [u8]) -> Result<(), LayoutError> {
+        let width = self.width()?;
+        if !value.is_finite() {
+            return Err(LayoutError::InvalidInput {
+                index: 0,
+                reason: "fixed-point value must be finite",
+            });
+        }
+        let scaled = value * self.scale_f64();
+        if !scaled.is_finite() {
+            return Err(LayoutError::InvalidInput {
+                index: 0,
+                reason: "scaled fixed-point value overflowed",
+            });
+        }
+        let rounded = round_ties_away_no_std(scaled);
+        let field = IntFieldSpec::new(0, width, self.endian);
+        if self.signed {
+            let in_range = if self.bits == 64 {
+                // `i64::MAX as f64` rounds up to `2^63` (`9223372036854775808.0`),
+                // so strictly `< 2^63` rejects values that cannot fit in `i64`.
+                ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&rounded)
+            } else {
+                let min = -(1i64 << (self.bits - 1));
+                let max = (1i64 << (self.bits - 1)) - 1;
+                ((min as f64)..=(max as f64)).contains(&rounded)
+            };
+            if !in_range {
+                return Err(LayoutError::InvalidInput {
+                    index: 0,
+                    reason: "fixed-point value out of signed carrier range",
+                });
+            }
+            field.write_i64(out, rounded as i64)
+        } else {
+            let in_range = if self.bits == 64 {
+                (0.0..18_446_744_073_709_551_616.0).contains(&rounded)
+            } else {
+                (0.0..=(width.max_value() as f64)).contains(&rounded)
+            };
+            if !in_range {
+                return Err(LayoutError::InvalidInput {
+                    index: 0,
+                    reason: "fixed-point value out of unsigned carrier range",
+                });
+            }
+            field.write(out, rounded as u64)
+        }
+    }
+}
+
+/// `no_std` equivalent of `f64::round` (nearest integer, ties away from zero).
+#[inline]
+fn round_ties_away_no_std(x: f64) -> f64 {
+    const TWO_POW_52: f64 = 4_503_599_627_370_496.0;
+    if !x.is_finite() || x >= TWO_POW_52 || x <= -TWO_POW_52 {
+        return x;
+    }
+    let trunc = (x as i64) as f64;
+    let frac = x - trunc;
+    if frac >= 0.5 {
+        trunc + 1.0
+    } else if frac <= -0.5 {
+        trunc - 1.0
+    } else {
+        trunc
+    }
 }
 
 /// Decode an unsigned integer of `width` and `endian` at `offset` in `bytes`.
@@ -1397,5 +1686,165 @@ mod tests {
             assert!(POLICY.pad_final_entry);
             assert!(POLICY.prefix_fill_byte == 0xCC);
         }
+    }
+
+    #[test]
+    fn int_field_spec_signed_read_and_write_all_widths_and_masked() {
+        let mut buf = [0u8; 16];
+
+        // U8 signed range: -128..=127
+        let s8 = IntFieldSpec::u8(0);
+        s8.write_i64(&mut buf, -128).unwrap();
+        assert_eq!(buf[0], 0x80);
+        assert_eq!(s8.read_i64(&buf).unwrap(), -128);
+        s8.write_i64(&mut buf, 127).unwrap();
+        assert_eq!(s8.read_i64(&buf).unwrap(), 127);
+        assert!(s8.write_i64(&mut buf, -129).is_err());
+        assert!(s8.write_i64(&mut buf, 128).is_err());
+
+        // U16 signed range: -32768..=32767
+        let s16 = IntFieldSpec::u16_be(1);
+        s16.write_i64(&mut buf, -1234).unwrap();
+        assert_eq!(s16.read_i64(&buf).unwrap(), -1234);
+        assert!(s16.write_i64(&mut buf, -32769).is_err());
+        assert!(s16.write_i64(&mut buf, 32768).is_err());
+
+        // U24 signed range: -8_388_608..=8_388_607
+        let s24_le = IntFieldSpec::u24_le(3);
+        s24_le.write_i64(&mut buf, -8_388_608).unwrap();
+        assert_eq!(&buf[3..6], &[0x00, 0x00, 0x80]);
+        assert_eq!(s24_le.read_i64(&buf).unwrap(), -8_388_608);
+        s24_le.write_i64(&mut buf, -1).unwrap();
+        assert_eq!(&buf[3..6], &[0xFF, 0xFF, 0xFF]);
+        assert_eq!(s24_le.read_i64(&buf).unwrap(), -1);
+        let s24_be = IntFieldSpec::u24_be(3);
+        s24_be.write_i64(&mut buf, 8_388_607).unwrap();
+        assert_eq!(&buf[3..6], &[0x7F, 0xFF, 0xFF]);
+        assert_eq!(s24_be.read_i64(&buf).unwrap(), 8_388_607);
+        assert!(s24_le.write_i64(&mut buf, -8_388_609).is_err());
+        assert!(s24_le.write_i64(&mut buf, 8_388_608).is_err());
+
+        // U32 signed range
+        let s32 = IntFieldSpec::u32_le(4);
+        s32.write_i64(&mut buf, i32::MIN as i64).unwrap();
+        assert_eq!(s32.read_i64(&buf).unwrap(), i32::MIN as i64);
+        assert!(s32.write_i64(&mut buf, i32::MIN as i64 - 1).is_err());
+        assert!(s32.write_i64(&mut buf, i32::MAX as i64 + 1).is_err());
+
+        // U64 signed range
+        let s64 = IntFieldSpec::u64_be(8);
+        s64.write_i64(&mut buf, i64::MIN).unwrap();
+        assert_eq!(s64.read_i64(&buf).unwrap(), i64::MIN);
+        s64.write_i64(&mut buf, i64::MAX).unwrap();
+        assert_eq!(s64.read_i64(&buf).unwrap(), i64::MAX);
+
+        // Masked 12-bit signed field preserves unmasked bits
+        let mut word = 0xA000_000Fu32.to_le_bytes();
+        let s12 = IntFieldSpec::u32_le(0).masked(4, 0x0FFF);
+        s12.write_i64(&mut word, -2048).unwrap();
+        assert_eq!(u32::from_le_bytes(word), 0xA000_800F);
+        assert_eq!(s12.read_i64(&word).unwrap(), -2048);
+        assert!(s12.write_i64(&mut word, -2049).is_err());
+        assert!(s12.write_i64(&mut word, 2048).is_err());
+    }
+
+    #[test]
+    fn packed_bcd_round_trips_both_endians_and_validates_digits() {
+        assert_eq!(decode_packed_bcd(&[], Endian::Big).unwrap(), 0);
+        assert_eq!(decode_packed_bcd(&[0x12, 0x34], Endian::Big).unwrap(), 1234);
+        assert_eq!(
+            decode_packed_bcd(&[0x34, 0x12], Endian::Little).unwrap(),
+            1234
+        );
+
+        let mut be = [0u8; 3];
+        encode_packed_bcd(98_765, &mut be, Endian::Big).unwrap();
+        assert_eq!(be, [0x09, 0x87, 0x65]);
+        assert_eq!(decode_packed_bcd(&be, Endian::Big).unwrap(), 98_765);
+
+        let mut le = [0u8; 3];
+        encode_packed_bcd(98_765, &mut le, Endian::Little).unwrap();
+        assert_eq!(le, [0x65, 0x87, 0x09]);
+        assert_eq!(decode_packed_bcd(&le, Endian::Little).unwrap(), 98_765);
+
+        // Reject invalid BCD nibbles (0xA..=0xF)
+        assert_eq!(
+            decode_packed_bcd(&[0x12, 0x3A], Endian::Big),
+            Err(LayoutError::InvalidInput {
+                index: 1,
+                reason: "invalid packed BCD digit",
+            })
+        );
+        assert_eq!(
+            decode_packed_bcd(&[0xF0, 0x12], Endian::Little),
+            Err(LayoutError::InvalidInput {
+                index: 0,
+                reason: "invalid packed BCD digit",
+            })
+        );
+
+        // Reject value out of range without mutating output buffer
+        let mut small = [0xAA; 2];
+        assert_eq!(
+            encode_packed_bcd(10_000, &mut small, Endian::Big),
+            Err(LayoutError::ValueOutOfRange {
+                value: 10_000,
+                max: 9_999,
+            })
+        );
+        assert_eq!(small, [0xAA; 2]);
+
+        // Reject u64 overflow on decode
+        let huge = [0x99u8; 10];
+        assert_eq!(
+            decode_packed_bcd(&huge, Endian::Big),
+            Err(LayoutError::Overflow { what: "packed_bcd" })
+        );
+
+        // u64::MAX round-trips in 10 bytes
+        let mut max_buf = [0u8; 10];
+        encode_packed_bcd(u64::MAX, &mut max_buf, Endian::Big).unwrap();
+        assert_eq!(decode_packed_bcd(&max_buf, Endian::Big).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn fixed_point_spec_decodes_and_encodes_common_q_formats() {
+        // Signed Q4.12 (16-bit LE)
+        let fx16 = FixedPointSpec::new(16, 12, true, Endian::Little);
+        assert_eq!(fx16.byte_len(), Some(2));
+        let mut buf2 = [0u8; 2];
+        fx16.encode_f64(1.5, &mut buf2).unwrap();
+        assert_eq!(buf2, 0x1800u16.to_le_bytes());
+        assert_eq!(fx16.decode_f64(&buf2).unwrap(), 1.5);
+
+        fx16.encode_f64(-1.0, &mut buf2).unwrap();
+        assert_eq!(buf2, (-4096i16).to_le_bytes());
+        assert_eq!(fx16.decode_f64(&buf2).unwrap(), -1.0);
+
+        // Signed Q1.19.12 (32-bit LE)
+        let fx32 = FixedPointSpec::new(32, 12, true, Endian::Little);
+        assert_eq!(fx32.byte_len(), Some(4));
+        let mut buf4 = [0u8; 4];
+        fx32.encode_f64(-2.25, &mut buf4).unwrap();
+        assert_eq!(buf4, (-9216i32).to_le_bytes());
+        assert_eq!(fx32.decode_f64(&buf4).unwrap(), -2.25);
+
+        // Unsigned Q8.8 (16-bit BE)
+        let uq8_8 = FixedPointSpec::new(16, 8, false, Endian::Big);
+        uq8_8.encode_f64(3.5, &mut buf2).unwrap();
+        assert_eq!(buf2, [0x03, 0x80]);
+        assert_eq!(uq8_8.decode_f64(&buf2).unwrap(), 3.5);
+        assert!(uq8_8.encode_f64(-0.1, &mut buf2).is_err());
+
+        // Reject NaN, Inf, out-of-range, and invalid spec parameters
+        assert!(fx16.encode_f64(f64::NAN, &mut buf2).is_err());
+        assert!(fx16.encode_f64(f64::INFINITY, &mut buf2).is_err());
+        assert!(fx16.encode_f64(8.0, &mut buf2).is_err());
+        assert!(FixedPointSpec::new(12, 4, true, Endian::Little)
+            .decode_f64(&buf2)
+            .is_err());
+        assert!(FixedPointSpec::new(16, 17, true, Endian::Little)
+            .decode_f64(&buf2)
+            .is_err());
     }
 }

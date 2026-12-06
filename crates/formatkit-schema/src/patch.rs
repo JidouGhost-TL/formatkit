@@ -1,0 +1,1323 @@
+//! Validated in-place and canvas-relayout patching with byte conservation checks.
+
+use crate::checksum::resign_checksums;
+use crate::decode::{
+    apply_transforms_forward, apply_transforms_reverse, check_field_constraints, check_guards,
+    decode, encode_pointer, encode_text, eval_condition, read_uint, resolve_count, resolve_pointer,
+    write_int, write_scalar_value, write_uint,
+};
+use crate::ir::*;
+use crate::prelude::*;
+use crate::value::Value;
+use crate::{SchemaError, SchemaHooks, SCHEMA_VERSION_1};
+use formatkit_core::{Endian, Error as CoreError, LsbBitWriter};
+use formatkit_layout::{
+    encode_packed_bcd, ClaimedReader, EditPlan, FixedPointSpec, IntFieldSpec, OverlapPolicy,
+    PlacementCanvas,
+};
+
+/// One logical edit targeting a field, row cell, LUT entry, or pointer-table entry.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FieldEdit {
+    /// Dot/bracket path (for example `"gold"`, `"rows[2].atk"`, `"lut[4]"`, `"entries[1]"`).
+    pub path: String,
+    /// Replacement value.
+    pub value: Value,
+}
+
+impl FieldEdit {
+    /// Construct a new [`FieldEdit`].
+    #[must_use]
+    pub fn new(path: impl Into<String>, value: Value) -> Self {
+        Self {
+            path: path.into(),
+            value,
+        }
+    }
+}
+
+/// Authorized byte range `(start, end)` that may legally change during a sparse patch.
+type AuthorizedSpan = (usize, usize);
+
+fn parse_indexed_prefix(segment: &str, expected: &str) -> Option<usize> {
+    let rest = segment.strip_prefix(expected)?;
+    let inner = rest.strip_prefix('[')?.strip_suffix(']')?;
+    inner.parse::<usize>().ok()
+}
+
+fn split_first_path(path: &str) -> (&str, Option<&str>) {
+    match path.find('.') {
+        Some(pos) => (&path[..pos], Some(&path[pos + 1..])),
+        None => (path, None),
+    }
+}
+
+fn validate_field_edit_value(
+    field: &FieldSpec,
+    path: &str,
+    value: &Value,
+) -> Result<(), SchemaError> {
+    let mut issues = Vec::new();
+    check_field_constraints(field, path, value, &mut issues);
+    if let Some(issue) = issues.into_iter().next() {
+        return Err(SchemaError::BoundsViolation {
+            path: path.to_owned(),
+            detail: issue.message,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_field_into(
+    field_type: &FieldType,
+    buf: &mut [u8],
+    offset: usize,
+    endian: Endian,
+    value: &Value,
+    path: &str,
+    hooks: &dyn SchemaHooks,
+    authorized: &mut Vec<AuthorizedSpan>,
+) -> Result<(), SchemaError> {
+    match field_type {
+        FieldType::U8 => {
+            let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected unsigned integer".into(),
+            })?;
+            write_uint(buf, offset, ScalarWidth::U8, endian, v)?;
+            authorized.push((offset, offset + 1));
+        }
+        FieldType::I8 => {
+            let v = value.as_i64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected signed integer".into(),
+            })?;
+            write_int(buf, offset, ScalarWidth::U8, endian, v)?;
+            authorized.push((offset, offset + 1));
+        }
+        FieldType::U16 => {
+            let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected unsigned integer".into(),
+            })?;
+            write_uint(buf, offset, ScalarWidth::U16, endian, v)?;
+            authorized.push((offset, offset + 2));
+        }
+        FieldType::I16 => {
+            let v = value.as_i64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected signed integer".into(),
+            })?;
+            write_int(buf, offset, ScalarWidth::U16, endian, v)?;
+            authorized.push((offset, offset + 2));
+        }
+        FieldType::U24 => {
+            let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected unsigned integer".into(),
+            })?;
+            write_uint(buf, offset, ScalarWidth::U24, endian, v)?;
+            authorized.push((offset, offset + 3));
+        }
+        FieldType::I24 => {
+            let v = value.as_i64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected signed integer".into(),
+            })?;
+            write_int(buf, offset, ScalarWidth::U24, endian, v)?;
+            authorized.push((offset, offset + 3));
+        }
+        FieldType::U32 => {
+            let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected unsigned integer".into(),
+            })?;
+            write_uint(buf, offset, ScalarWidth::U32, endian, v)?;
+            authorized.push((offset, offset + 4));
+        }
+        FieldType::I32 => {
+            let v = value.as_i64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected signed integer".into(),
+            })?;
+            write_int(buf, offset, ScalarWidth::U32, endian, v)?;
+            authorized.push((offset, offset + 4));
+        }
+        FieldType::U64 => {
+            let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected unsigned integer".into(),
+            })?;
+            write_uint(buf, offset, ScalarWidth::U64, endian, v)?;
+            authorized.push((offset, offset + 8));
+        }
+        FieldType::I64 => {
+            let v = value.as_i64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected signed integer".into(),
+            })?;
+            write_int(buf, offset, ScalarWidth::U64, endian, v)?;
+            authorized.push((offset, offset + 8));
+        }
+        FieldType::F32 => {
+            let v = value.as_f64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected float".into(),
+            })? as f32;
+            let dst = formatkit_core::bytes_at_mut(buf, offset, 4)?;
+            dst.copy_from_slice(&match endian {
+                Endian::Little => v.to_le_bytes(),
+                Endian::Big => v.to_be_bytes(),
+            });
+            authorized.push((offset, offset + 4));
+        }
+        FieldType::F64 => {
+            let v = value.as_f64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected float".into(),
+            })?;
+            let dst = formatkit_core::bytes_at_mut(buf, offset, 8)?;
+            dst.copy_from_slice(&match endian {
+                Endian::Little => v.to_le_bytes(),
+                Endian::Big => v.to_be_bytes(),
+            });
+            authorized.push((offset, offset + 8));
+        }
+        FieldType::Bool => {
+            let b = match value {
+                Value::Bool(b) => *b,
+                Value::Int(i) => *i != 0,
+                Value::UInt(u) => *u != 0,
+                _ => {
+                    return Err(SchemaError::EditFailed {
+                        path: path.into(),
+                        detail: "expected boolean".into(),
+                    })
+                }
+            };
+            write_uint(buf, offset, ScalarWidth::U8, endian, u64::from(b))?;
+            authorized.push((offset, offset + 1));
+        }
+        FieldType::FixedPoint {
+            bits,
+            frac_bits,
+            signed,
+        } => {
+            let v = value.as_f64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected numeric value for FixedPoint".into(),
+            })?;
+            let spec = FixedPointSpec::new(*bits, *frac_bits, *signed, endian);
+            let len = spec.byte_len().ok_or_else(|| {
+                SchemaError::InvalidSchema(format!("invalid FixedPoint bits: {bits}"))
+            })?;
+            let dst = formatkit_core::bytes_at_mut(buf, offset, len)?;
+            spec.encode_f64(v, dst)?;
+            authorized.push((offset, offset + len));
+        }
+        FieldType::PackedBcd { bytes: len } => {
+            let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected unsigned integer for PackedBcd".into(),
+            })?;
+            let dst = formatkit_core::bytes_at_mut(buf, offset, *len)?;
+            encode_packed_bcd(v, dst, endian)?;
+            authorized.push((offset, offset + *len));
+        }
+        FieldType::Bitfield {
+            width,
+            shift,
+            bits,
+            signed,
+        } => {
+            let mask = if *bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << *bits) - 1
+            };
+            let spec = IntFieldSpec::new(offset, width.to_layout(), endian).masked(*shift, mask);
+            if *signed {
+                let v = value.as_i64().ok_or_else(|| SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: "expected signed integer for Bitfield".into(),
+                })?;
+                spec.write_i64(buf, v)?;
+            } else {
+                let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: "expected unsigned integer for Bitfield".into(),
+                })?;
+                spec.write(buf, v)?;
+            }
+            authorized.push((offset, offset + width.byte_len()));
+        }
+        FieldType::Bitflags { width, flags } => {
+            let raw = match value {
+                Value::Flags { raw, .. } => *raw,
+                Value::UInt(u) => *u,
+                Value::Int(i) if *i >= 0 => *i as u64,
+                Value::Array(names) => {
+                    let mut mask = 0u64;
+                    for item in names {
+                        let name = item.as_str().ok_or_else(|| SchemaError::EditFailed {
+                            path: path.into(),
+                            detail: "flag array entries must be strings".into(),
+                        })?;
+                        let bit = flags
+                            .iter()
+                            .find_map(|(&b, n)| (n == name).then_some(b))
+                            .ok_or_else(|| SchemaError::EditFailed {
+                                path: path.into(),
+                                detail: format!("unknown flag `{name}`"),
+                            })?;
+                        mask |= 1u64 << bit;
+                    }
+                    mask
+                }
+                _ => {
+                    return Err(SchemaError::EditFailed {
+                        path: path.into(),
+                        detail: "expected integer, Flags, or flag name array".into(),
+                    })
+                }
+            };
+            write_uint(buf, offset, *width, endian, raw)?;
+            authorized.push((offset, offset + width.byte_len()));
+        }
+        FieldType::BitfieldArray {
+            count,
+            bits_per_entry,
+        } => {
+            let items = value.as_array().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected array for BitfieldArray".into(),
+            })?;
+            if items.len() != *count {
+                return Err(SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: format!("expected {count} elements, got {}", items.len()),
+                });
+            }
+            let max_val = if *bits_per_entry == 32 {
+                u32::MAX
+            } else {
+                (1u32 << *bits_per_entry) - 1
+            };
+            let mut writer = LsbBitWriter::new();
+            for item in items {
+                let v = item.as_u64().ok_or_else(|| SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: "BitfieldArray entries must be unsigned integers".into(),
+                })?;
+                if v > u64::from(max_val) {
+                    return Err(SchemaError::BoundsViolation {
+                        path: path.into(),
+                        detail: format!(
+                            "entry value {v} exceeds {bits_per_entry}-bit max {max_val}"
+                        ),
+                    });
+                }
+                writer.write_bits(v as u32, u32::from(*bits_per_entry))?;
+            }
+            let encoded = writer.finish();
+            let dst = formatkit_core::bytes_at_mut(buf, offset, encoded.len())?;
+            dst.copy_from_slice(&encoded);
+            authorized.push((offset, offset + encoded.len()));
+        }
+        FieldType::FixedString {
+            len, encoding, pad, ..
+        } => {
+            let encoded = match value {
+                Value::String(s) => encode_text(s, encoding, hooks)?,
+                Value::TextEntry { raw, text: None } | Value::Bytes(raw) => raw.clone(),
+                Value::TextEntry { text: Some(s), .. } => encode_text(s, encoding, hooks)?,
+                _ => {
+                    return Err(SchemaError::EditFailed {
+                        path: path.into(),
+                        detail: "expected string or bytes for FixedString".into(),
+                    })
+                }
+            };
+            if encoded.len() > *len {
+                return Err(SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: format!(
+                        "encoded string length {} exceeds fixed capacity {len}",
+                        encoded.len()
+                    ),
+                });
+            }
+            let dst = formatkit_core::bytes_at_mut(buf, offset, *len)?;
+            dst[..encoded.len()].copy_from_slice(&encoded);
+            dst[encoded.len()..].fill(*pad);
+            authorized.push((offset, offset + *len));
+        }
+        FieldType::TerminatedString {
+            encoding,
+            terminator,
+            max_len,
+        } => {
+            let encoded = match value {
+                Value::String(s) => encode_text(s, encoding, hooks)?,
+                Value::TextEntry { raw, text: None } | Value::Bytes(raw) => raw.clone(),
+                Value::TextEntry { text: Some(s), .. } => encode_text(s, encoding, hooks)?,
+                _ => {
+                    return Err(SchemaError::EditFailed {
+                        path: path.into(),
+                        detail: "expected string or bytes for TerminatedString".into(),
+                    })
+                }
+            };
+            let needed = encoded.len() + terminator.len();
+            if needed > *max_len {
+                return Err(SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: format!(
+                        "encoded terminated string length {needed} exceeds max_len {max_len}"
+                    ),
+                });
+            }
+            let dst = formatkit_core::bytes_at_mut(buf, offset, *max_len)?;
+            dst[..encoded.len()].copy_from_slice(&encoded);
+            dst[encoded.len()..needed].copy_from_slice(terminator);
+            authorized.push((offset, offset + needed));
+        }
+        FieldType::Bytes { len } | FieldType::OpaqueBytes { len } => {
+            let raw = match value {
+                Value::Bytes(b) => b,
+                _ => {
+                    return Err(SchemaError::EditFailed {
+                        path: path.into(),
+                        detail: "expected Bytes value".into(),
+                    })
+                }
+            };
+            if raw.len() != *len {
+                return Err(SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: format!("expected {len} bytes, got {}", raw.len()),
+                });
+            }
+            let dst = formatkit_core::bytes_at_mut(buf, offset, *len)?;
+            dst.copy_from_slice(raw);
+            authorized.push((offset, offset + *len));
+        }
+        FieldType::Array {
+            elem,
+            count,
+            stride,
+        } => {
+            let items = value.as_array().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected array value".into(),
+            })?;
+            if items.len() != *count {
+                return Err(SchemaError::EditFailed {
+                    path: path.into(),
+                    detail: format!("expected {count} elements, got {}", items.len()),
+                });
+            }
+            let elem_stride = (*stride).or_else(|| elem.byte_len()).ok_or_else(|| {
+                SchemaError::InvalidSchema("Array element has unknown stride".into())
+            })?;
+            for (i, item) in items.iter().enumerate() {
+                encode_field_into(
+                    elem,
+                    buf,
+                    offset + i * elem_stride,
+                    endian,
+                    item,
+                    &format!("{path}[{i}]"),
+                    hooks,
+                    authorized,
+                )?;
+            }
+        }
+        FieldType::Struct { fields, .. } => {
+            let map = value.as_object().ok_or_else(|| SchemaError::EditFailed {
+                path: path.into(),
+                detail: "expected object for Struct".into(),
+            })?;
+            for f in fields {
+                if let Some(sub_val) = map.get(&f.name) {
+                    validate_field_edit_value(f, &format!("{path}.{}", f.name), sub_val)?;
+                    encode_field_into(
+                        &f.field_type,
+                        buf,
+                        offset + f.offset,
+                        f.endian.unwrap_or(endian),
+                        sub_val,
+                        &format!("{path}.{}", f.name),
+                        hooks,
+                        authorized,
+                    )?;
+                }
+            }
+        }
+        FieldType::Pointer { .. } => {
+            return Err(SchemaError::EditFailed {
+                path: path.into(),
+                detail: "direct patching of inline Pointer fields is not supported".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_field_list_edit(
+    fields: &[FieldSpec],
+    siblings: Option<&BTreeMap<String, Value>>,
+    buf: &mut [u8],
+    base_offset: usize,
+    endian: Endian,
+    edit_path: &str,
+    full_path: &str,
+    value: &Value,
+    hooks: &dyn SchemaHooks,
+    authorized: &mut Vec<AuthorizedSpan>,
+) -> Result<(), SchemaError> {
+    let (head, rest) = split_first_path(edit_path);
+    // Support array element path like `arr[2]`
+    let (field_name, array_idx) = if let Some(bracket) = head.find('[') {
+        let name = &head[..bracket];
+        let idx = parse_indexed_prefix(head, name).ok_or_else(|| SchemaError::EditFailed {
+            path: full_path.into(),
+            detail: format!("invalid indexed path segment `{head}`"),
+        })?;
+        (name, Some(idx))
+    } else {
+        (head, None)
+    };
+
+    let field = fields
+        .iter()
+        .find(|f| f.name == field_name)
+        .ok_or_else(|| SchemaError::EditFailed {
+            path: full_path.into(),
+            detail: format!("unknown field `{field_name}`"),
+        })?;
+
+    if let Some(sib) = siblings {
+        if !eval_condition(field.condition.as_ref(), sib) {
+            return Err(SchemaError::EditFailed {
+                path: full_path.into(),
+                detail: format!("field `{field_name}` condition is not satisfied"),
+            });
+        }
+    }
+
+    let f_endian = field.endian.unwrap_or(endian);
+    let abs_off = base_offset + field.offset;
+
+    if let Some(idx) = array_idx {
+        match &field.field_type {
+            FieldType::Array {
+                elem,
+                count,
+                stride,
+            } => {
+                if idx >= *count {
+                    return Err(SchemaError::EditFailed {
+                        path: full_path.into(),
+                        detail: format!("array index {idx} out of bounds (count {count})"),
+                    });
+                }
+                let elem_stride = (*stride).or_else(|| elem.byte_len()).ok_or_else(|| {
+                    SchemaError::InvalidSchema("Array element has unknown stride".into())
+                })?;
+                let elem_off = abs_off + idx * elem_stride;
+                if let Some(sub) = rest {
+                    if let FieldType::Struct { fields: sf, .. } = elem.as_ref() {
+                        return apply_field_list_edit(
+                            sf, None, buf, elem_off, f_endian, sub, full_path, value, hooks,
+                            authorized,
+                        );
+                    }
+                    return Err(SchemaError::EditFailed {
+                        path: full_path.into(),
+                        detail: "cannot traverse into non-struct array element".into(),
+                    });
+                }
+                return encode_field_into(
+                    elem, buf, elem_off, f_endian, value, full_path, hooks, authorized,
+                );
+            }
+            _ => {
+                return Err(SchemaError::EditFailed {
+                    path: full_path.into(),
+                    detail: format!("field `{field_name}` is not an array"),
+                });
+            }
+        }
+    }
+
+    if let Some(sub) = rest {
+        if let FieldType::Struct { fields: sf, .. } = &field.field_type {
+            let sub_sib = siblings
+                .and_then(|s| s.get(field_name))
+                .and_then(Value::as_object);
+            return apply_field_list_edit(
+                sf, sub_sib, buf, abs_off, f_endian, sub, full_path, value, hooks, authorized,
+            );
+        }
+        return Err(SchemaError::EditFailed {
+            path: full_path.into(),
+            detail: format!("field `{field_name}` is not a struct"),
+        });
+    }
+
+    validate_field_edit_value(field, full_path, value)?;
+    encode_field_into(
+        &field.field_type,
+        buf,
+        abs_off,
+        f_endian,
+        value,
+        full_path,
+        hooks,
+        authorized,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_pointer_table(
+    index: &PointerIndexSpec,
+    target: &TargetPayloadSpec,
+    write_policy: RelayoutPolicy,
+    buf: &mut Vec<u8>,
+    region_base: usize,
+    endian: Endian,
+    edits: &[(&str, &FieldEdit)],
+    hooks: &dyn SchemaHooks,
+    authorized: &mut Vec<AuthorizedSpan>,
+) -> Result<(), SchemaError> {
+    let enc = index.endian.unwrap_or(endian);
+    let count = resolve_count(
+        &index.count,
+        &buf[region_base..],
+        index.table_offset,
+        0,
+        index.entry_stride,
+        enc,
+    )?;
+    let table_start = region_base + index.table_offset;
+    let table_len = count
+        .checked_mul(index.entry_stride)
+        .ok_or_else(|| SchemaError::InvalidSchema("PointerTable overflow".into()))?;
+    let table_end = table_start + table_len;
+
+    // 1. Read original pointer table and claim every byte via ClaimedReader.
+    let mut reader = ClaimedReader::new(buf.as_slice());
+    if let CountSpec::HeaderField { offset, width, .. } = &index.count {
+        reader.claim(
+            "pointer_table_count",
+            region_base + *offset,
+            width.byte_len(),
+        )?;
+    }
+    let mut orig_entries: Vec<Option<(usize, Vec<u8>)>> = Vec::with_capacity(count);
+    let mut raw_ptrs: Vec<u64> = Vec::with_capacity(count);
+
+    for i in 0..count {
+        let entry_at = table_start + i * index.entry_stride;
+        let entry_slice = reader.bytes("pointer_entry", entry_at, index.entry_stride)?;
+        let raw = read_uint(entry_slice, index.pointer_offset, index.pointer_width, enc)?;
+        raw_ptrs.push(raw);
+        if index.null_value == Some(raw) {
+            orig_entries.push(None);
+            continue;
+        }
+        let resolved = resolve_pointer(raw, &index.encoding, table_start, table_end, buf.len())?;
+        let payload_bytes = match target {
+            TargetPayloadSpec::TerminatedString {
+                terminator,
+                max_len,
+                ..
+            } => {
+                let data = reader.data();
+                let limit = max_len
+                    .map(|m| resolved.saturating_add(m).min(data.len()))
+                    .unwrap_or(data.len());
+                let pos = data[resolved..limit]
+                    .windows(terminator.len())
+                    .position(|w| w == terminator.as_slice())
+                    .ok_or_else(|| {
+                        SchemaError::Core(CoreError::Malformed(format!(
+                            "unterminated string at {resolved:#x}"
+                        )))
+                    })?;
+                reader
+                    .bytes("terminated_string", resolved, pos + terminator.len())?
+                    .to_vec()
+            }
+            TargetPayloadSpec::CountedRecords {
+                count_width,
+                endian: rec_endian,
+                record_stride,
+                ..
+            } => {
+                let r_enc = rec_endian.unwrap_or(enc);
+                let cw = count_width.byte_len();
+                let cb = reader.bytes("counted_records_count", resolved, cw)?;
+                let rec_count = read_uint(cb, 0, *count_width, r_enc)? as usize;
+                let total = cw + rec_count * *record_stride;
+                let mut full = cb.to_vec();
+                let body = reader.bytes("counted_records_body", resolved + cw, total - cw)?;
+                full.extend_from_slice(body);
+                full
+            }
+            TargetPayloadSpec::FixedStruct { size, .. } => {
+                reader.bytes("fixed_struct", resolved, *size)?.to_vec()
+            }
+            TargetPayloadSpec::RawBytes { len } => {
+                let sz = len.ok_or_else(|| {
+                    SchemaError::InvalidSchema("RawBytes target requires len".into())
+                })?;
+                reader.bytes("raw_bytes", resolved, sz)?.to_vec()
+            }
+        };
+        orig_entries.push(Some((resolved, payload_bytes)));
+    }
+    let gaps = reader.gaps();
+
+    // 2. Apply requested edits onto per-entry payload copies.
+    let mut new_entries = orig_entries.clone();
+    let mut edited_indices = Vec::new();
+    for &(rel_path, edit) in edits {
+        let (head, rest) = split_first_path(rel_path);
+        let idx = parse_indexed_prefix(head, "entries").ok_or_else(|| SchemaError::EditFailed {
+            path: edit.path.clone(),
+            detail: format!("expected `entries[i]`, got `{head}`"),
+        })?;
+        if idx >= count {
+            return Err(SchemaError::EditFailed {
+                path: edit.path.clone(),
+                detail: format!("entry index {idx} out of bounds (count {count})"),
+            });
+        }
+        edited_indices.push(idx);
+
+        if matches!(edit.value, Value::Null) && rest.is_none() {
+            if index.null_value.is_none() {
+                return Err(SchemaError::EditFailed {
+                    path: edit.path.clone(),
+                    detail: "pointer table has no null_value configured".into(),
+                });
+            }
+            new_entries[idx] = None;
+            continue;
+        }
+
+        match target {
+            TargetPayloadSpec::TerminatedString {
+                encoding,
+                terminator,
+                ..
+            } => {
+                let raw = match &edit.value {
+                    Value::String(s) => encode_text(s, encoding, hooks)?,
+                    Value::TextEntry { raw, text: None } | Value::Bytes(raw) => raw.clone(),
+                    Value::TextEntry { text: Some(s), .. } => encode_text(s, encoding, hooks)?,
+                    _ => {
+                        return Err(SchemaError::EditFailed {
+                            path: edit.path.clone(),
+                            detail: "expected string or TextEntry".into(),
+                        })
+                    }
+                };
+                let mut full = raw;
+                full.extend_from_slice(terminator);
+                let orig_off = orig_entries[idx].as_ref().map(|(o, _)| *o).unwrap_or(0);
+                new_entries[idx] = Some((orig_off, full));
+            }
+            TargetPayloadSpec::CountedRecords {
+                count_width,
+                endian: rec_endian,
+                record_stride,
+                fields,
+            } => {
+                let r_enc = rec_endian.unwrap_or(enc);
+                let cw = count_width.byte_len();
+                let (orig_off, mut bytes_copy) =
+                    new_entries[idx]
+                        .clone()
+                        .ok_or_else(|| SchemaError::EditFailed {
+                            path: edit.path.clone(),
+                            detail: "cannot edit field inside NULL pointer entry".into(),
+                        })?;
+                let sub = rest.ok_or_else(|| SchemaError::EditFailed {
+                    path: edit.path.clone(),
+                    detail: "expected `records[j].field` path".into(),
+                })?;
+                let (rec_head, field_rest) = split_first_path(sub);
+                let rec_idx = parse_indexed_prefix(rec_head, "records").ok_or_else(|| {
+                    SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: format!("expected `records[j]`, got `{rec_head}`"),
+                    }
+                })?;
+                let field_path = field_rest.ok_or_else(|| SchemaError::EditFailed {
+                    path: edit.path.clone(),
+                    detail: "missing field name after `records[j]`".into(),
+                })?;
+                let rec_count = read_uint(&bytes_copy, 0, *count_width, r_enc)? as usize;
+                if rec_idx >= rec_count {
+                    return Err(SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: format!("record index {rec_idx} out of bounds (count {rec_count})"),
+                    });
+                }
+                let mut dummy_auth = Vec::new();
+                apply_field_list_edit(
+                    fields,
+                    None,
+                    &mut bytes_copy,
+                    cw + rec_idx * *record_stride,
+                    r_enc,
+                    field_path,
+                    &edit.path,
+                    &edit.value,
+                    hooks,
+                    &mut dummy_auth,
+                )?;
+                new_entries[idx] = Some((orig_off, bytes_copy));
+            }
+            TargetPayloadSpec::FixedStruct { fields, .. } => {
+                let (orig_off, mut bytes_copy) =
+                    new_entries[idx]
+                        .clone()
+                        .ok_or_else(|| SchemaError::EditFailed {
+                            path: edit.path.clone(),
+                            detail: "cannot edit field inside NULL pointer entry".into(),
+                        })?;
+                let sub = rest.ok_or_else(|| SchemaError::EditFailed {
+                    path: edit.path.clone(),
+                    detail: "missing field name for FixedStruct target".into(),
+                })?;
+                let mut dummy_auth = Vec::new();
+                apply_field_list_edit(
+                    fields,
+                    None,
+                    &mut bytes_copy,
+                    0,
+                    enc,
+                    sub,
+                    &edit.path,
+                    &edit.value,
+                    hooks,
+                    &mut dummy_auth,
+                )?;
+                new_entries[idx] = Some((orig_off, bytes_copy));
+            }
+            TargetPayloadSpec::RawBytes { .. } => {
+                let Value::Bytes(raw) = &edit.value else {
+                    return Err(SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: "expected Bytes for RawBytes target".into(),
+                    });
+                };
+                let orig_off = orig_entries[idx].as_ref().map(|(o, _)| *o).unwrap_or(0);
+                new_entries[idx] = Some((orig_off, raw.clone()));
+            }
+        }
+    }
+
+    // 3. Write back according to RelayoutPolicy.
+    match write_policy {
+        RelayoutPolicy::InPlace => {
+            for idx in edited_indices {
+                match (&orig_entries[idx], &new_entries[idx]) {
+                    (Some((off, orig)), Some((_, new_bytes))) => {
+                        if new_bytes.len() > orig.len() {
+                            return Err(SchemaError::EditFailed {
+                                path: format!("entries[{idx}]"),
+                                detail: format!(
+                                    "InPlace edit length {} exceeds original target length {}",
+                                    new_bytes.len(),
+                                    orig.len()
+                                ),
+                            });
+                        }
+                        buf[*off..*off + new_bytes.len()].copy_from_slice(new_bytes);
+                        authorized.push((*off, *off + new_bytes.len()));
+                    }
+                    (_, None) => {
+                        let null_v = index.null_value.unwrap();
+                        let ptr_off = table_start + idx * index.entry_stride + index.pointer_offset;
+                        write_uint(buf, ptr_off, index.pointer_width, enc, null_v)?;
+                        authorized.push((ptr_off, ptr_off + index.pointer_width.byte_len()));
+                    }
+                    (None, Some(_)) => {
+                        return Err(SchemaError::EditFailed {
+                            path: format!("entries[{idx}]"),
+                            detail: "cannot materialize a NULL entry under InPlace policy".into(),
+                        });
+                    }
+                }
+            }
+        }
+        RelayoutPolicy::Canvas { fill_byte } => {
+            // Propagate edits made to any shared offset across sibling aliases if only one alias was edited
+            let mut canvas =
+                PlacementCanvas::new(buf.len(), fill_byte, OverlapPolicy::RejectConflicting);
+            // Place leading header bytes (e.g. count header) verbatim
+            if let CountSpec::HeaderField { offset, width, .. } = &index.count {
+                let h_off = region_base + *offset;
+                let h_len = width.byte_len();
+                canvas.put("pointer_table_count", h_off, &buf[h_off..h_off + h_len])?;
+            }
+            for (i, entry) in new_entries.iter().enumerate().take(count) {
+                let entry_at = table_start + i * index.entry_stride;
+                let mut entry_bytes = buf[entry_at..entry_at + index.entry_stride].to_vec();
+                let new_raw = match entry {
+                    None => index.null_value.unwrap(),
+                    Some((off, _)) => {
+                        encode_pointer(*off, &index.encoding, table_start, table_end)?
+                    }
+                };
+                write_uint(
+                    &mut entry_bytes,
+                    index.pointer_offset,
+                    index.pointer_width,
+                    enc,
+                    new_raw,
+                )?;
+                canvas.put("pointer_entry", entry_at, &entry_bytes)?;
+                if let Some((off, payload)) = entry {
+                    canvas.put("target_payload", *off, payload)?;
+                    if edited_indices.contains(&i) {
+                        authorized.push((*off, *off + payload.len()));
+                    }
+                }
+                if edited_indices.contains(&i) {
+                    authorized.push((entry_at, entry_at + index.entry_stride));
+                }
+            }
+            canvas.put_gaps(&gaps)?;
+            *buf = canvas.into_bytes();
+        }
+        RelayoutPolicy::RebuildPool {
+            pool_base,
+            alignment,
+            pad_byte,
+        } => {
+            let align = alignment.max(1);
+            let mut out = if pool_base <= buf.len() {
+                buf[..pool_base].to_vec()
+            } else {
+                let mut v = buf.clone();
+                v.resize(pool_base, pad_byte);
+                v
+            };
+
+            let mut placed_by_orig_and_bytes: Vec<(usize, Vec<u8>, usize)> = Vec::new();
+            for (i, entry) in new_entries.iter().enumerate().take(count) {
+                let entry_at = table_start + i * index.entry_stride;
+                let ptr_at = entry_at + index.pointer_offset;
+                match entry {
+                    None => {
+                        let null_v = index.null_value.unwrap();
+                        write_uint(&mut out, ptr_at, index.pointer_width, enc, null_v)?;
+                    }
+                    Some((orig_off, payload)) => {
+                        let existing_off =
+                            placed_by_orig_and_bytes
+                                .iter()
+                                .find_map(|(o, bytes, placed)| {
+                                    (*o == *orig_off && bytes == payload).then_some(*placed)
+                                });
+                        let target_off = if let Some(off) = existing_off {
+                            off
+                        } else {
+                            let aligned = out.len().div_ceil(align) * align;
+                            out.resize(aligned, pad_byte);
+                            let off = out.len();
+                            out.extend_from_slice(payload);
+                            placed_by_orig_and_bytes.push((*orig_off, payload.clone(), off));
+                            off
+                        };
+                        let raw_ptr =
+                            encode_pointer(target_off, &index.encoding, table_start, table_end)?;
+                        write_uint(&mut out, ptr_at, index.pointer_width, enc, raw_ptr)?;
+                    }
+                }
+                authorized.push((entry_at, entry_at + index.entry_stride));
+            }
+            authorized.push((pool_base, out.len()));
+            *buf = out;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_body(
+    body: &BodySpec,
+    decoded_val: Option<&Value>,
+    buf: &mut Vec<u8>,
+    region_base: usize,
+    region_len: usize,
+    endian: Endian,
+    edits: &[(&str, &FieldEdit)],
+    hooks: &dyn SchemaHooks,
+    authorized: &mut Vec<AuthorizedSpan>,
+) -> Result<(), SchemaError> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    match body {
+        BodySpec::SparseFields { fields } => {
+            let siblings = decoded_val.and_then(Value::as_object);
+            for &(rel_path, edit) in edits {
+                apply_field_list_edit(
+                    fields,
+                    siblings,
+                    buf,
+                    region_base,
+                    endian,
+                    rel_path,
+                    &edit.path,
+                    &edit.value,
+                    hooks,
+                    authorized,
+                )?;
+            }
+        }
+        BodySpec::RecordTable {
+            header_bytes,
+            trailer_bytes,
+            stride,
+            count,
+            fields,
+            discriminator,
+            ..
+        } => {
+            let region = &buf[region_base..region_base + region_len];
+            let max_rows = resolve_count(
+                count,
+                region,
+                *header_bytes,
+                *trailer_bytes,
+                *stride,
+                endian,
+            )?;
+            let decoded_rows = decoded_val
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("rows"))
+                .and_then(Value::as_array);
+
+            for &(rel_path, edit) in edits {
+                let (head, rest) = split_first_path(rel_path);
+                let row_idx =
+                    parse_indexed_prefix(head, "rows").ok_or_else(|| SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: format!("expected `rows[i].field`, got `{head}`"),
+                    })?;
+                if row_idx >= max_rows {
+                    return Err(SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: format!("row index {row_idx} out of bounds (count {max_rows})"),
+                    });
+                }
+                let field_path = rest.ok_or_else(|| SchemaError::EditFailed {
+                    path: edit.path.clone(),
+                    detail: "missing field name after `rows[i]`".into(),
+                })?;
+                let row_base = region_base + *header_bytes + row_idx * *stride;
+                let row_siblings = decoded_rows
+                    .and_then(|r| r.get(row_idx))
+                    .and_then(Value::as_object);
+
+                let (field_head, _) = split_first_path(field_path);
+                let field_name = field_head.split('[').next().unwrap_or(field_head);
+                if fields.iter().any(|f| f.name == field_name) {
+                    apply_field_list_edit(
+                        fields,
+                        row_siblings,
+                        buf,
+                        row_base,
+                        endian,
+                        field_path,
+                        &edit.path,
+                        &edit.value,
+                        hooks,
+                        authorized,
+                    )?;
+                } else if let Some(disc) = discriminator {
+                    let tag = read_uint(
+                        &buf[row_base..row_base + *stride],
+                        disc.tag_offset,
+                        disc.tag_width,
+                        disc.endian.unwrap_or(endian),
+                    )?;
+                    let variant =
+                        disc.variants
+                            .get(&tag)
+                            .ok_or_else(|| SchemaError::EditFailed {
+                                path: edit.path.clone(),
+                                detail: format!(
+                                    "row {row_idx} has unknown discriminator tag {tag}"
+                                ),
+                            })?;
+                    apply_field_list_edit(
+                        &variant.fields,
+                        row_siblings,
+                        buf,
+                        row_base,
+                        endian,
+                        field_path,
+                        &edit.path,
+                        &edit.value,
+                        hooks,
+                        authorized,
+                    )?;
+                } else {
+                    return Err(SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: format!("unknown row field `{field_name}`"),
+                    });
+                }
+            }
+        }
+        BodySpec::Lut {
+            header_bytes,
+            trailer_bytes,
+            elem,
+            endian: lut_endian,
+            count,
+            ..
+        } => {
+            let enc = lut_endian.unwrap_or(endian);
+            let elem_len = elem.byte_len();
+            let region = &buf[region_base..region_base + region_len];
+            let n = resolve_count(count, region, *header_bytes, *trailer_bytes, elem_len, enc)?;
+
+            for &(rel_path, edit) in edits {
+                let idx = parse_indexed_prefix(rel_path, "lut").ok_or_else(|| {
+                    SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: format!("expected `lut[i]`, got `{rel_path}`"),
+                    }
+                })?;
+                if idx >= n {
+                    return Err(SchemaError::EditFailed {
+                        path: edit.path.clone(),
+                        detail: format!("LUT index {idx} out of bounds (count {n})"),
+                    });
+                }
+                let off = region_base + *header_bytes + idx * elem_len;
+                write_scalar_value(buf, off, *elem, enc, &edit.value)?;
+                authorized.push((off, off + elem_len));
+            }
+        }
+        BodySpec::PointerTable {
+            index,
+            target,
+            write_policy,
+        } => {
+            patch_pointer_table(
+                index,
+                target,
+                *write_policy,
+                buf,
+                region_base,
+                endian,
+                edits,
+                hooks,
+                authorized,
+            )?;
+        }
+        BodySpec::Container { .. } => {
+            return Err(SchemaError::EditFailed {
+                path: edits[0].1.path.clone(),
+                detail: "container archive repacking must be performed at the member level".into(),
+            });
+        }
+        BodySpec::Segmented { segments } => {
+            let mut cursor = 0usize;
+            let mut seg_ranges: Vec<(&NamedSegment, usize, usize)> =
+                Vec::with_capacity(segments.len());
+            for seg in segments {
+                let start = seg.offset.unwrap_or(cursor);
+                let len = seg.length.unwrap_or(region_len.saturating_sub(start));
+                seg_ranges.push((seg, region_base + start, len));
+                cursor = start + len;
+            }
+            for (seg, seg_base, seg_len) in seg_ranges {
+                let prefix = format!("{}.", seg.name);
+                let seg_edits: Vec<(&str, &FieldEdit)> = edits
+                    .iter()
+                    .filter_map(|&(rel, edit)| rel.strip_prefix(&prefix).map(|r| (r, edit)))
+                    .collect();
+                if seg_edits.is_empty() {
+                    continue;
+                }
+                let seg_val = decoded_val
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&seg.name));
+                patch_body(
+                    &seg.body,
+                    seg_val,
+                    buf,
+                    seg_base,
+                    seg_len,
+                    seg.endian.unwrap_or(endian),
+                    &seg_edits,
+                    hooks,
+                    authorized,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply `edits` to `original_bytes` according to `schema` and `hooks`.
+///
+/// Pipeline order:
+/// 1. Validate `schema_version`, `outer_guards`, forward `transforms`, and `inner_guards`.
+/// 2. Validate edits against field bounds, conditions, and capacity.
+/// 3. Apply edits via `EditPlan` (in-place) or `PlacementCanvas` / `RebuildPool`
+///    (for pointer tables).
+/// 4. Synchronize any mirror [`CopyGroup`] slots whose primary slot was modified.
+/// 5. Recompute and write all `checksums` in order.
+/// 6. In [`CoverageMode::Sparse`] mode (when length is unchanged), assert that
+///    zero bytes changed outside authorized edit, mirror, and checksum ranges.
+/// 7. Apply reverse `transforms` and return the patched carrier bytes.
+pub fn patch(
+    schema: &SchemaDoc,
+    original_bytes: &[u8],
+    edits: &[FieldEdit],
+    hooks: &dyn SchemaHooks,
+) -> Result<Vec<u8>, SchemaError> {
+    if schema.schema_version != SCHEMA_VERSION_1 {
+        return Err(SchemaError::InvalidSchema(format!(
+            "unsupported schema_version `{}`, expected `{SCHEMA_VERSION_1}`",
+            schema.schema_version
+        )));
+    }
+    check_guards(&schema.outer_guards, original_bytes, schema.endian)?;
+    let logical_orig = apply_transforms_forward(&schema.transforms, original_bytes, hooks)?;
+    check_guards(&schema.inner_guards, &logical_orig, schema.endian)?;
+
+    // Decode current state so conditions on sibling fields can be evaluated.
+    let decoded_val = decode(schema, original_bytes, hooks).ok().map(|d| d.value);
+
+    let mut working = logical_orig.clone();
+    let mut authorized: Vec<AuthorizedSpan> = Vec::new();
+    let edit_refs: Vec<(&str, &FieldEdit)> = edits.iter().map(|e| (e.path.as_str(), e)).collect();
+
+    // For SparseFields/RecordTable/Lut we apply onto `working` and then validate via `EditPlan`
+    // when the buffer length is unchanged and non-overlapping spans are produced.
+    patch_body(
+        &schema.body,
+        decoded_val.as_ref(),
+        &mut working,
+        0,
+        logical_orig.len(),
+        schema.endian,
+        &edit_refs,
+        hooks,
+        &mut authorized,
+    )?;
+
+    // Use EditPlan to validate & materialize in-place byte patches when length is unchanged.
+    if working.len() == logical_orig.len() && !authorized.is_empty() {
+        let mut sorted = authorized.clone();
+        sorted.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in sorted {
+            if s >= e {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        let mut plan = EditPlan::new();
+        for &(s, e) in &merged {
+            plan.patch(s, &working[s..e]);
+        }
+        working = plan.apply_cloned(&logical_orig)?;
+    }
+
+    // Synchronize CopyGroup mirror slots whenever any slot in the group was touched.
+    for group in schema.copy_groups() {
+        if group.slots.len() < 2 {
+            continue;
+        }
+        let source_slot = group.slots.iter().find(|slot| {
+            let s_end = slot.offset.saturating_add(slot.length);
+            authorized
+                .iter()
+                .any(|&(a_start, a_end)| a_start < s_end && a_end > slot.offset)
+        });
+        if let Some(src) = source_slot {
+            let src_end = src.offset.checked_add(src.length).ok_or_else(|| {
+                SchemaError::InvalidSchema(format!("slot `{}` offset overflow", src.name))
+            })?;
+            if src_end > working.len() {
+                return Err(SchemaError::Core(CoreError::Truncated {
+                    offset: src.offset,
+                    needed: src.length,
+                    available: working.len().saturating_sub(src.offset),
+                }));
+            }
+            let snapshot = working[src.offset..src_end].to_vec();
+            for dst in &group.slots {
+                if dst.offset == src.offset {
+                    continue;
+                }
+                if dst.length != src.length {
+                    return Err(SchemaError::InvalidSchema(format!(
+                        "CopyGroup `{}` slot `{}` length {} != source length {}",
+                        group.name, dst.name, dst.length, src.length
+                    )));
+                }
+                let dst_end = dst.offset.checked_add(dst.length).ok_or_else(|| {
+                    SchemaError::InvalidSchema(format!("slot `{}` offset overflow", dst.name))
+                })?;
+                if dst_end > working.len() {
+                    return Err(SchemaError::Core(CoreError::Truncated {
+                        offset: dst.offset,
+                        needed: dst.length,
+                        available: working.len().saturating_sub(dst.offset),
+                    }));
+                }
+                working[dst.offset..dst_end].copy_from_slice(&snapshot);
+                authorized.push((dst.offset, dst_end));
+            }
+        }
+    }
+
+    // Re-sign checksums in declared order.
+    resign_checksums(&schema.checksums, &mut working, schema.endian, hooks)?;
+    for spec in &schema.checksums {
+        authorized.push((spec.stored_offset, spec.stored_offset + spec.stored_width));
+    }
+
+    // Strict untouched-byte conservation check in Sparse mode (when size is preserved).
+    if schema.coverage == CoverageMode::Sparse && working.len() == logical_orig.len() {
+        for (i, (&orig_b, &new_b)) in logical_orig.iter().zip(working.iter()).enumerate() {
+            if orig_b != new_b {
+                let is_authorized = authorized.iter().any(|&(s, e)| i >= s && i < e);
+                if !is_authorized {
+                    return Err(SchemaError::ConservationViolation {
+                        offset: i,
+                        expected: orig_b,
+                        actual: new_b,
+                    });
+                }
+            }
+        }
+    }
+
+    apply_transforms_reverse(&schema.transforms, &working, hooks)
+}

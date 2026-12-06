@@ -452,6 +452,16 @@ impl Crc32Params {
         swap_bytes: false,
     };
 
+    /// MSB-first CRC-32 with polynomial `0x04C1_1DB7`, zero seed, and no final XOR.
+    /// Check value: `0x89A1_897F`.
+    pub const MSB_INIT0: Self = Self {
+        polynomial: CRC32_MPEG2_POLYNOMIAL,
+        seed: 0x0000_0000,
+        xor_out: 0x0000_0000,
+        reflected: false,
+        swap_bytes: false,
+    };
+
     /// CRC-32/ISCSI (Castagnoli / CRC-32C). Check value: `0xE306_9283`.
     pub const CRC32C: Self = Self {
         polynomial: CRC32C_POLYNOMIAL,
@@ -778,9 +788,24 @@ pub struct Adler32 {
 }
 
 impl Adler32 {
-    /// Start an Adler-32 calculation.
+    /// Start an Adler-32 calculation with the standard RFC 1950 initial value (`1`).
+    #[must_use]
     pub const fn new() -> Self {
         Self { a: 1, b: 0 }
+    }
+
+    /// Start an Adler-32 calculation with an explicit initial state `init`.
+    ///
+    /// The low 16 bits seed `a` and the high 16 bits seed `b`, each reduced
+    /// modulo `65521`. Pass `1` for standard RFC 1950 Adler-32, `0` for
+    /// zero-seeded variants, or a previous [`Self::finish`] value to continue
+    /// a chained stream.
+    #[must_use]
+    pub const fn with_init(init: u32) -> Self {
+        Self {
+            a: (init & 0xFFFF) % ADLER32_MODULUS,
+            b: (init >> 16) % ADLER32_MODULUS,
+        }
     }
 
     /// Incorporate another byte sequence.
@@ -817,6 +842,14 @@ impl Default for Adler32 {
 /// Compute the Adler-32 checksum used by RFC 1950 zlib streams.
 pub fn adler32(bytes: &[u8]) -> u32 {
     let mut checksum = Adler32::new();
+    checksum.update(bytes);
+    checksum.finish()
+}
+
+/// Compute an Adler-32 checksum with an explicit initial state `init`.
+#[must_use]
+pub fn adler32_with_init(bytes: &[u8], init: u32) -> u32 {
+    let mut checksum = Adler32::with_init(init);
     checksum.update(bytes);
     checksum.finish()
 }
@@ -1755,6 +1788,132 @@ where
     f(&copy)
 }
 
+/// Streaming wrapping little-endian `u32` word sum folded once into a 16-bit checksum.
+///
+/// Accumulates every full 4-byte little-endian `u32` word using wrapping 32-bit
+/// addition, buffering partial `< 4`-byte fragments across [`Self::update`]
+/// calls. On finalization, any trailing `< 4` leftover bytes are ignored and
+/// the 32-bit sum is folded once to 16 bits:
+/// `((sum & 0xFFFF) + (sum >> 16)) as u16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldedLe32 {
+    sum: u32,
+    pending: [u8; 3],
+    pending_len: u8,
+}
+
+impl FoldedLe32 {
+    /// Start a folded LE `u32` sum from zero.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_seed(0)
+    }
+
+    /// Start a folded LE `u32` sum from an explicit 32-bit `seed`.
+    #[must_use]
+    pub const fn with_seed(seed: u32) -> Self {
+        Self {
+            sum: seed,
+            pending: [0; 3],
+            pending_len: 0,
+        }
+    }
+
+    /// Incorporate another byte sequence into the running 32-bit word sum.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut sum = self.sum;
+        if self.pending_len > 0 {
+            let have = usize::from(self.pending_len);
+            let need = 4 - have;
+            if bytes.len() < need {
+                self.pending[have..have + bytes.len()].copy_from_slice(bytes);
+                self.pending_len += bytes.len() as u8;
+                return;
+            }
+            let mut word = [0u8; 4];
+            word[..have].copy_from_slice(&self.pending[..have]);
+            word[have..].copy_from_slice(&bytes[..need]);
+            sum = sum.wrapping_add(u32::from_le_bytes(word));
+            self.pending_len = 0;
+            bytes = &bytes[need..];
+        }
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        for &word in chunks {
+            sum = sum.wrapping_add(u32::from_le_bytes(word));
+        }
+        if !rem.is_empty() {
+            self.pending[..rem.len()].copy_from_slice(rem);
+            self.pending_len = rem.len() as u8;
+        }
+        self.sum = sum;
+    }
+
+    /// Return the unfinalized wrapping 32-bit word sum.
+    #[must_use]
+    pub const fn raw_sum(self) -> u32 {
+        self.sum
+    }
+
+    /// Fold the 32-bit word sum once into a 16-bit checksum:
+    /// `((sum & 0xFFFF) + (sum >> 16)) as u16`.
+    #[must_use]
+    pub const fn finish(self) -> u16 {
+        ((self.sum & 0xFFFF).wrapping_add(self.sum >> 16)) as u16
+    }
+}
+
+impl Default for FoldedLe32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compute the single-folded little-endian `u32` word sum checksum over `bytes`.
+///
+/// Any trailing `< 4` bytes are ignored.
+#[must_use]
+pub fn folded_le32(bytes: &[u8]) -> u16 {
+    let mut state = FoldedLe32::new();
+    state.update(bytes);
+    state.finish()
+}
+
+/// Pluggable provider for variable-width byte digests (such as cryptographic
+/// hashes or keyed MACs) without adding hash dependencies to `formatkit-core`.
+///
+/// Algorithm names are caller-defined lowercase identifiers (for example
+/// `"md5"`, `"sha1"`, `"sha256"`, or `"hmac_sha1"`). Unrecognized algorithms
+/// should return [`crate::Error::Unsupported`].
+pub trait DigestProvider {
+    /// Compute an unkeyed digest identified by `algorithm` over `data` and
+    /// return the raw digest bytes.
+    fn digest(&self, algorithm: &str, data: &[u8]) -> crate::Result<Vec<u8>>;
+
+    /// Compute a keyed digest (such as an HMAC) identified by `algorithm` over
+    /// `data` using `key`.
+    ///
+    /// The default implementation returns [`crate::Error::Unsupported`].
+    fn keyed_digest(&self, algorithm: &str, key: &[u8], data: &[u8]) -> crate::Result<Vec<u8>> {
+        let _ = (key, data);
+        Err(crate::Error::Unsupported(format!(
+            "keyed digest algorithm `{algorithm}`"
+        )))
+    }
+}
+
+impl<T: DigestProvider + ?Sized> DigestProvider for &T {
+    fn digest(&self, algorithm: &str, data: &[u8]) -> crate::Result<Vec<u8>> {
+        (**self).digest(algorithm, data)
+    }
+
+    fn keyed_digest(&self, algorithm: &str, key: &[u8], data: &[u8]) -> crate::Result<Vec<u8>> {
+        (**self).keyed_digest(algorithm, key, data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2420,5 +2579,114 @@ mod arithmetic_checksum_tests {
             |_| {},
         )
         .is_err());
+    }
+
+    #[test]
+    fn adler32_with_init_supports_zero_seed_and_chaining() {
+        // init = 1 matches standard RFC 1950 Adler-32.
+        assert_eq!(adler32_with_init(b"123456789", 1), adler32(b"123456789"));
+        assert_eq!(adler32_with_init(b"", 1), 1);
+
+        // init = 0 starts from (a=0, b=0).
+        assert_eq!(adler32_with_init(b"", 0), 0);
+        // For b"AB" = [65, 66] with init 0:
+        // after 65: a = 65, b = 65
+        // after 66: a = 131, b = 196
+        assert_eq!(adler32_with_init(b"AB", 0), (196 << 16) | 131);
+
+        // Chaining via with_init reproduces single-pass calculation.
+        let part1 = adler32_with_init(b"1234", 0);
+        let chained = adler32_with_init(b"56789", part1);
+        assert_eq!(chained, adler32_with_init(b"123456789", 0));
+
+        // Values >= 65521 in either 16-bit half are reduced safely.
+        let mut high_init = Adler32::with_init(0xFFFF_FFFF);
+        assert_eq!(high_init.finish(), (14 << 16) | 14);
+        high_init.update(&[1u8; 6000]);
+        assert!((high_init.finish() & 0xFFFF) < ADLER32_MODULUS);
+        assert!((high_init.finish() >> 16) < ADLER32_MODULUS);
+    }
+
+    #[test]
+    fn folded_le32_matches_manual_sum_and_streams_across_boundaries() {
+        let words = [0x0001_FFFFu32, 0x0002_0001u32, 0xFFFF_FFFFu32];
+        let mut bytes = Vec::new();
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let expected_sum = words
+            .iter()
+            .copied()
+            .fold(0u32, |acc, w| acc.wrapping_add(w));
+        let expected = ((expected_sum & 0xFFFF) + (expected_sum >> 16)) as u16;
+        assert_eq!(folded_le32(&bytes), expected);
+
+        // Single-fold drops carry out of bit 16 (distinct from ones'-complement).
+        let carry_word = 0xFFFF_FFFFu32.to_le_bytes();
+        // (0xFFFF + 0xFFFF) = 0x1FFFE -> masked to u16 = 0xFFFE
+        assert_eq!(folded_le32(&carry_word), 0xFFFE);
+
+        // Streaming byte-by-byte and in odd chunks matches one-shot.
+        let mut byte_by_byte = FoldedLe32::new();
+        for b in &bytes {
+            byte_by_byte.update(core::slice::from_ref(b));
+        }
+        assert_eq!(byte_by_byte.raw_sum(), expected_sum);
+        assert_eq!(byte_by_byte.finish(), expected);
+
+        let mut chunked = FoldedLe32::new();
+        chunked.update(&bytes[..3]);
+        chunked.update(&bytes[3..5]);
+        chunked.update(&bytes[5..]);
+        assert_eq!(chunked.finish(), expected);
+
+        // Trailing < 4 bytes are ignored.
+        let mut with_tail = bytes.clone();
+        with_tail.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        assert_eq!(folded_le32(&with_tail), expected);
+    }
+
+    #[test]
+    fn crc32_msb_init0_matches_reference_check_value() {
+        assert_eq!(Crc32Params::MSB_INIT0.compute(b""), 0);
+        // POSIX/CKSUM (poly 0x04C1_1DB7, init 0, xor_out 0xFFFF_FFFF) has check
+        // value 0x765E_7680 for b"123456789"; without xor_out it is !0x765E_7680.
+        assert_eq!(Crc32Params::MSB_INIT0.compute(b"123456789"), 0x89A1_897F);
+        // Existing BZIP2 and MPEG2 remain unchanged.
+        assert_eq!(Crc32Params::BZIP2.compute(b"123456789"), 0xFC89_1918);
+        assert_eq!(Crc32Params::MPEG2.compute(b"123456789"), 0x0376_E6E7);
+    }
+
+    #[test]
+    fn digest_provider_trait_supports_dyn_dispatch_and_default_keyed() {
+        struct DummyProvider;
+
+        impl DigestProvider for DummyProvider {
+            fn digest(&self, algorithm: &str, data: &[u8]) -> crate::Result<Vec<u8>> {
+                match algorithm {
+                    "xor8" => Ok(vec![xor_bytes(data)]),
+                    other => Err(crate::Error::Unsupported(format!(
+                        "digest algorithm `{other}`"
+                    ))),
+                }
+            }
+        }
+
+        let provider = DummyProvider;
+        let dyn_ref: &dyn DigestProvider = &provider;
+        assert_eq!(dyn_ref.digest("xor8", &[0x12, 0x34]).unwrap(), vec![0x26]);
+        assert!(matches!(
+            dyn_ref.digest("unknown", b"abc"),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            dyn_ref.keyed_digest("hmac_sha1", b"key", b"msg"),
+            Err(crate::Error::Unsupported(_))
+        ));
+
+        fn call_generic<P: DigestProvider>(p: P) -> Vec<u8> {
+            p.digest("xor8", &[0xAA, 0x55]).unwrap()
+        }
+        assert_eq!(call_generic(&provider), vec![0xFF]);
     }
 }

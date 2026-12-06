@@ -97,8 +97,11 @@ pub use ranges::{
     audit_exact_tiling, audit_ordered_contiguous_run, audit_ordered_non_overlapping,
     checked_align_up_u64, child_run, nondecreasing_successor_ranges, strict_successor_ranges,
 };
-pub use records::FixedRecords;
-pub use spec::{IntFieldSpec, IntWidth, LayoutError, OffsetBase, PackPolicy};
+pub use records::{FixedRecords, RuntimeFixedRecords};
+pub use spec::{
+    decode_packed_bcd, encode_packed_bcd, FixedPointSpec, IntFieldSpec, IntWidth, LayoutError,
+    OffsetBase, PackPolicy,
+};
 pub use tables::{
     pack_counted_offset_array, pack_fixed_record_table, pack_fixed_record_table_with_post_table,
     AlignedSizeChain, AlignedSizeCursor, AlignedSizeExtent, CountedBoundaryTable,

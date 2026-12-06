@@ -18,6 +18,7 @@
 //! - `lzma` → LZMA-alone decoding in `formatkit-codec` (implies `std`)
 //! - `patch` → `patch` (`formatkit-patch`)
 //! - `gltf` → `gltf` (`formatkit-gltf`): declarative handle-typed glTF 2.0 `.glb`/split builder and transforms
+//! - `schema` → `schema` (`formatkit-schema`): declarative binary schema IR, verifier, and round-trip editor (plus `schema-json` for JSON support)
 //! - `corpus` → `corpus` (`formatkit-corpus`) and `corpus_test` (`formatkit-corpus-test`)
 //!
 //! `std` (default) enables the standard-library services of every enabled
@@ -48,3 +49,5 @@ pub use formatkit_patch as patch;
 #[cfg(feature = "pixel")]
 pub use formatkit_pixel as pixel;
 pub use formatkit_runtime as runtime;
+#[cfg(feature = "schema")]
+pub use formatkit_schema as schema;

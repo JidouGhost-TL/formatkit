@@ -1,0 +1,30 @@
+[package]
+name = "formatkit-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Declarative binary schema IR, verifier, and round-trip editing engine"
+keywords = ["binary", "schema", "parsing", "patching", "no-std"]
+categories = ["parsing", "encoding", "no-std"]
+
+[features]
+default = ["std"]
+std = [
+    "formatkit-core/std",
+    "formatkit-layout/std",
+    "serde?/std",
+    "serde_json?/std",
+]
+serde = ["dep:serde"]
+json = ["serde", "dep:serde_json"]
+csv = []
+
+[dependencies]
+formatkit-core = { workspace = true }
+formatkit-layout = { workspace = true }
+thiserror = { workspace = true }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }

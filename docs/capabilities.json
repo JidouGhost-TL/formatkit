@@ -1061,6 +1061,66 @@
       "use_when": "Decomposing 3x3 linear transforms into glTF rotation quaternions and scales with caller-controlled degeneracy handling.",
       "avoid_when": "Basic fixed-point Q12 math or quaternion multiplication (use formatkit_core::math).",
       "feature_gate": "formatkit/gltf; formatkit-gltf/std (default) or formatkit-gltf/libm"
+    },
+    {
+      "crate": "formatkit-schema",
+      "module": "ir",
+      "path": "formatkit_schema::ir::{SchemaDoc, CoverageMode, GuardSpec, TransformSpec, SlotSpec, CopyGroup, ChecksumSpec, ChecksumAlgorithm, BodySpec, FieldSpec, FieldType, PointerEncoding, RelayoutPolicy}",
+      "summary": "Versioned declarative binary schema IR (formatkit.schema/1) unifying sparse layouts, fixed-stride record tables with tagged unions, lookup tables, pointer tables, containers, and segmented compositions.",
+      "domain_aliases": ["binary schema", "declarative layout", "schema IR", "record table schema", "save file schema", "pointer table schema"],
+      "use_when": "Defining reusable, data-driven binary schemas for tables, lookup tables, pointer graphs, archives, or sparse save files.",
+      "avoid_when": "Implementing a single compile-time concrete parser without runtime schema metadata (use formatkit-layout directly).",
+      "feature_gate": "formatkit/schema"
+    },
+    {
+      "crate": "formatkit-schema",
+      "module": "decode",
+      "path": "formatkit_schema::decode::{decode, DecodedDoc}",
+      "summary": "Schema-driven binary decoder executing outer guards, reversible transforms, inner guards, all six BodySpec archetypes, CoverageMode::Exact tiling audits, and checksum verification.",
+      "domain_aliases": ["schema decode", "declarative parser", "table decoder", "save decoder"],
+      "use_when": "Decoding resident binary blobs into a neutral Value tree with claimed-byte provenance and unclaimed-gap preservation.",
+      "avoid_when": "Streaming disc-scale archives lazily (use formatkit-archive and RangeSource).",
+      "feature_gate": "formatkit/schema"
+    },
+    {
+      "crate": "formatkit-schema",
+      "module": "patch",
+      "path": "formatkit_schema::patch::{patch, FieldEdit}",
+      "summary": "Round-trip-safe schema patcher supporting validated EditPlan in-place edits, PlacementCanvas and RebuildPool pointer-table relayout, CopyGroup mirror sync, ordered checksum re-signing, and sparse byte conservation checks.",
+      "domain_aliases": ["schema patch", "round-trip editor", "save editor", "table patcher", "pointer relayout"],
+      "use_when": "Applying typed field, row, LUT, or pointer-table edits while preserving unmapped bytes, unclaimed gaps, and checksums.",
+      "avoid_when": "Applying raw byte-offset patches without schema validation (use formatkit_layout::EditPlan).",
+      "feature_gate": "formatkit/schema"
+    },
+    {
+      "crate": "formatkit-schema",
+      "module": "verify",
+      "path": "formatkit_schema::verify::{verify, VerificationReport, VerificationIssue}",
+      "summary": "Non-failing structured verifier reporting guard status, checksum status, coverage/tiling audits, field bounds, LUT invariants, and host validator results.",
+      "domain_aliases": ["schema verify", "validation report", "LUT invariant check", "save verifier"],
+      "use_when": "Auditing binary files against a schema and collecting all diagnostics in a single structured report.",
+      "avoid_when": "Fail-fast decoding is desired (use formatkit_schema::decode).",
+      "feature_gate": "formatkit/schema"
+    },
+    {
+      "crate": "formatkit-schema",
+      "module": "checksum",
+      "path": "formatkit_schema::checksum::{compute_checksum, verify_checksum, resign_checksums, ChecksumStatus}",
+      "summary": "Multi-range checksum and pluggable digest evaluator supporting zero_stored_field, seed/xor_out overrides, and ordered re-signing.",
+      "domain_aliases": ["multi-range checksum", "save checksum", "re-sign checksums", "zero stored field"],
+      "use_when": "Verifying or re-signing declarative ChecksumSpec entries over multiple byte ranges.",
+      "avoid_when": "Computing a single raw checksum primitive directly (use formatkit_core::checksum).",
+      "feature_gate": "formatkit/schema"
+    },
+    {
+      "crate": "formatkit-schema",
+      "module": "value",
+      "path": "formatkit_schema::value::{Value, records_to_csv, lut_to_csv, csv_to_edits}",
+      "summary": "Neutral decoded value tree with decoupled TextEntry raw-byte framing, optional JSON conversion, and zero-dependency RFC-4180 CSV export/import.",
+      "domain_aliases": ["value tree", "schema JSON", "schema CSV", "RFC-4180 CSV"],
+      "use_when": "Interchanging decoded schema documents with JSON editors, spreadsheets, or host UIs.",
+      "avoid_when": "Working directly with strongly typed Rust structs.",
+      "feature_gate": "formatkit/schema; optional formatkit-schema/json and formatkit-schema/csv"
     }
   ]
 }

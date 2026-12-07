@@ -1,6 +1,6 @@
 //! Schema decoding, guard evaluation, reversible byte transforms, and coverage audits.
 
-use crate::checksum::{verify_checksum, ChecksumStatus};
+use crate::checksum::{checksum_condition_holds, verify_checksum, ChecksumStatus};
 use crate::ir::*;
 use crate::prelude::*;
 use crate::value::Value;
@@ -717,47 +717,414 @@ pub(crate) fn encode_pointer(
 /// Decode raw string bytes according to `encoding`.
 ///
 /// Returns `Ok(Some(text))` on clean decode, `Ok(None)` when a charmap is
+fn decode_shift_jis_ignore(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        let lead = raw[index];
+        if lead < 0x80 {
+            out.push(char::from(lead));
+            index += 1;
+            continue;
+        }
+        if formatkit_core::text::is_halfwidth_katakana(lead) {
+            out.push(
+                char::from_u32(0xFF61 + u32::from(lead - 0xA1)).expect("halfwidth katakana scalar"),
+            );
+            index += 1;
+            continue;
+        }
+        if let Some(&trail) = raw.get(index + 1) {
+            if let Some(ch) = formatkit_core::text::decode_jis0208_pair(lead, trail) {
+                out.push(ch);
+                index += 2;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+fn decode_cp932_ignore(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        let lead = raw[index];
+        match lead {
+            0x00..=0x80 => {
+                out.push(char::from(lead));
+                index += 1;
+            }
+            0xA1..=0xDF => {
+                out.push(
+                    char::from_u32(0xFF61 + u32::from(lead - 0xA1))
+                        .expect("halfwidth katakana scalar"),
+                );
+                index += 1;
+            }
+            0x81..=0x9F | 0xE0..=0xFC => {
+                if let Some(&trail) = raw.get(index + 1) {
+                    if let Some(ch) = formatkit_core::text::decode_cp932_pair(lead, trail) {
+                        out.push(ch);
+                        index += 2;
+                    } else if trail <= 0x7F {
+                        index += 1;
+                    } else {
+                        index += 2;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+fn decode_euc_jp(raw: &[u8], on_error: TextErrorPolicy) -> Result<String, SchemaError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        let b1 = raw[index];
+        if b1 < 0x80 {
+            out.push(char::from(b1));
+            index += 1;
+            continue;
+        }
+        if b1 == 0x8E {
+            if let Some(&b2) = raw.get(index + 1) {
+                if (0xA1..=0xDF).contains(&b2) {
+                    out.push(
+                        char::from_u32(0xFF61 + u32::from(b2 - 0xA1))
+                            .expect("halfwidth katakana scalar"),
+                    );
+                    index += 2;
+                    continue;
+                }
+            }
+            match on_error {
+                TextErrorPolicy::Strict => {
+                    return Err(SchemaError::Encoding(format!(
+                        "invalid EUC-JP SS2 sequence at offset {index}"
+                    )));
+                }
+                TextErrorPolicy::Replace => out.push('\u{FFFD}'),
+                TextErrorPolicy::Ignore => {}
+            }
+            index += 1;
+            continue;
+        }
+        if (0xA1..=0xFE).contains(&b1) {
+            if let Some(&b2) = raw.get(index + 1) {
+                if (0xA1..=0xFE).contains(&b2) {
+                    let ku = b1 - 0xA0;
+                    let ten = b2 - 0xA0;
+                    if let Some([lead, trail]) = formatkit_core::text::ku_ten_to_shift_jis(ku, ten)
+                    {
+                        if let Some(ch) = formatkit_core::text::decode_jis0208_pair(lead, trail) {
+                            out.push(ch);
+                            index += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            match on_error {
+                TextErrorPolicy::Strict => {
+                    return Err(SchemaError::Encoding(format!(
+                        "invalid EUC-JP byte sequence at offset {index}"
+                    )));
+                }
+                TextErrorPolicy::Replace => out.push('\u{FFFD}'),
+                TextErrorPolicy::Ignore => {}
+            }
+            if raw
+                .get(index + 1)
+                .is_some_and(|&b2| (0xA1..=0xFE).contains(&b2))
+            {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        match on_error {
+            TextErrorPolicy::Strict => {
+                return Err(SchemaError::Encoding(format!(
+                    "invalid EUC-JP byte {b1:#04x} at offset {index}"
+                )));
+            }
+            TextErrorPolicy::Replace => out.push('\u{FFFD}'),
+            TextErrorPolicy::Ignore => {}
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn encode_shift_jis_char(ch: char) -> Option<([u8; 2], usize)> {
+    let cp = ch as u32;
+    if cp <= 0x7F {
+        return Some(([cp as u8, 0], 1));
+    }
+    if (0xFF61..=0xFF9F).contains(&cp) {
+        return Some(([0xA1 + (cp - 0xFF61) as u8, 0], 1));
+    }
+    let override_pair = match ch {
+        '\u{301C}' => Some([0x81, 0x60]),
+        '\u{2016}' => Some([0x81, 0x61]),
+        '\u{2212}' => Some([0x81, 0x7C]),
+        '\u{00A2}' => Some([0x81, 0x91]),
+        '\u{00A3}' => Some([0x81, 0x92]),
+        '\u{00AC}' => Some([0x81, 0xCA]),
+        _ => None,
+    };
+    if let Some(pair) = override_pair {
+        return Some((pair, 2));
+    }
+    let (bytes, len) = formatkit_core::text::encode_cp932_char(ch)?;
+    if len == 2 && formatkit_core::text::decode_jis0208_pair(bytes[0], bytes[1]) == Some(ch) {
+        Some((bytes, 2))
+    } else {
+        None
+    }
+}
+
+fn encode_shift_jis(text: &str) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let Some((bytes, len)) = encode_shift_jis_char(ch) else {
+            return Err(SchemaError::Encoding(format!(
+                "character `{ch}` cannot be encoded in Shift-JIS (JIS X 0208)"
+            )));
+        };
+        out.extend_from_slice(&bytes[..len]);
+    }
+    Ok(out)
+}
+
+fn encode_euc_jp(text: &str) -> Result<Vec<u8>, SchemaError> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp <= 0x7F {
+            out.push(cp as u8);
+            continue;
+        }
+        if (0xFF61..=0xFF9F).contains(&cp) {
+            out.push(0x8E);
+            out.push(0xA1 + (cp - 0xFF61) as u8);
+            continue;
+        }
+        let Some(([lead, trail], 2)) = encode_shift_jis_char(ch) else {
+            return Err(SchemaError::Encoding(format!(
+                "character `{ch}` cannot be encoded in EUC-JP"
+            )));
+        };
+        let Some((ku, ten)) = formatkit_core::text::shift_jis_to_ku_ten(lead, trail) else {
+            return Err(SchemaError::Encoding(format!(
+                "character `{ch}` cannot be encoded in EUC-JP"
+            )));
+        };
+        out.push(ku + 0xA0);
+        out.push(ten + 0xA0);
+    }
+    Ok(out)
+}
+
+fn decode_utf16_with_policy(
+    raw: &[u8],
+    big_endian: bool,
+    on_error: TextErrorPolicy,
+) -> Result<String, SchemaError> {
+    let mut chunks = raw.chunks_exact(2);
+    let units: Vec<u16> = chunks
+        .by_ref()
+        .map(|c| {
+            if big_endian {
+                u16::from_be_bytes([c[0], c[1]])
+            } else {
+                u16::from_le_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let has_trailing = !chunks.remainder().is_empty();
+    match on_error {
+        TextErrorPolicy::Strict => {
+            if has_trailing {
+                return Err(SchemaError::Encoding(
+                    "UTF-16 byte slice has odd length".into(),
+                ));
+            }
+            String::from_utf16(&units)
+                .map_err(|_| SchemaError::Encoding("invalid UTF-16 surrogate sequence".into()))
+        }
+        TextErrorPolicy::Replace => {
+            let mut out = String::with_capacity(units.len());
+            for item in char::decode_utf16(units) {
+                out.push(item.unwrap_or('\u{FFFD}'));
+            }
+            if has_trailing {
+                out.push('\u{FFFD}');
+            }
+            Ok(out)
+        }
+        TextErrorPolicy::Ignore => {
+            let mut out = String::with_capacity(units.len());
+            for ch in char::decode_utf16(units).flatten() {
+                out.push(ch);
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Decode raw bytes according to `encoding` and `on_error` policy.
+pub(crate) fn decode_text_with_policy(
+    raw: &[u8],
+    encoding: &TextEncoding,
+    on_error: TextErrorPolicy,
+    hooks: &dyn SchemaHooks,
+) -> Result<String, SchemaError> {
+    match encoding {
+        TextEncoding::Ascii => match on_error {
+            TextErrorPolicy::Strict => {
+                if raw.iter().all(u8::is_ascii) {
+                    core::str::from_utf8(raw)
+                        .map(ToOwned::to_owned)
+                        .map_err(|e| SchemaError::Encoding(e.to_string()))
+                } else {
+                    Err(SchemaError::Encoding(
+                        "non-ASCII byte in ASCII text field".into(),
+                    ))
+                }
+            }
+            TextErrorPolicy::Replace => Ok(raw
+                .iter()
+                .map(|&b| {
+                    if b.is_ascii() {
+                        char::from(b)
+                    } else {
+                        '\u{FFFD}'
+                    }
+                })
+                .collect()),
+            TextErrorPolicy::Ignore => Ok(raw
+                .iter()
+                .filter(|b| b.is_ascii())
+                .map(|&b| char::from(b))
+                .collect()),
+        },
+        TextEncoding::Latin1 => Ok(raw.iter().map(|&b| char::from(b)).collect()),
+        TextEncoding::Utf8 => match on_error {
+            TextErrorPolicy::Strict => core::str::from_utf8(raw)
+                .map(ToOwned::to_owned)
+                .map_err(|e| SchemaError::Encoding(e.to_string())),
+            TextErrorPolicy::Replace => {
+                let mut out = String::with_capacity(raw.len());
+                for chunk in raw.utf8_chunks() {
+                    out.push_str(chunk.valid());
+                    if !chunk.invalid().is_empty() {
+                        out.push('\u{FFFD}');
+                    }
+                }
+                Ok(out)
+            }
+            TextErrorPolicy::Ignore => {
+                let mut out = String::with_capacity(raw.len());
+                for chunk in raw.utf8_chunks() {
+                    out.push_str(chunk.valid());
+                }
+                Ok(out)
+            }
+        },
+        TextEncoding::Utf16Le => decode_utf16_with_policy(raw, false, on_error),
+        TextEncoding::Utf16Be => decode_utf16_with_policy(raw, true, on_error),
+        TextEncoding::ShiftJis => match on_error {
+            TextErrorPolicy::Strict => formatkit_core::text::decode_shift_jis_jis0208(raw)
+                .map_err(|e| SchemaError::Encoding(e.to_string())),
+            TextErrorPolicy::Replace => {
+                Ok(formatkit_core::text::decode_shift_jis_jis0208_lossy(raw))
+            }
+            TextErrorPolicy::Ignore => Ok(decode_shift_jis_ignore(raw)),
+        },
+        TextEncoding::Cp932 => match on_error {
+            TextErrorPolicy::Strict => formatkit_core::text::decode_cp932(raw)
+                .map_err(|e| SchemaError::Encoding(e.to_string())),
+            TextErrorPolicy::Replace => Ok(formatkit_core::text::decode_cp932_lossy(raw)),
+            TextErrorPolicy::Ignore => Ok(decode_cp932_ignore(raw)),
+        },
+        TextEncoding::EucJp => decode_euc_jp(raw, on_error),
+        TextEncoding::Charmap { name } => {
+            let map = hooks
+                .charmap(name)
+                .ok_or_else(|| SchemaError::HookMissing {
+                    kind: "charmap",
+                    name: name.clone(),
+                })?;
+            match map.decode(raw) {
+                Ok(decoded) => Ok(decoded.text),
+                Err(err) => match on_error {
+                    TextErrorPolicy::Strict => Err(SchemaError::Encoding(err.to_string())),
+                    TextErrorPolicy::Replace => {
+                        let mut out = String::new();
+                        for &b in raw {
+                            if let Ok(d) = map.decode(&[b]) {
+                                out.push_str(&d.text);
+                            } else {
+                                out.push('\u{FFFD}');
+                            }
+                        }
+                        Ok(out)
+                    }
+                    TextErrorPolicy::Ignore => {
+                        let mut out = String::new();
+                        for &b in raw {
+                            if let Ok(d) = map.decode(&[b]) {
+                                out.push_str(&d.text);
+                            }
+                        }
+                        Ok(out)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Decode raw bytes according to `encoding`, returning `None` if a charmap is
 /// missing or bytes cannot be decoded losslessly (for decoupled raw framing).
 pub(crate) fn decode_text_lossy(
     raw: &[u8],
     encoding: &TextEncoding,
     hooks: &dyn SchemaHooks,
 ) -> Option<String> {
-    match encoding {
-        TextEncoding::Ascii => {
-            if raw.iter().all(u8::is_ascii) {
-                core::str::from_utf8(raw).ok().map(ToOwned::to_owned)
-            } else {
-                None
-            }
-        }
-        TextEncoding::Latin1 => Some(raw.iter().map(|&b| char::from(b)).collect()),
-        TextEncoding::Utf8 => core::str::from_utf8(raw).ok().map(ToOwned::to_owned),
-        TextEncoding::Utf16Le => {
-            if !raw.len().is_multiple_of(2) {
-                return None;
-            }
-            let units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            String::from_utf16(&units).ok()
-        }
-        TextEncoding::Utf16Be => {
-            if !raw.len().is_multiple_of(2) {
-                return None;
-            }
-            let units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                .collect();
-            String::from_utf16(&units).ok()
-        }
-        TextEncoding::Charmap { name } => {
-            let map = hooks.charmap(name)?;
-            let decoded = map.decode(raw).ok()?;
-            Some(decoded.text)
-        }
+    decode_text_with_policy(raw, encoding, TextErrorPolicy::Strict, hooks).ok()
+}
+
+/// Validate optional `digits` on [`FieldType::PackedBcd`] and return the inclusive
+/// maximum value (`10^digits - 1`) when `digits <= 19`.
+pub(crate) fn packed_bcd_max_for_digits(
+    bytes: usize,
+    digits: Option<u8>,
+) -> Result<Option<u64>, SchemaError> {
+    let Some(d) = digits else {
+        return Ok(None);
+    };
+    let max_digits = bytes.saturating_mul(2);
+    if d == 0 || usize::from(d) > max_digits {
+        return Err(SchemaError::InvalidSchema(format!(
+            "PackedBcd digits {d} must be in 1..={max_digits} for {bytes}-byte storage"
+        )));
+    }
+    if d <= 19 {
+        Ok(Some(10u64.pow(u32::from(d)) - 1))
+    } else {
+        Ok(None)
     }
 }
 
@@ -804,6 +1171,10 @@ pub(crate) fn encode_text(
             }
             Ok(out)
         }
+        TextEncoding::ShiftJis => encode_shift_jis(text),
+        TextEncoding::Cp932 => formatkit_core::text::encode_cp932(text)
+            .map_err(|e| SchemaError::Encoding(e.to_string())),
+        TextEncoding::EucJp => encode_euc_jp(text),
         TextEncoding::Charmap { name } => {
             let map = hooks
                 .charmap(name)
@@ -1046,9 +1417,21 @@ pub(crate) fn decode_field_type(
             claim_len(claimed, len);
             Ok(Value::Float(val))
         }
-        FieldType::PackedBcd { bytes: len } => {
+        FieldType::PackedBcd { bytes: len, digits } => {
+            let max_val = packed_bcd_max_for_digits(*len, *digits)?;
             let slice = formatkit_core::bytes_at(region, offset, *len)?;
             let val = decode_packed_bcd(slice, endian)?;
+            if let Some(max) = max_val {
+                if val > max {
+                    return Err(SchemaError::BoundsViolation {
+                        path: path.into(),
+                        detail: format!(
+                            "packed BCD value {val} has non-zero unused high nibble (exceeds {}-digit max {max})",
+                            digits.unwrap_or(0)
+                        ),
+                    });
+                }
+            }
             claim_len(claimed, *len);
             Ok(Value::UInt(val))
         }
@@ -1126,6 +1509,7 @@ pub(crate) fn decode_field_type(
             encoding,
             pad,
             trim,
+            on_error,
         } => {
             let slice = formatkit_core::bytes_at(region, offset, *len)?;
             claim_len(claimed, *len);
@@ -1134,19 +1518,14 @@ pub(crate) fn decode_field_type(
             } else {
                 slice
             };
-            let text = decode_text_lossy(trimmed, encoding, hooks);
-            match text {
-                Some(s) => Ok(Value::String(s)),
-                None => Ok(Value::TextEntry {
-                    raw: trimmed.to_vec(),
-                    text: None,
-                }),
-            }
+            let text = decode_text_with_policy(trimmed, encoding, *on_error, hooks)?;
+            Ok(Value::String(text))
         }
         FieldType::TerminatedString {
             encoding,
             terminator,
             max_len,
+            on_error,
         } => {
             if terminator.is_empty() {
                 return Err(SchemaError::InvalidSchema(
@@ -1159,10 +1538,10 @@ pub(crate) fn decode_field_type(
                 Some(pos) => &slice[..pos],
                 None => slice,
             };
-            let text = decode_text_lossy(raw, encoding, hooks);
+            let text = decode_text_with_policy(raw, encoding, *on_error, hooks)?;
             Ok(Value::TextEntry {
                 raw: raw.to_vec(),
-                text,
+                text: Some(text),
             })
         }
         FieldType::Bytes { len } | FieldType::OpaqueBytes { len } => {
@@ -1339,6 +1718,7 @@ pub(crate) fn decode_target_payload(
             encoding,
             terminator,
             max_len,
+            on_error,
         } => {
             if terminator.is_empty() {
                 return Err(SchemaError::InvalidSchema(
@@ -1370,7 +1750,12 @@ pub(crate) fn decode_target_payload(
             )?;
             let claimed_slice = reader.bytes("terminated_string", offset, total_len)?;
             let raw = &claimed_slice[..pos];
-            let text = decode_text_lossy(raw, encoding, hooks);
+            let text = match on_error {
+                TextErrorPolicy::Strict => decode_text_lossy(raw, encoding, hooks),
+                TextErrorPolicy::Replace | TextErrorPolicy::Ignore => {
+                    Some(decode_text_with_policy(raw, encoding, *on_error, hooks)?)
+                }
+            };
             Ok(Value::TextEntry {
                 raw: raw.to_vec(),
                 text,
@@ -2536,6 +2921,9 @@ fn decode_with_depth(
 
     let mut checksum_results = Vec::with_capacity(schema.checksums.len());
     for spec in &schema.checksums {
+        if !checksum_condition_holds(spec, &transformed, schema.endian) {
+            continue;
+        }
         let status = verify_checksum(spec, &transformed, schema.endian, hooks)?;
         if !status.ok {
             return Err(SchemaError::ChecksumMismatch {

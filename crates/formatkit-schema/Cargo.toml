@@ -23,7 +23,7 @@ json = ["serde", "dep:serde_json"]
 csv = []
 
 [dependencies]
-formatkit-core = { workspace = true }
+formatkit-core = { workspace = true, features = ["shift-jis"] }
 formatkit-layout = { workspace = true }
 thiserror = { workspace = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }

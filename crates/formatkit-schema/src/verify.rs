@@ -1,6 +1,6 @@
 //! Structured schema verification reports.
 
-use crate::checksum::{verify_checksum, ChecksumStatus};
+use crate::checksum::{checksum_condition_holds, verify_checksum, ChecksumStatus};
 use crate::decode::{
     apply_transforms_forward, audit_coverage, check_guards, decode_body_with_issues,
 };
@@ -110,8 +110,11 @@ pub fn verify(schema: &SchemaDoc, bytes: &[u8], hooks: &dyn SchemaHooks) -> Veri
         return report;
     }
 
-    // Verify checksums even if body issues exist.
+    // Verify checksums even if body issues exist (skipping inactive conditional checksums).
     for spec in &schema.checksums {
+        if !checksum_condition_holds(spec, &transformed, schema.endian) {
+            continue;
+        }
         match verify_checksum(spec, &transformed, schema.endian, hooks) {
             Ok(status) => {
                 if !status.ok {

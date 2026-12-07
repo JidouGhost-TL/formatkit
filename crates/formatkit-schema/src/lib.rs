@@ -94,7 +94,7 @@ pub enum SchemaError {
     /// A named host hook or provider was required but not supplied.
     #[error("missing {kind} hook `{name}`")]
     HookMissing {
-        /// Hook category (`"digest"`, `"transform"`, `"codec"`, `"validator"`, `"charmap"`).
+        /// Hook category (`"digest"`, `"checksum"`, `"transform"`, `"codec"`, `"validator"`, `"charmap"`).
         kind: &'static str,
         /// Requested hook or provider name.
         name: String,
@@ -168,6 +168,20 @@ pub trait SchemaHooks {
     /// Optional provider for variable-width byte digests (for example MD5, SHA-1, SHA-256).
     fn digest_provider(&self) -> Option<&dyn DigestProvider> {
         None
+    }
+
+    /// Compute a custom integer checksum using a named host hook.
+    fn checksum(
+        &self,
+        name: &str,
+        params: Option<&Value>,
+        data: &[u8],
+    ) -> Result<u64, SchemaError> {
+        let _ = (params, data);
+        Err(SchemaError::HookMissing {
+            kind: "checksum",
+            name: name.to_owned(),
+        })
     }
 
     /// Apply a named forward byte transform (on decode / before patching).

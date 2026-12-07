@@ -22,6 +22,20 @@ pub struct ChecksumStatus {
     pub actual: Vec<u8>,
 }
 
+/// Return `true` when `spec.condition` is absent or satisfied against `bytes`.
+pub(crate) fn checksum_condition_holds(
+    spec: &ChecksumSpec,
+    bytes: &[u8],
+    default_endian: Endian,
+) -> bool {
+    match &spec.condition {
+        None => true,
+        Some(guard) => {
+            crate::decode::check_guards(core::slice::from_ref(guard), bytes, default_endian).is_ok()
+        }
+    }
+}
+
 /// Materialize the covered byte stream for `spec`, zeroing the stored field
 /// bytes when `spec.zero_stored_field` is enabled.
 fn collect_covered_bytes(spec: &ChecksumSpec, bytes: &[u8]) -> Result<Vec<u8>, SchemaError> {
@@ -424,6 +438,7 @@ pub fn compute_checksum(
             st.update(&data);
             u64::from(st.finish())
         }
+        ChecksumAlgorithm::Hook { name, params } => hooks.checksum(name, params.as_ref(), &data)?,
         ChecksumAlgorithm::Digest { .. } => unreachable!(),
     };
 
@@ -457,7 +472,9 @@ pub fn verify_checksum(
     })
 }
 
-/// Recompute and write all `checksums` in order into `bytes`.
+/// Recompute and write all active `checksums` in order into `bytes`.
+///
+/// Checksums whose [`ChecksumSpec::condition`] does not hold are skipped.
 pub fn resign_checksums(
     checksums: &[ChecksumSpec],
     bytes: &mut [u8],
@@ -465,6 +482,9 @@ pub fn resign_checksums(
     hooks: &dyn SchemaHooks,
 ) -> Result<(), SchemaError> {
     for spec in checksums {
+        if !checksum_condition_holds(spec, bytes, default_endian) {
+            continue;
+        }
         let computed = compute_checksum(spec, bytes, default_endian, hooks)?;
         bytes[spec.stored_offset..spec.stored_offset + spec.stored_width]
             .copy_from_slice(&computed);

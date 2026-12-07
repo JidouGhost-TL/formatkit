@@ -460,7 +460,7 @@ impl ByteRange {
 }
 
 /// Declarative checksum descriptor verified on decode and re-signed on patch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -490,10 +490,14 @@ pub struct ChecksumSpec {
     /// Optional final XOR mask applied to integer checksums.
     #[cfg_attr(feature = "serde", serde(default))]
     pub xor_out: Option<u64>,
+    /// Optional guard condition; when present and not satisfied against the
+    /// logical buffer, verification and re-signing for this checksum are skipped.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub condition: Option<GuardSpec>,
 }
 
 /// Supported checksum and digest algorithms.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -613,6 +617,14 @@ pub enum ChecksumAlgorithm {
         /// Optional key for keyed digests (for example HMAC).
         #[cfg_attr(feature = "serde", serde(default))]
         key: Option<Vec<u8>>,
+    },
+    /// Pluggable custom integer checksum resolved via [`crate::SchemaHooks::checksum`].
+    Hook {
+        /// Hook identifier resolved via [`crate::SchemaHooks::checksum`].
+        name: String,
+        /// Optional structured parameters passed to the hook.
+        #[cfg_attr(feature = "serde", serde(default))]
+        params: Option<crate::Value>,
     },
 }
 
@@ -1021,6 +1033,9 @@ pub enum TargetPayloadSpec {
         /// Optional maximum byte length before terminator.
         #[cfg_attr(feature = "serde", serde(default))]
         max_len: Option<usize>,
+        /// Error handling policy for invalid byte sequences on decode.
+        #[cfg_attr(feature = "serde", serde(default))]
+        on_error: TextErrorPolicy,
     },
     /// Count-prefixed array of fixed-stride structured records.
     CountedRecords {
@@ -1292,6 +1307,11 @@ pub enum FieldType {
     PackedBcd {
         /// Number of packed BCD bytes (2 decimal digits per byte).
         bytes: usize,
+        /// Optional logical decimal digit count (`1..=bytes*2`). When smaller than
+        /// `bytes * 2` (for example an odd digit count), unused high nibbles must
+        /// be `0` on decode/verify and encoded values must be `< 10^digits`.
+        #[cfg_attr(feature = "serde", serde(default))]
+        digits: Option<u8>,
     },
     /// Bitfield slice inside an integer carrier of width `width`.
     Bitfield {
@@ -1332,6 +1352,9 @@ pub enum FieldType {
         /// Whether to strip trailing `pad` bytes on decode.
         #[cfg_attr(feature = "serde", serde(default = "default_true"))]
         trim: bool,
+        /// Error handling policy for invalid byte sequences on decode.
+        #[cfg_attr(feature = "serde", serde(default))]
+        on_error: TextErrorPolicy,
     },
     /// Delimiter-terminated string field bounded by `max_len`.
     TerminatedString {
@@ -1341,6 +1364,9 @@ pub enum FieldType {
         terminator: Vec<u8>,
         /// Maximum total bytes consumed (including terminator).
         max_len: usize,
+        /// Error handling policy for invalid byte sequences on decode.
+        #[cfg_attr(feature = "serde", serde(default))]
+        on_error: TextErrorPolicy,
     },
     /// Editable fixed-length raw byte array.
     Bytes {
@@ -1413,7 +1439,7 @@ impl FieldType {
                 64 => Some(8),
                 _ => None,
             },
-            Self::PackedBcd { bytes } => Some(*bytes),
+            Self::PackedBcd { bytes, .. } => Some(*bytes),
             Self::Bitfield { width, .. } | Self::Bitflags { width, .. } => Some(width.byte_len()),
             Self::BitfieldArray {
                 count,
@@ -1452,6 +1478,23 @@ impl FieldType {
     }
 }
 
+/// Policy governing how invalid byte sequences are handled during text decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum TextErrorPolicy {
+    /// Reject invalid byte sequences with a decode error (default).
+    #[default]
+    Strict,
+    /// Replace each invalid byte sequence with `U+FFFD` (replacement character).
+    Replace,
+    /// Skip invalid byte sequences.
+    Ignore,
+}
+
 /// Supported text encodings for string fields and pointer targets.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(
@@ -1461,7 +1504,7 @@ impl FieldType {
 )]
 #[non_exhaustive]
 pub enum TextEncoding {
-    /// 7-bit ASCII (invalid bytes cause a decode error or raw fallback).
+    /// 7-bit ASCII.
     Ascii,
     /// ISO-8859-1 / Latin-1 (lossless 1:1 byte-to-Unicode-scalar mapping).
     Latin1,
@@ -1472,6 +1515,12 @@ pub enum TextEncoding {
     Utf16Le,
     /// UTF-16 big-endian.
     Utf16Be,
+    /// JIS X 0208 Shift-JIS (standard JIS mappings without Windows-31J extensions).
+    ShiftJis,
+    /// CP932 / Windows-31J / WHATWG `shift_jis`.
+    Cp932,
+    /// EUC-JP (ASCII + JIS X 0208 + JIS X 0201 half-width katakana).
+    EucJp,
     /// Custom multi-byte [`formatkit_layout::Charmap`] resolved by name via [`crate::SchemaHooks`].
     Charmap {
         /// Charmap identifier.

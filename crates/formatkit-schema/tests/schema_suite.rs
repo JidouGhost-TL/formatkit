@@ -13,7 +13,7 @@ use formatkit_schema::{
     FieldUiMeta, GuardSpec, LutInvariants, Monotonicity, NamedSegment, NoopHooks, PointerEncoding,
     PointerIndexSpec, RelayoutPolicy, ScalarType, ScalarWidth, SchemaDoc, SchemaError, SchemaHooks,
     SegmentMapping, SentinelSpec, SlotSpec, TaggedUnionSpec, TargetPayloadSpec, TextEncoding,
-    TransformSpec, Value, VariantSpec,
+    TextErrorPolicy, TransformSpec, Value, VariantSpec,
 };
 
 /// 1. Fixed-stride record table + tagged union + sentinel row + Exact tiling + in-place patch
@@ -410,6 +410,7 @@ fn string_pointer_table_null_vs_empty_and_decoupled_raw_bytes() {
                 },
                 terminator: vec![0x00],
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::RebuildPool {
                 pool_base: 16,
@@ -685,7 +686,14 @@ fn sparse_save_transforms_copy_group_multi_checksums_and_conservation() {
         BodySpec::SparseFields {
             fields: vec![
                 FieldSpec::new("gold", 8, FieldType::U32),
-                FieldSpec::new("bcd_time", 12, FieldType::PackedBcd { bytes: 3 }),
+                FieldSpec::new(
+                    "bcd_time",
+                    12,
+                    FieldType::PackedBcd {
+                        bytes: 3,
+                        digits: None,
+                    },
+                ),
                 FieldSpec::new(
                     "signed_bit",
                     16,
@@ -779,6 +787,7 @@ fn sparse_save_transforms_copy_group_multi_checksums_and_conservation() {
             zero_stored_field: false,
             seed: Some(0),
             xor_out: None,
+            condition: None,
         },
         ChecksumSpec {
             name: "folded".into(),
@@ -790,6 +799,7 @@ fn sparse_save_transforms_copy_group_multi_checksums_and_conservation() {
             zero_stored_field: false,
             seed: None,
             xor_out: None,
+            condition: None,
         },
         ChecksumSpec {
             name: "sum16".into(),
@@ -801,6 +811,7 @@ fn sparse_save_transforms_copy_group_multi_checksums_and_conservation() {
             zero_stored_field: false,
             seed: None,
             xor_out: None,
+            condition: None,
         },
         ChecksumSpec {
             name: "bzip2_zeroed".into(),
@@ -812,6 +823,7 @@ fn sparse_save_transforms_copy_group_multi_checksums_and_conservation() {
             zero_stored_field: true,
             seed: None,
             xor_out: None,
+            condition: None,
         },
         ChecksumSpec {
             name: "digest8".into(),
@@ -828,6 +840,7 @@ fn sparse_save_transforms_copy_group_multi_checksums_and_conservation() {
             zero_stored_field: false,
             seed: None,
             xor_out: None,
+            condition: None,
         },
     ];
 
@@ -998,6 +1011,7 @@ fn extra_pointer_encodings_and_reversible_transforms() {
                 encoding: TextEncoding::Ascii,
                 terminator: vec![0],
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::InPlace,
         },
@@ -1136,6 +1150,7 @@ fn not_sum_u32_words_and_suffix_salted_digest() {
             zero_stored_field: false,
             seed: None,
             xor_out: None,
+            condition: None,
         },
         ChecksumSpec {
             name: "suffix_digest".into(),
@@ -1152,6 +1167,7 @@ fn not_sum_u32_words_and_suffix_salted_digest() {
             zero_stored_field: false,
             seed: None,
             xor_out: None,
+            condition: None,
         },
     ];
 
@@ -1370,6 +1386,7 @@ fn p0_2_empty_terminator_in_patch_pointer_table_returns_invalid_schema() {
                 encoding: TextEncoding::Ascii,
                 terminator: Vec::new(),
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::InPlace,
         },
@@ -1739,6 +1756,7 @@ fn p1_3_patch_evaluates_field_condition_on_stale_checksum_without_double_transfo
         zero_stored_field: false,
         seed: None,
         xor_out: None,
+        condition: None,
     });
 
     // Logical bytes: flag=0, secret=0x0001, stale checksum=0xFF (wrong!)
@@ -1799,6 +1817,7 @@ fn p1_4_canvas_relayout_decouples_shared_pointer_alias() {
                 encoding: TextEncoding::Ascii,
                 terminator: vec![0],
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::Canvas { fill_byte: 0x00 },
         },
@@ -2123,6 +2142,7 @@ fn r2_p0_2_utf16_terminator_alignment_and_embedded_rejection() {
                     encoding: TextEncoding::Utf16Le,
                     terminator: vec![0x00, 0x00],
                     max_len: 6,
+                    on_error: TextErrorPolicy::Strict,
                 },
             )],
         },
@@ -2160,6 +2180,7 @@ fn r2_p0_2_utf16_terminator_alignment_and_embedded_rejection() {
                     encoding: TextEncoding::Ascii,
                     terminator: vec![],
                     max_len: 4,
+                    on_error: TextErrorPolicy::Strict,
                 },
             )],
         },
@@ -2207,6 +2228,7 @@ fn r2_p0_3_segment_map_encode_pointer_overflow() {
                 encoding: TextEncoding::Ascii,
                 terminator: vec![0],
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
         },
@@ -2248,6 +2270,7 @@ fn r2_p0_4_verify_out_of_bounds_checksum_safe() {
         zero_stored_field: false,
         seed: None,
         xor_out: None,
+        condition: None,
     });
     let report = verify(&schema, &[1, 2], &NoopHooks);
     assert!(!report.ok);
@@ -2280,6 +2303,7 @@ fn r2_p0_5_pointer_table_unbounded_pool_base_and_alignment_rejected() {
                 encoding: TextEncoding::Ascii,
                 terminator: vec![0],
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::RebuildPool {
                 pool_base: 512 * 1024 * 1024,
@@ -2319,6 +2343,7 @@ fn r2_p0_5_pointer_table_unbounded_pool_base_and_alignment_rejected() {
                 encoding: TextEncoding::Ascii,
                 terminator: vec![0],
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
         },
@@ -2351,6 +2376,7 @@ fn r2_p1_utf16_fixed_string_pad_trim_and_patch() {
                     encoding: TextEncoding::Utf16Le,
                     pad: 0x20,
                     trim: true,
+                    on_error: TextErrorPolicy::Strict,
                 },
             )],
         },
@@ -2496,6 +2522,7 @@ fn r2_p1_in_place_and_canvas_overlap_conflicts() {
                     encoding: TextEncoding::Ascii,
                     terminator: vec![0],
                     max_len: None,
+                    on_error: TextErrorPolicy::Strict,
                 },
                 write_policy: policy,
             },
@@ -2560,6 +2587,7 @@ fn r2_p1_pointer_table_max_len_raw_bytes_len_and_linear_constraints() {
                 encoding: TextEncoding::Ascii,
                 terminator: vec![0],
                 max_len: Some(4),
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
         },
@@ -2638,6 +2666,7 @@ fn r2_p1_pointer_table_max_len_raw_bytes_len_and_linear_constraints() {
                 encoding: TextEncoding::Ascii,
                 terminator: vec![0],
                 max_len: None,
+                on_error: TextErrorPolicy::Strict,
             },
             write_policy: RelayoutPolicy::Canvas { fill_byte: 0 },
         },
@@ -2857,6 +2886,7 @@ fn r2_p1_checksum_and_aliasing_resource_limits() {
         zero_stored_field: false,
         seed: None,
         xor_out: None,
+        condition: None,
     };
     assert!(matches!(
         compute_checksum(&spec, &buf, Endian::Little, &NoopHooks),
@@ -2921,6 +2951,7 @@ fn r2_p1_p2_misc_hardening_checks() {
             zero_stored_field: false,
             seed: None,
             xor_out: None,
+            condition: None,
         },
         data,
         Endian::Little,
@@ -2938,6 +2969,7 @@ fn r2_p1_p2_misc_hardening_checks() {
             zero_stored_field: false,
             seed: None,
             xor_out: Some(0),
+            condition: None,
         },
         data,
         Endian::Little,
@@ -3040,4 +3072,656 @@ fn r2_p1_p2_misc_hardening_checks() {
         ),
         Err(SchemaError::Core(formatkit_core::Error::Truncated { .. }))
     ));
+}
+
+/// 0.2.2 Extension 1: Conditional checksums skip inactive slots on verify, decode, and patch.
+#[test]
+fn conditional_checksum_skips_inactive_slot_on_verify_decode_and_patch() {
+    // 32-byte carrier: Slot A at 0..16 (active, magic b"SL"), Slot B at 16..32 (empty all-0x00).
+    let mut schema = SchemaDoc::new(
+        "synthetic.conditional_checksums",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("slot_a_score", 4, FieldType::U32),
+                FieldSpec::new("slot_b_score", 20, FieldType::U32),
+            ],
+        },
+    );
+    schema.checksums = vec![
+        ChecksumSpec {
+            name: "slot_a_sum".into(),
+            algorithm: ChecksumAlgorithm::Sum16,
+            covered_ranges: vec![ByteRange::new(0, 14)],
+            stored_offset: 14,
+            stored_width: 2,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: Some(0x1000),
+            xor_out: None,
+            condition: Some(GuardSpec::Magic {
+                offset: 0,
+                bytes: b"SL".to_vec(),
+            }),
+        },
+        ChecksumSpec {
+            name: "slot_b_sum".into(),
+            algorithm: ChecksumAlgorithm::Sum16,
+            covered_ranges: vec![ByteRange::new(16, 30)],
+            stored_offset: 30,
+            stored_width: 2,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: Some(0x1000),
+            xor_out: None,
+            condition: Some(GuardSpec::Magic {
+                offset: 16,
+                bytes: b"SL".to_vec(),
+            }),
+        },
+    ];
+
+    let mut buf = vec![0u8; 32];
+    buf[0..2].copy_from_slice(b"SL");
+    buf[4..8].copy_from_slice(&42u32.to_le_bytes());
+    let slot_a_ck = compute_checksum(&schema.checksums[0], &buf, Endian::Little, &NoopHooks)
+        .expect("compute slot A checksum");
+    buf[14..16].copy_from_slice(&slot_a_ck);
+    // Slot B stays all 0x00 (which would fail seed=0x1000 Sum16 if verified).
+
+    let report = verify(&schema, &buf, &NoopHooks);
+    assert!(report.ok, "unexpected issues: {:?}", report.issues);
+    assert_eq!(report.checksums.len(), 1);
+    assert_eq!(report.checksums[0].name, "slot_a_sum");
+    assert!(report.checksums[0].ok);
+
+    let decoded = decode(&schema, &buf, &NoopHooks).expect("decode with inactive slot B");
+    assert_eq!(decoded.checksum_results.len(), 1);
+    assert_eq!(
+        decoded
+            .value
+            .as_object()
+            .unwrap()
+            .get("slot_a_score")
+            .unwrap()
+            .as_u64(),
+        Some(42)
+    );
+
+    // Patching Slot A re-signs Slot A and leaves Slot B (including bytes 30..32) untouched.
+    let patched = patch(
+        &schema,
+        &buf,
+        &[FieldEdit::new("slot_a_score", Value::UInt(999))],
+        &NoopHooks,
+    )
+    .expect("patch active slot A");
+    assert_eq!(&patched[16..32], &[0u8; 16]);
+    let report2 = verify(&schema, &patched, &NoopHooks);
+    assert!(
+        report2.ok,
+        "unexpected issues after patch: {:?}",
+        report2.issues
+    );
+    assert_eq!(report2.checksums.len(), 1);
+}
+
+/// 0.2.2 Extension 2: Pluggable `ChecksumAlgorithm::Hook` with `zero_stored_field`, `params`, and `xor_out`.
+#[test]
+fn hook_checksum_with_zero_stored_field_params_and_xor_out() {
+    struct WeightedSumHooks;
+    impl SchemaHooks for WeightedSumHooks {
+        fn checksum(
+            &self,
+            name: &str,
+            params: Option<&Value>,
+            data: &[u8],
+        ) -> Result<u64, SchemaError> {
+            if name != "weighted_sum" {
+                return Err(SchemaError::HookMissing {
+                    kind: "checksum",
+                    name: name.to_owned(),
+                });
+            }
+            let mult = params.and_then(Value::as_u64).unwrap_or(1);
+            let mut acc = 0u64;
+            for (i, &b) in data.iter().enumerate() {
+                acc = acc.wrapping_add(u64::from(b).wrapping_mul(mult.wrapping_add(i as u64)));
+            }
+            Ok(acc & 0xFFFF)
+        }
+    }
+
+    let mut schema = SchemaDoc::new(
+        "synthetic.hook_checksum",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("payload", 0, FieldType::U32)],
+        },
+    );
+    schema.checksums.push(ChecksumSpec {
+        name: "custom_ck".into(),
+        algorithm: ChecksumAlgorithm::Hook {
+            name: "weighted_sum".into(),
+            params: Some(Value::UInt(3)),
+        },
+        covered_ranges: vec![ByteRange::new(0, 8)],
+        stored_offset: 6,
+        stored_width: 2,
+        endian: Some(Endian::Little),
+        zero_stored_field: true,
+        seed: None,
+        xor_out: Some(0x55AA),
+        condition: None,
+    });
+
+    let mut buf = vec![0u8; 8];
+    buf[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    buf[4] = 0xAB;
+    buf[5] = 0xCD;
+    // Deliberately put non-zero bytes in stored_offset 6..8 before computing to prove zero_stored_field.
+    buf[6..8].copy_from_slice(&[0xFF, 0xFF]);
+    let expected_ck = compute_checksum(
+        &schema.checksums[0],
+        &buf,
+        Endian::Little,
+        &WeightedSumHooks,
+    )
+    .expect("compute hook checksum");
+    buf[6..8].copy_from_slice(&expected_ck);
+
+    // NoopHooks must reject the missing checksum hook cleanly.
+    let missing = compute_checksum(&schema.checksums[0], &buf, Endian::Little, &NoopHooks)
+        .expect_err("missing hook must fail");
+    assert!(matches!(
+        missing,
+        SchemaError::HookMissing {
+            kind: "checksum",
+            ..
+        }
+    ));
+
+    // Verify, decode, and patch with WeightedSumHooks.
+    let report = verify(&schema, &buf, &WeightedSumHooks);
+    assert!(report.ok, "issues: {:?}", report.issues);
+    assert_eq!(report.checksums.len(), 1);
+    assert!(report.checksums[0].ok);
+
+    let _doc = decode(&schema, &buf, &WeightedSumHooks).expect("decode with hook checksum");
+    let patched = patch(
+        &schema,
+        &buf,
+        &[FieldEdit::new("payload", Value::UInt(0xDEAD_BEEF))],
+        &WeightedSumHooks,
+    )
+    .expect("patch with hook checksum");
+    assert_ne!(&patched[6..8], &buf[6..8]);
+    let report2 = verify(&schema, &patched, &WeightedSumHooks);
+    assert!(report2.ok, "issues after patch: {:?}", report2.issues);
+
+    #[cfg(feature = "json")]
+    {
+        let json = serde_json::to_string(&schema).expect("serialize hook schema");
+        let parsed: SchemaDoc = serde_json::from_str(&json).expect("deserialize hook schema");
+        assert_eq!(parsed, schema);
+    }
+}
+
+/// 0.2.2 Extension 3: `TextErrorPolicy` (`Strict` | `Replace` | `Ignore`) and
+/// `TextEncoding::{ShiftJis, Cp932, EucJp}`.
+#[test]
+fn text_error_policy_and_japanese_encodings() {
+    // 1. Shift-JIS (JIS X 0208), CP932, and EUC-JP valid round-trip + patch.
+    let jp_schema = SchemaDoc::new(
+        "synthetic.japanese_text",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new(
+                    "sjis",
+                    0,
+                    FieldType::FixedString {
+                        len: 8,
+                        encoding: TextEncoding::ShiftJis,
+                        pad: 0,
+                        trim: true,
+                        on_error: TextErrorPolicy::Strict,
+                    },
+                ),
+                FieldSpec::new(
+                    "cp932",
+                    8,
+                    FieldType::FixedString {
+                        len: 8,
+                        encoding: TextEncoding::Cp932,
+                        pad: 0,
+                        trim: true,
+                        on_error: TextErrorPolicy::Strict,
+                    },
+                ),
+                FieldSpec::new(
+                    "eucjp",
+                    16,
+                    FieldType::TerminatedString {
+                        encoding: TextEncoding::EucJp,
+                        terminator: vec![0x00],
+                        max_len: 12,
+                        on_error: TextErrorPolicy::Strict,
+                    },
+                ),
+            ],
+        },
+    );
+
+    let mut buf = vec![0u8; 28];
+    // Shift-JIS: 0x81 0x60 (U+301C WAVE DASH) + 0x82 0xA0 ('あ') + 0xB6 0xDE ('ｶﾞ')
+    buf[0..6].copy_from_slice(&[0x81, 0x60, 0x82, 0xA0, 0xB6, 0xDE]);
+    // CP932: 0x87 0x40 ('①') + 0x80 ('\u{0080}') + 0x82 0xA2 ('い')
+    buf[8..13].copy_from_slice(&[0x87, 0x40, 0x80, 0x82, 0xA2]);
+    // EUC-JP: 'A' + 0xA4 0xA2 ('あ') + 0x8E 0xB6 0x8E 0xDE ('ｶﾞ') + NUL
+    buf[16..24].copy_from_slice(&[b'A', 0xA4, 0xA2, 0x8E, 0xB6, 0x8E, 0xDE, 0x00]);
+
+    let doc = decode(&jp_schema, &buf, &NoopHooks).expect("decode Japanese encodings");
+    let obj = doc.value.as_object().unwrap();
+    assert_eq!(obj.get("sjis").unwrap().as_str(), Some("\u{301C}あｶﾞ"));
+    assert_eq!(obj.get("cp932").unwrap().as_str(), Some("①\u{0080}い"));
+    assert_eq!(obj.get("eucjp").unwrap().as_str(), Some("Aあｶﾞ"));
+
+    // Patch all three fields and verify round-trip.
+    let patched = patch(
+        &jp_schema,
+        &buf,
+        &[
+            FieldEdit::new("sjis", Value::String("あい".into())),
+            FieldEdit::new("cp932", Value::String("①あ".into())),
+            FieldEdit::new("eucjp", Value::String("いｶ".into())),
+        ],
+        &NoopHooks,
+    )
+    .expect("patch Japanese encodings");
+    assert_eq!(&patched[0..4], &[0x82, 0xA0, 0x82, 0xA2]);
+    assert_eq!(&patched[8..12], &[0x87, 0x40, 0x82, 0xA0]);
+    assert_eq!(&patched[16..21], &[0xA4, 0xA4, 0x8E, 0xB6, 0x00]);
+    let redecoded = decode(&jp_schema, &patched, &NoopHooks).expect("redecode patched Japanese");
+    let robj = redecoded.value.as_object().unwrap();
+    assert_eq!(robj.get("sjis").unwrap().as_str(), Some("あい"));
+    assert_eq!(robj.get("cp932").unwrap().as_str(), Some("①あ"));
+    assert_eq!(robj.get("eucjp").unwrap().as_str(), Some("いｶ"));
+
+    // 2. Error policies: Strict (error), Replace (U+FFFD), Ignore (skip).
+    let make_single = |encoding: TextEncoding, on_error: TextErrorPolicy, len: usize| {
+        SchemaDoc::new(
+            "synthetic.text_policy",
+            Endian::Little,
+            BodySpec::SparseFields {
+                fields: vec![FieldSpec::new(
+                    "s",
+                    0,
+                    FieldType::FixedString {
+                        len,
+                        encoding,
+                        pad: 0,
+                        trim: false,
+                        on_error,
+                    },
+                )],
+            },
+        )
+    };
+
+    // ASCII with invalid 0xFF
+    let bad_ascii = [b'A', 0xFF, b'B'];
+    assert!(matches!(
+        decode(
+            &make_single(TextEncoding::Ascii, TextErrorPolicy::Strict, 3),
+            &bad_ascii,
+            &NoopHooks
+        ),
+        Err(SchemaError::Encoding(_))
+    ));
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::Ascii, TextErrorPolicy::Replace, 3),
+            &bad_ascii,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("A\u{FFFD}B")
+    );
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::Ascii, TextErrorPolicy::Ignore, 3),
+            &bad_ascii,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("AB")
+    );
+
+    // Shift-JIS with invalid 0x80 (CP932-only)
+    let bad_sjis = [b'X', 0x80, 0x82, 0xA0];
+    assert!(matches!(
+        decode(
+            &make_single(TextEncoding::ShiftJis, TextErrorPolicy::Strict, 4),
+            &bad_sjis,
+            &NoopHooks
+        ),
+        Err(SchemaError::Encoding(_))
+    ));
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::ShiftJis, TextErrorPolicy::Replace, 4),
+            &bad_sjis,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("X\u{FFFD}あ")
+    );
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::ShiftJis, TextErrorPolicy::Ignore, 4),
+            &bad_sjis,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("Xあ")
+    );
+
+    // CP932 with invalid 0xFD
+    let bad_cp932 = [b'Y', 0xFD, b'Z'];
+    assert!(matches!(
+        decode(
+            &make_single(TextEncoding::Cp932, TextErrorPolicy::Strict, 3),
+            &bad_cp932,
+            &NoopHooks
+        ),
+        Err(SchemaError::Encoding(_))
+    ));
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::Cp932, TextErrorPolicy::Replace, 3),
+            &bad_cp932,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("Y\u{FFFD}Z")
+    );
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::Cp932, TextErrorPolicy::Ignore, 3),
+            &bad_cp932,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("YZ")
+    );
+
+    // EUC-JP with invalid 0xFF
+    let bad_euc = [b'E', 0xFF, 0xA4, 0xA2];
+    assert!(matches!(
+        decode(
+            &make_single(TextEncoding::EucJp, TextErrorPolicy::Strict, 4),
+            &bad_euc,
+            &NoopHooks
+        ),
+        Err(SchemaError::Encoding(_))
+    ));
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::EucJp, TextErrorPolicy::Replace, 4),
+            &bad_euc,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("E\u{FFFD}あ")
+    );
+    assert_eq!(
+        decode(
+            &make_single(TextEncoding::EucJp, TextErrorPolicy::Ignore, 4),
+            &bad_euc,
+            &NoopHooks
+        )
+        .unwrap()
+        .value
+        .as_object()
+        .unwrap()
+        .get("s")
+        .unwrap()
+        .as_str(),
+        Some("Eあ")
+    );
+
+    // Backward-compatible JSON deserialization: omitted `on_error` defaults to Strict.
+    #[cfg(feature = "json")]
+    {
+        let legacy_json = r#"{
+            "id": "synthetic.legacy_string",
+            "endian": "little",
+            "body": {
+                "kind": "sparse_fields",
+                "fields": [
+                    {
+                        "name": "title",
+                        "offset": 0,
+                        "field_type": {
+                            "kind": "fixed_string",
+                            "len": 4,
+                            "encoding": { "kind": "ascii" }
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let parsed: SchemaDoc =
+            serde_json::from_str(legacy_json).expect("legacy FixedString JSON must deserialize");
+        if let BodySpec::SparseFields { fields } = &parsed.body {
+            assert!(matches!(
+                fields[0].field_type,
+                FieldType::FixedString {
+                    on_error: TextErrorPolicy::Strict,
+                    ..
+                }
+            ));
+        } else {
+            panic!("expected SparseFields");
+        }
+    }
+}
+
+/// 0.2.2 Extension 4: Odd-digit `FieldType::PackedBcd { bytes, digits: Some(d) }`.
+#[test]
+fn packed_bcd_odd_digits_validation_on_decode_verify_and_patch() {
+    let be_schema = SchemaDoc::new(
+        "synthetic.packed_bcd_5digits_be",
+        Endian::Big,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "score",
+                0,
+                FieldType::PackedBcd {
+                    bytes: 3,
+                    digits: Some(5),
+                },
+            )],
+        },
+    );
+
+    // Valid 5-digit BE packed BCD: 99_999 -> [0x09, 0x99, 0x99] (unused high nibble is 0).
+    let valid_be = [0x09u8, 0x99, 0x99];
+    let doc = decode(&be_schema, &valid_be, &NoopHooks).expect("decode valid 5-digit BCD");
+    assert_eq!(
+        doc.value
+            .as_object()
+            .unwrap()
+            .get("score")
+            .unwrap()
+            .as_u64(),
+        Some(99_999)
+    );
+    assert!(verify(&be_schema, &valid_be, &NoopHooks).ok);
+
+    // Non-zero unused high nibble: 123_456 -> [0x12, 0x34, 0x56] must fail decode and verify!
+    let bad_be = [0x12u8, 0x34, 0x56];
+    assert!(matches!(
+        decode(&be_schema, &bad_be, &NoopHooks),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+    assert!(!verify(&be_schema, &bad_be, &NoopHooks).ok);
+
+    // Patching 100_000 (>= 10^5) must fail with BoundsViolation; 54_321 succeeds.
+    assert!(matches!(
+        patch(
+            &be_schema,
+            &valid_be,
+            &[FieldEdit::new("score", Value::UInt(100_000))],
+            &NoopHooks,
+        ),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+    let patched_be = patch(
+        &be_schema,
+        &valid_be,
+        &[FieldEdit::new("score", Value::UInt(54_321))],
+        &NoopHooks,
+    )
+    .expect("patch valid 5-digit BE BCD");
+    assert_eq!(patched_be, vec![0x05, 0x43, 0x21]);
+
+    // Little-endian 5-digit packed BCD: 54_321 -> [0x21, 0x43, 0x05]; high nibble of last byte is unused.
+    let le_schema = SchemaDoc::new(
+        "synthetic.packed_bcd_5digits_le",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "score",
+                0,
+                FieldType::PackedBcd {
+                    bytes: 3,
+                    digits: Some(5),
+                },
+            )],
+        },
+    );
+    let valid_le = [0x21u8, 0x43, 0x05];
+    assert_eq!(
+        decode(&le_schema, &valid_le, &NoopHooks)
+            .unwrap()
+            .value
+            .as_object()
+            .unwrap()
+            .get("score")
+            .unwrap()
+            .as_u64(),
+        Some(54_321)
+    );
+    let bad_le = [0x21u8, 0x43, 0x15];
+    assert!(matches!(
+        decode(&le_schema, &bad_le, &NoopHooks),
+        Err(SchemaError::BoundsViolation { .. })
+    ));
+
+    // Invalid digits values (0 or > bytes*2) fail with InvalidSchema.
+    for bad_digits in [0u8, 7u8] {
+        let invalid = SchemaDoc::new(
+            "synthetic.packed_bcd_bad_digits",
+            Endian::Big,
+            BodySpec::SparseFields {
+                fields: vec![FieldSpec::new(
+                    "score",
+                    0,
+                    FieldType::PackedBcd {
+                        bytes: 3,
+                        digits: Some(bad_digits),
+                    },
+                )],
+            },
+        );
+        assert!(matches!(
+            decode(&invalid, &valid_be, &NoopHooks),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+        assert!(matches!(
+            patch(
+                &invalid,
+                &valid_be,
+                &[FieldEdit::new("score", Value::UInt(1))],
+                &NoopHooks,
+            ),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+    }
+
+    // Backward-compatible JSON deserialization: omitted `digits` defaults to None.
+    #[cfg(feature = "json")]
+    {
+        let legacy_json = r#"{
+            "id": "synthetic.legacy_bcd",
+            "endian": "big",
+            "body": {
+                "kind": "sparse_fields",
+                "fields": [
+                    {
+                        "name": "score",
+                        "offset": 0,
+                        "field_type": { "kind": "packed_bcd", "bytes": 3 }
+                    }
+                ]
+            }
+        }"#;
+        let parsed: SchemaDoc =
+            serde_json::from_str(legacy_json).expect("legacy PackedBcd JSON must deserialize");
+        if let BodySpec::SparseFields { fields } = &parsed.body {
+            assert_eq!(
+                fields[0].field_type,
+                FieldType::PackedBcd {
+                    bytes: 3,
+                    digits: None
+                }
+            );
+        } else {
+            panic!("expected SparseFields");
+        }
+    }
 }

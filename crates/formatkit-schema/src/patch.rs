@@ -1,12 +1,12 @@
 //! Validated in-place and canvas-relayout patching with byte conservation checks.
 
-use crate::checksum::resign_checksums;
+use crate::checksum::{checksum_condition_holds, resign_checksums};
 use crate::decode::{
     active_record_count, apply_transforms_forward, apply_transforms_reverse, charge_decoded_budget,
     check_depth, check_field_constraints, check_guards, check_lut_invariants, checked_add,
     checked_align_up, checked_mul, checked_sub, decode_body, decode_field_type, encode_pointer,
-    encode_text, find_terminator, read_scalar_value, read_uint, resolve_count, resolve_pointer,
-    write_int, write_scalar_value, write_uint, ClaimTracker,
+    encode_text, find_terminator, packed_bcd_max_for_digits, read_scalar_value, read_uint,
+    resolve_count, resolve_pointer, write_int, write_scalar_value, write_uint, ClaimTracker,
 };
 use crate::ir::*;
 use crate::prelude::*;
@@ -311,11 +311,23 @@ fn encode_field_into(
             spec.encode_f64(v, dst)?;
             authorized.push((offset, offset + len));
         }
-        FieldType::PackedBcd { bytes: len } => {
+        FieldType::PackedBcd { bytes: len, digits } => {
+            let max_val = packed_bcd_max_for_digits(*len, *digits)?;
             let v = value.as_u64().ok_or_else(|| SchemaError::EditFailed {
                 path: path.into(),
                 detail: "expected unsigned integer for PackedBcd".into(),
             })?;
+            if let Some(max) = max_val {
+                if v > max {
+                    return Err(SchemaError::BoundsViolation {
+                        path: path.into(),
+                        detail: format!(
+                            "packed BCD value {v} exceeds {}-digit max {max}",
+                            digits.unwrap_or(0)
+                        ),
+                    });
+                }
+            }
             let dst = formatkit_core::bytes_at_mut(buf, offset, *len)?;
             encode_packed_bcd(v, dst, endian)?;
             authorized.push((offset, offset + *len));
@@ -486,6 +498,7 @@ fn encode_field_into(
             encoding,
             terminator,
             max_len,
+            ..
         } => {
             if terminator.is_empty() {
                 return Err(SchemaError::InvalidSchema(
@@ -883,6 +896,7 @@ fn patch_pointer_table(
                 encoding,
                 terminator,
                 max_len,
+                ..
             } => {
                 if terminator.is_empty() {
                     return Err(SchemaError::InvalidSchema(
@@ -1006,6 +1020,7 @@ fn patch_pointer_table(
                 encoding,
                 terminator,
                 max_len,
+                ..
             } => {
                 if terminator.is_empty() {
                     return Err(SchemaError::InvalidSchema(
@@ -1929,9 +1944,17 @@ pub fn patch(
         }
     }
 
-    // Re-sign checksums in declared order.
-    resign_checksums(&schema.checksums, &mut working, schema.endian, hooks)?;
+    // Re-sign active checksums in declared order (skipping those whose condition does not hold).
     for spec in &schema.checksums {
+        if !checksum_condition_holds(spec, &working, schema.endian) {
+            continue;
+        }
+        resign_checksums(
+            core::slice::from_ref(spec),
+            &mut working,
+            schema.endian,
+            hooks,
+        )?;
         let end = checked_add(spec.stored_offset, spec.stored_width, "checksum stored end")?;
         authorized.push((spec.stored_offset, end));
     }

@@ -1172,9 +1172,15 @@ fn not_sum_u32_words_and_suffix_salted_digest() {
     ];
 
     // JSON round-trip preserves both new checksum variants/fields.
-    let json = schema.to_json().expect("schema to_json");
-    let reloaded = SchemaDoc::from_json(&json).expect("schema from_json");
-    assert_eq!(reloaded, schema);
+    #[cfg(feature = "json")]
+    let reloaded = {
+        let json = schema.to_json().expect("schema to_json");
+        let reloaded = SchemaDoc::from_json(&json).expect("schema from_json");
+        assert_eq!(reloaded, schema);
+        reloaded
+    };
+    #[cfg(not(feature = "json"))]
+    let reloaded = schema;
 
     let mut buf = vec![0u8; 16];
     buf[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
@@ -1628,7 +1634,7 @@ fn p0_5_segmented_patch_unmatched_edit_and_auto_cursor() {
 }
 
 /// P1.1: `#[serde(deny_unknown_fields)]` rejects unknown fields in JSON schemas.
-#[cfg(feature = "serde")]
+#[cfg(feature = "json")]
 #[test]
 fn p1_1_serde_deny_unknown_fields_rejects_typos() {
     let schema = SchemaDoc::new(

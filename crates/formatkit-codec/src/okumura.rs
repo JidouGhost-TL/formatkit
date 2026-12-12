@@ -578,7 +578,7 @@ impl MatchTree {
 }
 
 /// Runtime-exact **encoder** for the Okumura ring-buffer LZSS codec — the inverse
-/// of [`okumura_lzss`]. It uses the original 256-root binary-search-tree match
+/// of [`okumura_lzss_with_limit`]. It uses the original 256-root binary-search-tree match
 /// policy, including its insertion-order tie breaks, while emitting either LSB-
 /// or MSB-first flag groups as requested.
 ///
@@ -587,7 +587,7 @@ impl MatchTree {
 /// (`THRESHOLD + 1 == 3`); otherwise the byte is a literal.
 ///
 /// Round-trips for every input, both bit orders and any fill:
-/// `okumura_lzss(&okumura_lzss_compress(s, bo, f), s.len(), bo, f) == Some(s)`.
+/// `okumura_lzss_with_limit(&okumura_lzss_compress(s, bo, f), s.len(), bo, f) == Ok(s)`.
 pub fn okumura_lzss_compress(src: &[u8], bit_order: BitOrder, fill: u8) -> Vec<u8> {
     okumura_lzss_compress_with_config(src, OkumuraConfig::new(bit_order, fill))
 }

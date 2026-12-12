@@ -7,7 +7,7 @@ use crate::SchemaError;
 #[cfg(feature = "csv")]
 use crate::{DecodedDoc, FieldEdit};
 
-/// Neutral decoded value tree produced by [`crate::decode`] and consumed by [`crate::patch`].
+/// Neutral decoded value tree produced by [`crate::decode()`] and consumed by [`crate::patch()`].
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]

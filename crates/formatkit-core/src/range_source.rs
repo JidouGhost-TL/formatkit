@@ -2934,13 +2934,25 @@ mod tests {
         );
     }
 
+    fn unique_test_dir(prefix: &str) -> std::path::PathBuf {
+        let thread_name: String = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        std::env::temp_dir().join(format!("{prefix}-{}-{thread_name}", std::process::id()))
+    }
+
     #[test]
     fn file_source_detects_path_replacement() {
-        let directory = std::env::temp_dir().join(format!(
-            "formatkit-core-range-source-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let directory = unique_test_dir("formatkit-core-range-source");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("source.bin");
@@ -2956,16 +2968,13 @@ mod tests {
             source.verify_unchanged(),
             Err(Error::SourceIdentityChanged { .. })
         ));
+        drop(source);
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn caller_bracketed_file_reads_skip_only_the_per_read_identity_check() {
-        let directory = std::env::temp_dir().join(format!(
-            "formatkit-core-bracketed-range-source-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let directory = unique_test_dir("formatkit-core-bracketed-range-source");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("source.bin");
@@ -2991,17 +3000,14 @@ mod tests {
             source.verify_unchanged(),
             Err(Error::SourceIdentityChanged { .. })
         ));
+        drop(source);
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn file_backing_identity_is_captured_from_open_descriptors() {
-        let directory = std::env::temp_dir().join(format!(
-            "formatkit-core-file-identity-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let directory = unique_test_dir("formatkit-core-file-identity");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let primary_path = directory.join("primary.bin");
@@ -3031,11 +3037,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn file_backing_identity_uses_windows_open_handle_ids() {
-        let directory = std::env::temp_dir().join(format!(
-            "formatkit-core-file-identity-windows-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let directory = unique_test_dir("formatkit-core-file-identity-windows");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let primary_path = directory.join("primary.bin");
@@ -3119,11 +3121,7 @@ mod tests {
         );
         assert_eq!(memory.size(), 3);
 
-        let directory = std::env::temp_dir().join(format!(
-            "formatkit-core-materialize-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let directory = unique_test_dir("formatkit-core-materialize");
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("snapshot.bin");

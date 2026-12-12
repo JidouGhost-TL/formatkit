@@ -6,15 +6,15 @@
 //! tables, pointer graphs, lookup tables, archives, and save files.
 //!
 //! ## Core Entry Points
-//! - [`decode`]: verify guards, run reversible transforms, decode the body into
+//! - [`decode()`]: verify guards, run reversible transforms, decode the body into
 //!   a neutral [`Value`] tree with claimed-byte provenance, verify checksums,
 //!   and run optional host validators.
-//! - [`patch`]: validate edits against bounds/conditions/capacity, apply
+//! - [`patch()`]: validate edits against bounds/conditions/capacity, apply
 //!   in-place [`formatkit_layout::EditPlan`] edits or pointer-table relayout via
 //!   [`formatkit_layout::PlacementCanvas`], synchronize mirror [`CopyGroup`]s,
 //!   re-sign [`ChecksumSpec`]s in order, invert transforms, and verify byte
 //!   conservation in [`CoverageMode::Sparse`] mode.
-//! - [`verify`]: produce a structured [`VerificationReport`] covering guards,
+//! - [`verify()`]: produce a structured [`VerificationReport`] covering guards,
 //!   checksums, coverage/tiling, field bounds, and LUT invariants.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -160,7 +160,7 @@ impl From<SchemaError> for formatkit_core::Error {
     }
 }
 
-/// Host extension hooks supplied to [`decode`], [`patch`], and [`verify`].
+/// Host extension hooks supplied to [`decode()`], [`patch()`], and [`verify()`].
 ///
 /// Every method has a safe default returning `None` or [`SchemaError::HookMissing`],
 /// so callers only implement the hooks their schemas actually reference.

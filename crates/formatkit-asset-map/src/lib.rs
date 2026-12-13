@@ -534,6 +534,12 @@ pub struct FormatkitMapping {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub inner_format: Option<String>,
+    /// Optional compression or container codec identifier.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub codec: Option<String>,
     /// Classification when `kind == MappingKind::Opaque`.
     #[cfg_attr(
         feature = "serde",
@@ -546,6 +552,12 @@ pub struct FormatkitMapping {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub evidence: Option<String>,
+    /// Optional free-form notes about the mapping.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub notes: Option<String>,
 }
 
 /// Single asset entry inside [`FormatkitAssetMapV1`].
@@ -926,8 +938,10 @@ mod tests {
                         paired_with: Some(StringOrVec::Many(vec!["helper.a".into()])),
                         relations,
                         inner_format: Some("record-table".into()),
+                        codec: None,
                         opaque_class: None,
                         evidence: Some("synthetic test".into()),
+                        notes: None,
                     }),
                     verified: Some(true),
                 },
@@ -951,8 +965,10 @@ mod tests {
                         paired_with: None,
                         relations: BTreeMap::new(),
                         inner_format: None,
+                        codec: None,
                         opaque_class: Some(FormatkitOpaqueClass::Script),
                         evidence: None,
+                        notes: None,
                     }),
                     verified: None,
                 },

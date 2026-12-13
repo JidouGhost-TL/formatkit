@@ -7,6 +7,7 @@
 
 use crate::prelude::*;
 
+use alloc::collections::BTreeMap;
 use core::ops::Range;
 
 use formatkit_core::checked_align_up_multiple;
@@ -794,4 +795,512 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn terminated_records_split_and_splice_all_modes_and_terminators() {
+        // 1-byte 0x00 terminator with slack padding (record 0 has 3 trailing NULs -> max_bytes = 4).
+        let bank_00 = b"hi\0\0\0world\0";
+        let recs = split_terminated_records(bank_00, &[0x00]).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(
+            recs[0],
+            TerminatedRecord {
+                index: 0,
+                offset: 0,
+                len: 5,
+                max_bytes: 4,
+                terminator_count: 3,
+                raw_bytes: b"hi",
+            }
+        );
+        assert_eq!(
+            recs[1],
+            TerminatedRecord {
+                index: 1,
+                offset: 5,
+                len: 6,
+                max_bytes: 5,
+                terminator_count: 1,
+                raw_bytes: b"world",
+            }
+        );
+
+        // InPlace with Byte(0x20) pad and Terminator pad.
+        let spliced_space = splice_terminated_records(
+            bank_00,
+            &[0x00],
+            StringSpliceMode::InPlace,
+            StringRecordPad::Byte(b' '),
+            &[StringRecordPatch {
+                index: 0,
+                bytes: b"a",
+                pad: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(spliced_space.bytes, b"a   \0world\0");
+        assert_eq!(
+            spliced_space.spans,
+            vec![
+                SplicedRecordSpan {
+                    index: 0,
+                    offset: 0,
+                    len: 1
+                },
+                SplicedRecordSpan {
+                    index: 1,
+                    offset: 5,
+                    len: 5
+                },
+            ]
+        );
+
+        let spliced_term = splice_terminated_records(
+            bank_00,
+            &[0x00],
+            StringSpliceMode::InPlace,
+            StringRecordPad::Terminator,
+            &[StringRecordPatch {
+                index: 0,
+                bytes: b"four",
+                pad: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(spliced_term.bytes, b"four\0world\0");
+
+        // InPlace overflow past max_bytes fails.
+        assert!(matches!(
+            splice_terminated_records(
+                bank_00,
+                &[0x00],
+                StringSpliceMode::InPlace,
+                StringRecordPad::Terminator,
+                &[StringRecordPatch {
+                    index: 0,
+                    bytes: b"hello",
+                    pad: None,
+                }],
+            ),
+            Err(LayoutError::SizeMismatch {
+                index: 0,
+                expected: 4,
+                actual: 5
+            })
+        ));
+
+        // 1-byte 0xFF terminator + Sequential preserve_len=true & preserve_len=false.
+        let bank_ff = b"one\xFF\xFFtwo\xFF";
+        let seq_keep = splice_terminated_records(
+            bank_ff,
+            &[0xFF],
+            StringSpliceMode::Sequential { preserve_len: true },
+            StringRecordPad::Terminator,
+            &[StringRecordPatch {
+                index: 1,
+                bytes: b"x",
+                pad: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(seq_keep.bytes, b"one\xFF\xFFx\xFF\xFF\xFF");
+        assert_eq!(
+            seq_keep.spans[1],
+            SplicedRecordSpan {
+                index: 1,
+                offset: 5,
+                len: 1
+            }
+        );
+
+        let seq_grow = splice_terminated_records(
+            bank_ff,
+            &[0xFF],
+            StringSpliceMode::Sequential {
+                preserve_len: false,
+            },
+            StringRecordPad::Terminator,
+            &[StringRecordPatch {
+                index: 0,
+                bytes: b"longer",
+                pad: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(seq_grow.bytes, b"longer\xFF\xFFtwo\xFF");
+        assert_eq!(
+            seq_grow.spans[0],
+            SplicedRecordSpan {
+                index: 0,
+                offset: 0,
+                len: 6
+            }
+        );
+        assert_eq!(
+            seq_grow.spans[1],
+            SplicedRecordSpan {
+                index: 1,
+                offset: 8,
+                len: 3
+            }
+        );
+
+        // 2-byte 0xFFFF terminator + Repack returning updated offset/length spans.
+        let bank_ffff = b"ab\xFF\xFF\xFF\xFFcde\xFF\xFF";
+        let repacked = splice_terminated_records(
+            bank_ffff,
+            &[0xFF, 0xFF],
+            StringSpliceMode::Repack,
+            StringRecordPad::Terminator,
+            &[
+                StringRecordPatch {
+                    index: 0,
+                    bytes: b"ALPHA",
+                    pad: None,
+                },
+                StringRecordPatch {
+                    index: 1,
+                    bytes: b"B",
+                    pad: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(repacked.bytes, b"ALPHA\xFF\xFFB\xFF\xFF");
+        assert_eq!(
+            repacked.spans,
+            vec![
+                SplicedRecordSpan {
+                    index: 0,
+                    offset: 0,
+                    len: 5
+                },
+                SplicedRecordSpan {
+                    index: 1,
+                    offset: 7,
+                    len: 1
+                },
+            ]
+        );
+
+        // Error checks: empty terminator, duplicate index, out-of-range index, embedded terminator.
+        assert!(matches!(
+            split_terminated_records(b"a", &[]),
+            Err(LayoutError::InvalidSpec {
+                field: "terminator",
+                ..
+            })
+        ));
+        assert!(matches!(
+            splice_terminated_records(
+                bank_00,
+                &[0x00],
+                StringSpliceMode::Repack,
+                StringRecordPad::Terminator,
+                &[
+                    StringRecordPatch {
+                        index: 0,
+                        bytes: b"a",
+                        pad: None,
+                    },
+                    StringRecordPatch {
+                        index: 0,
+                        bytes: b"b",
+                        pad: None,
+                    },
+                ],
+            ),
+            Err(LayoutError::InvalidInput { index: 0, .. })
+        ));
+        assert!(matches!(
+            splice_terminated_records(
+                bank_00,
+                &[0x00],
+                StringSpliceMode::Repack,
+                StringRecordPad::Terminator,
+                &[StringRecordPatch {
+                    index: 9,
+                    bytes: b"a",
+                    pad: None,
+                }],
+            ),
+            Err(LayoutError::OutOfBounds { index: 9, .. })
+        ));
+        assert!(matches!(
+            splice_terminated_records(
+                bank_00,
+                &[0x00],
+                StringSpliceMode::Repack,
+                StringRecordPad::Terminator,
+                &[StringRecordPatch {
+                    index: 0,
+                    bytes: b"a\0b",
+                    pad: None,
+                }],
+            ),
+            Err(LayoutError::InvalidInput { index: 0, .. })
+        ));
+    }
+}
+
+/// One delimiter-terminated byte record split from a raw string bank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminatedRecord<'a> {
+    /// Zero-based record index within the bank.
+    pub index: usize,
+    /// Byte offset of this record in the input slice.
+    pub offset: usize,
+    /// Total byte length of the slot including trailing terminator(s).
+    pub len: usize,
+    /// Maximum content bytes fitting in place without shifting subsequent records.
+    pub max_bytes: usize,
+    /// Number of consecutive `terminator` occurrences following `raw_bytes`.
+    pub terminator_count: usize,
+    /// Raw content bytes preceding the trailing terminator(s).
+    pub raw_bytes: &'a [u8],
+}
+
+/// Replacement strategy for [`splice_terminated_records`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StringSpliceMode {
+    /// Patch edited records in place, enforcing `max_bytes` and preserving every
+    /// original record slot boundary.
+    #[default]
+    InPlace,
+    /// Reassemble all records sequentially with their original trailing terminator
+    /// counts (no per-record `max_bytes` cap).
+    Sequential {
+        /// When `true` and output is shorter than input, fill the reclaimed tail
+        /// up to `bytes.len()` with `terminator`.
+        preserve_len: bool,
+    },
+    /// Pack all records back-to-back with a single `terminator` per terminated
+    /// record and return updated [`SplicedRecordSpan`] offsets/lengths.
+    Repack,
+}
+
+/// Padding strategy for shorter replacements under [`StringSpliceMode::InPlace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StringRecordPad {
+    /// Write one `terminator` immediately after the content and repeat
+    /// `terminator` bytes to fill the remaining slot bytes (default).
+    #[default]
+    Terminator,
+    /// Write `byte` padding between the content and the trailing `terminator`.
+    Byte(u8),
+}
+
+/// One indexed content replacement passed to [`splice_terminated_records`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StringRecordPatch<'a> {
+    /// Zero-based index of the record to replace.
+    pub index: usize,
+    /// Replacement content bytes (excluding the trailing terminator).
+    pub bytes: &'a [u8],
+    /// Optional per-record padding override for [`StringSpliceMode::InPlace`].
+    pub pad: Option<StringRecordPad>,
+}
+
+/// Placed byte offset and content length of a single record after splicing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplicedRecordSpan {
+    /// Zero-based record index.
+    pub index: usize,
+    /// Byte offset of this record in [`SplicedStringBank::bytes`].
+    pub offset: usize,
+    /// Content byte length (excluding trailing terminators).
+    pub len: usize,
+}
+
+/// Result of [`splice_terminated_records`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplicedStringBank {
+    /// Spliced raw byte bank.
+    pub bytes: Vec<u8>,
+    /// Final offset and length of every record in `bytes`, ordered by `index`.
+    pub spans: Vec<SplicedRecordSpan>,
+}
+
+/// Split `bytes` into consecutive records delimited by an arbitrary non-empty
+/// `terminator` byte sequence (1, 2, or more bytes).
+pub fn split_terminated_records<'a>(
+    bytes: &'a [u8],
+    terminator: &[u8],
+) -> Result<Vec<TerminatedRecord<'a>>, LayoutError> {
+    if terminator.is_empty() {
+        return Err(LayoutError::InvalidSpec {
+            field: "terminator",
+            reason: "record terminator must be non-empty",
+        });
+    }
+    let tlen = terminator.len();
+    let mut records = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos..].starts_with(terminator) {
+            pos += 1;
+        }
+        let content_end = pos;
+        let mut terminator_count = 0usize;
+        while bytes[pos..].starts_with(terminator) {
+            pos += tlen;
+            terminator_count += 1;
+        }
+        let content_len = content_end - start;
+        let max_bytes = if terminator_count > 0 {
+            content_len + (terminator_count - 1) * tlen
+        } else {
+            content_len
+        };
+        records.push(TerminatedRecord {
+            index: records.len(),
+            offset: start,
+            len: pos - start,
+            max_bytes,
+            terminator_count,
+            raw_bytes: &bytes[start..content_end],
+        });
+    }
+    Ok(records)
+}
+
+fn fill_repeating(buf: &mut Vec<u8>, target_len: usize, pattern: &[u8]) -> Result<(), LayoutError> {
+    if buf.len() >= target_len || pattern.is_empty() {
+        return Ok(());
+    }
+    let rem = target_len - buf.len();
+    buf.try_reserve(rem)
+        .map_err(|_| LayoutError::AllocationFailed { requested: rem })?;
+    for i in 0..rem {
+        buf.push(pattern[i % pattern.len()]);
+    }
+    Ok(())
+}
+
+/// Splice byte-level `patches` into a `terminator`-delimited `bytes` bank under
+/// `mode`, returning the spliced buffer and every record's resulting offset/length.
+pub fn splice_terminated_records(
+    bytes: &[u8],
+    terminator: &[u8],
+    mode: StringSpliceMode,
+    default_pad: StringRecordPad,
+    patches: &[StringRecordPatch<'_>],
+) -> Result<SplicedStringBank, LayoutError> {
+    let orig_records = split_terminated_records(bytes, terminator)?;
+    let mut by_index: BTreeMap<usize, &StringRecordPatch<'_>> = BTreeMap::new();
+    for patch in patches {
+        if patch.index >= orig_records.len() {
+            return Err(LayoutError::OutOfBounds {
+                index: patch.index,
+                offset: patch.index as u64,
+                size: 1,
+                data_len: orig_records.len() as u64,
+            });
+        }
+        if patch
+            .bytes
+            .windows(terminator.len())
+            .any(|w| w == terminator)
+        {
+            return Err(LayoutError::InvalidInput {
+                index: patch.index,
+                reason: "replacement bytes contain record terminator sequence",
+            });
+        }
+        if by_index.insert(patch.index, patch).is_some() {
+            return Err(LayoutError::InvalidInput {
+                index: patch.index,
+                reason: "duplicate string record patch index",
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve(bytes.len())
+        .map_err(|_| LayoutError::AllocationFailed {
+            requested: bytes.len(),
+        })?;
+    let mut spans = Vec::with_capacity(orig_records.len());
+
+    match mode {
+        StringSpliceMode::InPlace => {
+            for rec in &orig_records {
+                let start = out.len();
+                let Some(patch) = by_index.get(&rec.index) else {
+                    out.extend_from_slice(&bytes[rec.offset..rec.offset + rec.len]);
+                    spans.push(SplicedRecordSpan {
+                        index: rec.index,
+                        offset: start,
+                        len: rec.raw_bytes.len(),
+                    });
+                    continue;
+                };
+                if patch.bytes.len() > rec.max_bytes {
+                    return Err(LayoutError::SizeMismatch {
+                        index: rec.index,
+                        expected: rec.max_bytes as u64,
+                        actual: patch.bytes.len() as u64,
+                    });
+                }
+                let pad_len = rec.max_bytes - patch.bytes.len();
+                let slot_target = start + rec.len;
+                out.extend_from_slice(patch.bytes);
+                match patch.pad.unwrap_or(default_pad) {
+                    StringRecordPad::Byte(b) => {
+                        out.resize(out.len() + pad_len, b);
+                        if rec.terminator_count > 0 {
+                            out.extend_from_slice(terminator);
+                        }
+                    }
+                    StringRecordPad::Terminator => {
+                        if rec.terminator_count > 0 {
+                            out.extend_from_slice(terminator);
+                        }
+                        fill_repeating(&mut out, slot_target, terminator)?;
+                    }
+                }
+                spans.push(SplicedRecordSpan {
+                    index: rec.index,
+                    offset: start,
+                    len: patch.bytes.len(),
+                });
+            }
+        }
+        StringSpliceMode::Sequential { preserve_len } => {
+            for rec in &orig_records {
+                let start = out.len();
+                let content = by_index.get(&rec.index).map_or(rec.raw_bytes, |p| p.bytes);
+                out.extend_from_slice(content);
+                for _ in 0..rec.terminator_count {
+                    out.extend_from_slice(terminator);
+                }
+                spans.push(SplicedRecordSpan {
+                    index: rec.index,
+                    offset: start,
+                    len: content.len(),
+                });
+            }
+            if preserve_len && out.len() < bytes.len() {
+                fill_repeating(&mut out, bytes.len(), terminator)?;
+            }
+        }
+        StringSpliceMode::Repack => {
+            for rec in &orig_records {
+                let start = out.len();
+                let content = by_index.get(&rec.index).map_or(rec.raw_bytes, |p| p.bytes);
+                out.extend_from_slice(content);
+                if rec.terminator_count > 0 {
+                    out.extend_from_slice(terminator);
+                }
+                spans.push(SplicedRecordSpan {
+                    index: rec.index,
+                    offset: start,
+                    len: content.len(),
+                });
+            }
+        }
+    }
+
+    Ok(SplicedStringBank { bytes: out, spans })
 }

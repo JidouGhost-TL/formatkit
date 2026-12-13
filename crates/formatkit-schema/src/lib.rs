@@ -55,9 +55,9 @@ pub use checksum::{compute_checksum, resign_checksums, verify_checksum, Checksum
 pub use decode::{decode, DecodedDoc};
 pub use ir::*;
 pub use patch::{patch, FieldEdit};
-pub use value::Value;
 #[cfg(feature = "csv")]
 pub use value::{csv_to_edits, lut_to_csv, records_to_csv};
+pub use value::{diff_value_edits, Value};
 pub use verify::{verify, VerificationIssue, VerificationReport};
 
 /// Error returned by schema decoding, patching, or serialization operations.
@@ -76,7 +76,8 @@ pub enum SchemaError {
     /// A pre-parse or post-transform guard failed.
     #[error("{kind} guard failed: {detail}")]
     GuardFailed {
-        /// Guard category (`"magic"`, `"exact_size"`, `"min_size"`, `"version"`).
+        /// Guard category (`"magic"`, `"exact_size"`, `"min_size"`, `"version"`,
+        /// `"any_of"`, `"all_of"`, `"non_blank"`).
         kind: &'static str,
         /// Human-readable mismatch detail.
         detail: String,

@@ -524,6 +524,208 @@ impl BpsPatch {
         // All actions produced above have length >= 1.
         patch.serialize().expect("generated BPS actions are valid")
     }
+
+    /// Apply this patch to `base` and return every contiguous changed byte span
+    /// relative to `base` (including any appended tail beyond `base.len()`).
+    pub fn diff_spans(&self, base: &[u8], max_output: usize) -> Result<Vec<BpsDiffSpan>> {
+        let applied = self.apply(base, max_output)?;
+        Ok(compute_diff_spans(base, &applied, &[]))
+    }
+
+    /// Apply this patch to its original `base` and splice all changed byte spans
+    /// onto a modified `target` buffer, rejecting overlaps with `excluded` ranges
+    /// and rejecting 3-way conflicts where `target` already altered a patched byte.
+    pub fn splice_against_base(
+        &self,
+        base: &[u8],
+        target: &[u8],
+        excluded: &[core::ops::Range<usize>],
+        max_output: usize,
+    ) -> Result<BpsSpliceReport> {
+        self.splice_against_base_with(
+            base,
+            target,
+            BpsSpliceOptions {
+                excluded,
+                ..BpsSpliceOptions::default()
+            },
+            max_output,
+        )
+    }
+
+    /// Apply this patch to its original `base` and splice its changed spans onto
+    /// `target` according to `options`.
+    pub fn splice_against_base_with(
+        &self,
+        base: &[u8],
+        target: &[u8],
+        options: BpsSpliceOptions<'_>,
+        max_output: usize,
+    ) -> Result<BpsSpliceReport> {
+        let applied = self.apply(base, max_output)?;
+        if target.len() < base.len() {
+            return Err(Error::Malformed(format!(
+                "BPS splice target length {} is smaller than base length {}",
+                target.len(),
+                base.len()
+            )));
+        }
+        if applied.len() < base.len() && target != base {
+            return Err(Error::Malformed(format!(
+                "BPS splice cannot shrink modified buffer from {} to {} bytes",
+                target.len(),
+                applied.len()
+            )));
+        }
+
+        let spans = compute_diff_spans(base, &applied, options.ignored);
+
+        for span in &spans {
+            for ex in options.excluded {
+                if ex.start < ex.end && span.start < ex.end && ex.start < span.end {
+                    return Err(Error::Malformed(format!(
+                        "BPS spliced span {:#x}..{:#x} overlaps excluded range {:#x}..{:#x}",
+                        span.start, span.end, ex.start, ex.end
+                    )));
+                }
+            }
+            if options.reject_target_conflicts {
+                for pos in span.start..span.end {
+                    let patch_byte = span.bytes[pos - span.start];
+                    if pos < base.len() {
+                        if target[pos] != base[pos] && target[pos] != patch_byte {
+                            return Err(Error::Malformed(format!(
+                                "BPS splice conflict at offset {pos:#x}: target modified {:#04x} -> {:#04x}, patch writes {patch_byte:#04x}",
+                                base[pos], target[pos]
+                            )));
+                        }
+                    } else if pos < target.len() && target[pos] != patch_byte {
+                        return Err(Error::Malformed(format!(
+                            "BPS splice appended tail conflict at offset {pos:#x}: target has {:#04x}, patch writes {patch_byte:#04x}",
+                            target[pos]
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut out = if applied.len() < base.len() {
+            target[..applied.len()].to_vec()
+        } else {
+            let mut buf = Vec::new();
+            let final_len = target.len().max(applied.len());
+            buf.try_reserve_exact(final_len)
+                .map_err(|_| allocation_error())?;
+            buf.extend_from_slice(target);
+            if final_len > buf.len() {
+                buf.resize(final_len, 0);
+            }
+            buf
+        };
+
+        for span in &spans {
+            out[span.start..span.end].copy_from_slice(&span.bytes);
+        }
+
+        Ok(BpsSpliceReport { bytes: out, spans })
+    }
+}
+
+/// One contiguous changed byte span produced by [`BpsPatch::diff_spans`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BpsDiffSpan {
+    /// Inclusive start byte offset in the patched output.
+    pub start: usize,
+    /// Exclusive end byte offset (`start + bytes.len()`).
+    pub end: usize,
+    /// Patched replacement bytes covering `[start..end)`.
+    pub bytes: Vec<u8>,
+}
+
+impl BpsDiffSpan {
+    /// Return this span as a half-open `core::ops::Range<usize>`.
+    #[must_use]
+    pub const fn range(&self) -> core::ops::Range<usize> {
+        self.start..self.end
+    }
+}
+
+/// Policy controlling [`BpsPatch::splice_against_base_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BpsSpliceOptions<'a> {
+    /// Target byte ranges that must not overlap any spliced span.
+    pub excluded: &'a [core::ops::Range<usize>],
+    /// Optional byte ranges omitted from diff calculation and splicing
+    /// (for example, trailing checksum slots re-signed by the caller).
+    pub ignored: &'a [core::ops::Range<usize>],
+    /// Reject splicing any byte where `target` already diverged from `base`
+    /// to a different value than the patch produces (default `true`).
+    pub reject_target_conflicts: bool,
+}
+
+impl Default for BpsSpliceOptions<'_> {
+    fn default() -> Self {
+        Self {
+            excluded: &[],
+            ignored: &[],
+            reject_target_conflicts: true,
+        }
+    }
+}
+
+/// Result returned by [`BpsPatch::splice_against_base`] and
+/// [`BpsPatch::splice_against_base_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BpsSpliceReport {
+    /// Resulting buffer after splicing all changed base spans onto `target`.
+    pub bytes: Vec<u8>,
+    /// Changed spans that were spliced into `bytes`.
+    pub spans: Vec<BpsDiffSpan>,
+}
+
+fn is_ignored_offset(offset: usize, ignored: &[core::ops::Range<usize>]) -> bool {
+    ignored.iter().any(|r| r.start <= offset && offset < r.end)
+}
+
+fn compute_diff_spans(
+    base: &[u8],
+    applied: &[u8],
+    ignored: &[core::ops::Range<usize>],
+) -> Vec<BpsDiffSpan> {
+    let mut spans = Vec::new();
+    let common = base.len().min(applied.len());
+    let mut i = 0usize;
+    while i < applied.len() {
+        let changed = !is_ignored_offset(i, ignored)
+            && if i < common {
+                base[i] != applied[i]
+            } else {
+                true
+            };
+        if !changed {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < applied.len() {
+            let still_changed = !is_ignored_offset(i, ignored)
+                && if i < common {
+                    base[i] != applied[i]
+                } else {
+                    true
+                };
+            if !still_changed {
+                break;
+            }
+            i += 1;
+        }
+        spans.push(BpsDiffSpan {
+            start,
+            end: i,
+            bytes: applied[start..i].to_vec(),
+        });
+    }
+    spans
 }
 
 #[cfg(test)]
@@ -671,5 +873,107 @@ mod tests {
             bad_target_crc.apply(source, target.len()),
             Err(Error::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn bps_diff_spans_and_clean_splice_equivalence() {
+        let base = vec![0x11u8; 64];
+
+        // Patch 1 changes [16..24] and [48..52]
+        let mut patch_target = base.clone();
+        patch_target[16..24].copy_from_slice(b"CODE_MOD");
+        patch_target[48..52].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        let patch_bytes = BpsPatch::create(&base, &patch_target, None);
+        let patch = BpsPatch::parse(&patch_bytes).unwrap();
+
+        let spans = patch.diff_spans(&base, 256).unwrap();
+        assert_eq!(
+            spans,
+            vec![
+                BpsDiffSpan {
+                    start: 16,
+                    end: 24,
+                    bytes: b"CODE_MOD".to_vec(),
+                },
+                BpsDiffSpan {
+                    start: 48,
+                    end: 52,
+                    bytes: vec![0xaa, 0xbb, 0xcc, 0xdd],
+                },
+            ]
+        );
+        assert_eq!(spans[0].range(), 16..24);
+
+        // Round-trip equivalence when splicing onto unmodified base
+        let base_spliced = patch.splice_against_base(&base, &base, &[], 256).unwrap();
+        assert_eq!(base_spliced.bytes, patch.apply(&base, 256).unwrap());
+        assert_eq!(base_spliced.spans, spans);
+
+        // Clean splice onto target with disjoint prior edits at [0..8] and [32..40]
+        let mut modified_target = base.clone();
+        modified_target[0..8].copy_from_slice(b"ASSET_01");
+        modified_target[32..40].copy_from_slice(b"ASSET_02");
+        let clean = patch
+            .splice_against_base(&base, &modified_target, &[0..8, 32..40], 256)
+            .unwrap();
+        assert_eq!(&clean.bytes[0..8], b"ASSET_01");
+        assert_eq!(&clean.bytes[16..24], b"CODE_MOD");
+        assert_eq!(&clean.bytes[32..40], b"ASSET_02");
+        assert_eq!(&clean.bytes[48..52], &[0xaa, 0xbb, 0xcc, 0xdd]);
+    }
+
+    #[test]
+    fn bps_splice_detects_excluded_overlaps_target_conflicts_and_growth() {
+        let base = vec![0x22u8; 32];
+        let mut patch_target = base.clone();
+        patch_target[8..16].copy_from_slice(b"PATCHED!");
+        patch_target.extend_from_slice(b"TAIL"); // grows 32 -> 36
+        let patch = BpsPatch::parse(&BpsPatch::create(&base, &patch_target, None)).unwrap();
+
+        // Excluded overlap rejected
+        let mut mod_target = base.clone();
+        mod_target[0..4].copy_from_slice(b"HDR!");
+        let excluded_overlap = 12..20;
+        assert!(patch
+            .splice_against_base(
+                &base,
+                &mod_target,
+                core::slice::from_ref(&excluded_overlap),
+                256
+            )
+            .is_err());
+
+        // 3-way byte conflict rejected even without excluded ranges
+        let mut conflicting_target = base.clone();
+        conflicting_target[10] = 0x99;
+        assert!(patch
+            .splice_against_base(&base, &conflicting_target, &[], 256)
+            .is_err());
+
+        // Ignored ranges skip checksum-style slots cleanly while preserving target's slot
+        let mut ignored_target = base.clone();
+        ignored_target[12..16].copy_from_slice(b"KEEP");
+        let ignored_range = 12..16;
+        let via_ignored = patch
+            .splice_against_base_with(
+                &base,
+                &ignored_target,
+                BpsSpliceOptions {
+                    excluded: &[],
+                    ignored: core::slice::from_ref(&ignored_range),
+                    reject_target_conflicts: true,
+                },
+                256,
+            )
+            .unwrap();
+        assert_eq!(&via_ignored.bytes[8..12], b"PATC");
+        assert_eq!(&via_ignored.bytes[12..16], b"KEEP");
+        assert_eq!(&via_ignored.bytes[32..36], b"TAIL");
+
+        // Shrinking patch against modified target rejected
+        let shrunk_patch = BpsPatch::parse(&BpsPatch::create(&base, &base[..16], None)).unwrap();
+        assert!(shrunk_patch
+            .splice_against_base(&base, &mod_target, &[], 256)
+            .is_err());
     }
 }

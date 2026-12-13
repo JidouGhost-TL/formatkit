@@ -28,6 +28,8 @@
 
 use crate::prelude::*;
 
+use alloc::collections::BTreeMap;
+
 use crate::PackError;
 
 /// One 16-bit text-mode tilemap entry.
@@ -329,6 +331,49 @@ pub fn blit_indexed_tile_8x8(
     Ok(())
 }
 
+/// Reference count and uniqueness summary for tile indices in a tilemap.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TileUsage {
+    /// Total number of tile cells inspected.
+    pub total_cells: usize,
+    /// Reference count for each distinct tile index, ordered by index.
+    pub counts: BTreeMap<u32, usize>,
+    /// Sorted list of tile indices referenced exactly once (`count == 1`).
+    pub unique_tiles: Vec<u32>,
+    /// Sorted list of tile indices referenced multiple times (`count > 1`).
+    pub shared_tiles: Vec<u32>,
+    /// Highest referenced tile index, or `None` when `indices` is empty.
+    pub max_index: Option<u32>,
+}
+
+/// Analyze how many times each tile index appears in `indices`, partitioning
+/// distinct indices into unique (`count == 1`) and shared (`count > 1`) sets.
+#[must_use]
+pub fn analyze_tile_usage(indices: &[u32]) -> TileUsage {
+    let mut counts = BTreeMap::new();
+    let mut max_index: Option<u32> = None;
+    for &idx in indices {
+        *counts.entry(idx).or_insert(0usize) += 1;
+        max_index = Some(max_index.map_or(idx, |m| m.max(idx)));
+    }
+    let mut unique_tiles = Vec::new();
+    let mut shared_tiles = Vec::new();
+    for (&tile, &count) in &counts {
+        if count > 1 {
+            shared_tiles.push(tile);
+        } else {
+            unique_tiles.push(tile);
+        }
+    }
+    TileUsage {
+        total_cells: indices.len(),
+        counts,
+        unique_tiles,
+        shared_tiles,
+        max_index,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +508,26 @@ mod tests {
             blit_indexed_tile_8x8(&mut dst, 8, 8, x, y, &tile, &palette, &opts).unwrap();
             assert_eq!(dst, sentinel);
         }
+    }
+
+    #[test]
+    fn analyze_tile_usage_partitions_unique_and_shared_indices() {
+        let empty = analyze_tile_usage(&[]);
+        assert_eq!(empty.total_cells, 0);
+        assert!(empty.counts.is_empty());
+        assert!(empty.unique_tiles.is_empty());
+        assert!(empty.shared_tiles.is_empty());
+        assert_eq!(empty.max_index, None);
+
+        let usage = analyze_tile_usage(&[5, 2, 5, 9, 2, 5, 0]);
+        assert_eq!(usage.total_cells, 7);
+        assert_eq!(usage.counts.len(), 4);
+        assert_eq!(usage.counts.get(&0), Some(&1));
+        assert_eq!(usage.counts.get(&2), Some(&2));
+        assert_eq!(usage.counts.get(&5), Some(&3));
+        assert_eq!(usage.counts.get(&9), Some(&1));
+        assert_eq!(usage.unique_tiles, vec![0, 9]);
+        assert_eq!(usage.shared_tiles, vec![2, 5]);
+        assert_eq!(usage.max_index, Some(9));
     }
 }

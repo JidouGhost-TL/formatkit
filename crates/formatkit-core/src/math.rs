@@ -431,6 +431,37 @@ pub fn normalize_quaternion(
     }
 }
 
+/// Compute Shannon entropy in bits per byte (`0.0..=8.0`), rounded to six decimal places.
+///
+/// Returns `0.0` for empty or uniform-byte slices and `8.0` when all 256 byte
+/// values appear with equal frequency. Requires the `std` or `libm` feature.
+#[cfg(any(feature = "std", feature = "libm"))]
+#[must_use]
+pub fn shannon_entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in bytes {
+        counts[usize::from(b)] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            entropy -= p * float::log2(p);
+        }
+    }
+    let clamped = entropy.clamp(0.0, 8.0);
+    let rounded = float::round(clamped * 1_000_000.0) / 1_000_000.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
 /// Float functions from `std` when it is enabled, otherwise from `libm`.
 #[cfg(any(feature = "std", feature = "libm"))]
 mod float {
@@ -450,8 +481,12 @@ mod float {
     pub(super) fn sqrt(x: f64) -> f64 {
         x.sqrt()
     }
+    #[cfg(feature = "std")]
+    pub(super) fn log2(x: f64) -> f64 {
+        x.log2()
+    }
     #[cfg(not(feature = "std"))]
-    pub(super) use libm::{cos, round, sin, sqrt};
+    pub(super) use libm::{cos, log2, round, sin, sqrt};
 }
 
 #[cfg(test)]
@@ -777,5 +812,15 @@ mod tests {
         assert_eq!(f32_to_q_i32(1.0, 200), i32::MAX);
         assert_eq!(f32_to_q_i32(-1.0, 200), i32::MIN);
         assert_eq!(q_i32_to_f32(1, 2000).to_bits(), 0.0f32.to_bits());
+    }
+
+    #[cfg(any(feature = "std", feature = "libm"))]
+    #[test]
+    fn shannon_entropy_matches_expected_bounds() {
+        assert_eq!(shannon_entropy(&[]).to_bits(), 0.0f64.to_bits());
+        assert_eq!(shannon_entropy(&[0xaa; 32]).to_bits(), 0.0f64.to_bits());
+        assert_eq!(shannon_entropy(&[0x00, 0xFF]), 1.0);
+        let all_bytes: crate::prelude::Vec<u8> = (0..=255).collect();
+        assert_eq!(shannon_entropy(&all_bytes), 8.0);
     }
 }

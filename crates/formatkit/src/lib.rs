@@ -19,6 +19,7 @@
 //! - `patch` → `patch` (`formatkit-patch`)
 //! - `gltf` → `gltf` (`formatkit-gltf`): declarative handle-typed glTF 2.0 `.glb`/split builder and transforms
 //! - `schema` → `schema` (`formatkit-schema`): declarative binary schema IR, verifier, and round-trip editor (plus `schema-serde`, `schema-json`, and `schema-csv`)
+//! - `asset-map` → `asset_map` (`formatkit-asset-map`): canonical `formatkit.asset-map.v1` schema and structural validator (plus `asset-map-serde` and `asset-map-json`)
 //! - `corpus` → `corpus` (`formatkit-corpus`) and `corpus_test` (`formatkit-corpus-test`)
 //!
 //! `std` (default) enables the standard-library services of every enabled
@@ -29,6 +30,8 @@
 
 #[cfg(feature = "archive")]
 pub use formatkit_archive as archive;
+#[cfg(feature = "asset-map")]
+pub use formatkit_asset_map as asset_map;
 #[cfg(feature = "audio")]
 pub use formatkit_audio as audio;
 pub use formatkit_catalog as catalog;

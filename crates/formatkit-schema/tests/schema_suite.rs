@@ -3731,3 +3731,692 @@ fn packed_bcd_odd_digits_validation_on_decode_verify_and_patch() {
         }
     }
 }
+
+#[test]
+fn guard_spec_any_of_all_of_and_non_blank_semantics() {
+    // AnyOf outer guard accepting either magic "V1" + exact size 16 OR magic "V2" + min size 16,
+    // combined with NonBlank outer guard rejecting all-0x00 and all-0xFF.
+    let mut schema = SchemaDoc::new(
+        "synthetic.guards_any_of_non_blank",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new("tag", 0, FieldType::U16),
+                FieldSpec::new("slot0_val", 2, FieldType::U16),
+                FieldSpec::new("slot1_val", 8, FieldType::U16),
+            ],
+        },
+    );
+    schema.outer_guards = vec![
+        GuardSpec::any_of(vec![
+            vec![
+                GuardSpec::Magic {
+                    offset: 0,
+                    bytes: b"V1".to_vec(),
+                },
+                GuardSpec::ExactSize { bytes: 16 },
+            ],
+            vec![
+                GuardSpec::Magic {
+                    offset: 0,
+                    bytes: b"V2".to_vec(),
+                },
+                GuardSpec::MinSize { bytes: 16 },
+            ],
+        ]),
+        GuardSpec::non_blank(ByteRange::new(2, 16), [0x00, 0xFF]),
+    ];
+    schema.checksums = vec![
+        ChecksumSpec {
+            name: "slot0".into(),
+            algorithm: ChecksumAlgorithm::Sum16,
+            covered_ranges: vec![ByteRange::new(2, 6)],
+            stored_offset: 6,
+            stored_width: 2,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: Some(GuardSpec::non_blank(ByteRange::new(2, 6), [0x00, 0xFF])),
+        },
+        ChecksumSpec {
+            name: "slot1".into(),
+            algorithm: ChecksumAlgorithm::Sum16,
+            covered_ranges: vec![ByteRange::new(8, 12)],
+            stored_offset: 12,
+            stored_width: 2,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: Some(GuardSpec::all_of(vec![
+                GuardSpec::non_blank(ByteRange::new(8, 12), [0x00, 0xFF]),
+                GuardSpec::Magic {
+                    offset: 14,
+                    bytes: vec![0xA5],
+                },
+            ])),
+        },
+    ];
+
+    // All-FF body after "V1" fails NonBlank outer guard.
+    let mut blank_ff = [0xFFu8; 16];
+    blank_ff[0..2].copy_from_slice(b"V1");
+    assert!(matches!(
+        decode(&schema, &blank_ff, &NoopHooks),
+        Err(SchemaError::GuardFailed {
+            kind: "non_blank",
+            ..
+        })
+    ));
+
+    // All-00 body after "V1" also fails NonBlank outer guard.
+    let mut blank_00 = [0x00u8; 16];
+    blank_00[0..2].copy_from_slice(b"V1");
+    assert!(matches!(
+        decode(&schema, &blank_00, &NoopHooks),
+        Err(SchemaError::GuardFailed {
+            kind: "non_blank",
+            ..
+        })
+    ));
+
+    // Valid V2 carrier (len 20, slot0 = 0x00FF surrounded by 0xFF bytes, slot1 blank all-0xFF).
+    let mut img = [0xFFu8; 20];
+    img[0..2].copy_from_slice(b"V2");
+    img[2..4].copy_from_slice(&0x00FFu16.to_le_bytes());
+    let s0_sum = compute_checksum(&schema.checksums[0], &img, Endian::Little, &NoopHooks).unwrap();
+    img[6..8].copy_from_slice(&s0_sum);
+
+    // slot0 has [0xFF, 0x00, 0xFF, 0xFF] which is non-blank (neither uniform 0x00 nor uniform 0xFF).
+    let report = verify(&schema, &img, &NoopHooks);
+    assert!(report.ok, "unexpected verify failure: {:?}", report.issues);
+    assert_eq!(report.checksums.len(), 1);
+    assert_eq!(report.checksums[0].name, "slot0");
+
+    let doc = decode(&schema, &img, &NoopHooks).expect("decode V2 with active slot0 only");
+    assert_eq!(doc.checksum_results.len(), 1);
+
+    // Patch slot0_val; inactive slot1 remains untouched (still 0xFF).
+    let patched0 = patch(
+        &schema,
+        &img,
+        &[FieldEdit::new("slot0_val", Value::UInt(0x1234))],
+        &NoopHooks,
+    )
+    .expect("patch slot0");
+    assert_eq!(&patched0[8..16], &[0xFF; 8]);
+    assert!(verify(&schema, &patched0, &NoopHooks).ok);
+
+    // Now write non-blank value into slot1_val while magic byte [14] is still 0xFF (AllOf keeps slot1 inactive).
+    let patched_half = patch(
+        &schema,
+        &patched0,
+        &[FieldEdit::new("slot1_val", Value::UInt(0x2222))],
+        &NoopHooks,
+    )
+    .expect("patch slot1_val before marker");
+    assert_eq!(
+        verify(&schema, &patched_half, &NoopHooks).checksums.len(),
+        1
+    );
+
+    // Activate marker byte at offset 14 in a copy; verify checks both slot0 and slot1, and patch re-signs slot1.
+    let mut activated = patched_half.clone();
+    activated[14] = 0xA5;
+    assert!(!verify(&schema, &activated, &NoopHooks).ok);
+    let resigned = patch(
+        &schema,
+        &activated,
+        &[FieldEdit::new("slot1_val", Value::UInt(0x3333))],
+        &NoopHooks,
+    )
+    .expect("patch re-signs newly active slot1");
+    let final_rep = verify(&schema, &resigned, &NoopHooks);
+    assert!(final_rep.ok, "final verify failed: {:?}", final_rep.issues);
+    assert_eq!(final_rep.checksums.len(), 2);
+
+    // Bad magic fails AnyOf.
+    let mut bad_magic = img;
+    bad_magic[0..2].copy_from_slice(b"XX");
+    assert!(matches!(
+        decode(&schema, &bad_magic, &NoopHooks),
+        Err(SchemaError::GuardFailed { kind: "any_of", .. })
+    ));
+
+    // Empty AnyOf fails.
+    let mut empty_any = schema.clone();
+    empty_any.outer_guards = vec![GuardSpec::any_of(vec![])];
+    assert!(matches!(
+        decode(&empty_any, &img, &NoopHooks),
+        Err(SchemaError::GuardFailed { kind: "any_of", .. })
+    ));
+
+    // Excessive nesting hits MAX_SCHEMA_DEPTH cleanly.
+    let mut deep = GuardSpec::ExactSize { bytes: 20 };
+    for _ in 0..40 {
+        deep = GuardSpec::any_of(vec![vec![deep]]);
+    }
+    let mut deep_schema = schema.clone();
+    deep_schema.outer_guards = vec![deep];
+    assert!(matches!(
+        decode(&deep_schema, &img, &NoopHooks),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+
+    #[cfg(feature = "json")]
+    {
+        let json_str = schema
+            .to_json()
+            .expect("serialize schema with AnyOf/AllOf/NonBlank");
+        let reparsed = SchemaDoc::from_json(&json_str).expect("deserialize schema");
+        assert_eq!(reparsed, schema);
+    }
+}
+
+#[test]
+fn value_diff_edits_round_trip_without_key_heuristics() {
+    let mut flags_map = BTreeMap::new();
+    flags_map.insert(0, "ACTIVE".into());
+    flags_map.insert(1, "LOCKED".into());
+    flags_map.insert(2, "HIDDEN".into());
+
+    let mut variants = BTreeMap::new();
+    variants.insert(
+        1,
+        VariantSpec {
+            name: "potion".into(),
+            fields: vec![FieldSpec::new("heal", 2, FieldType::U16)],
+        },
+    );
+    variants.insert(
+        2,
+        VariantSpec {
+            name: "blade".into(),
+            fields: vec![FieldSpec::new("atk", 2, FieldType::I16)],
+        },
+    );
+
+    // Note the BitfieldArray field inside SparseFields deliberately named `lut`
+    // to prove diff_edits does NOT rely on key-name heuristics!
+    let header_fields = vec![
+        FieldSpec::new("hp", 0, FieldType::I16),
+        FieldSpec::new(
+            "ratio",
+            2,
+            FieldType::FixedPoint {
+                bits: 16,
+                frac_bits: 8,
+                signed: false,
+            },
+        ),
+        FieldSpec::new(
+            "bcd",
+            4,
+            FieldType::PackedBcd {
+                bytes: 2,
+                digits: Some(3),
+            },
+        ),
+        FieldSpec::new(
+            "flags",
+            6,
+            FieldType::Bitflags {
+                width: ScalarWidth::U8,
+                flags: flags_map,
+            },
+        ),
+        FieldSpec::new("enabled", 7, FieldType::Bool),
+        FieldSpec::new(
+            "lut",
+            8,
+            FieldType::BitfieldArray {
+                count: 4,
+                bits_per_entry: 4,
+            },
+        ),
+        FieldSpec::new(
+            "label",
+            10,
+            FieldType::FixedString {
+                len: 6,
+                encoding: TextEncoding::Ascii,
+                pad: 0,
+                trim: true,
+                on_error: TextErrorPolicy::Strict,
+            },
+        ),
+        FieldSpec::new(
+            "note",
+            16,
+            FieldType::TerminatedString {
+                encoding: TextEncoding::Utf8,
+                terminator: vec![0],
+                max_len: 8,
+                on_error: TextErrorPolicy::Strict,
+            },
+        ),
+        FieldSpec::new("raw_tag", 24, FieldType::Bytes { len: 3 }),
+        FieldSpec::new(
+            "matrix",
+            27,
+            FieldType::Array {
+                elem: Box::new(FieldType::Array {
+                    elem: Box::new(FieldType::U8),
+                    count: 2,
+                    stride: None,
+                }),
+                count: 2,
+                stride: None,
+            },
+        ),
+        FieldSpec::new(
+            "pair",
+            31,
+            FieldType::Struct {
+                size: Some(4),
+                fields: vec![
+                    FieldSpec::new("x", 0, FieldType::U16),
+                    FieldSpec::new("y", 2, FieldType::U16),
+                ],
+            },
+        ),
+    ];
+
+    let schema = SchemaDoc::new(
+        "synthetic.diff_edits_all",
+        Endian::Little,
+        BodySpec::Segmented {
+            segments: vec![
+                NamedSegment {
+                    name: "hdr".into(),
+                    offset: Some(0),
+                    length: Some(35),
+                    endian: None,
+                    body: BodySpec::SparseFields {
+                        fields: header_fields,
+                    },
+                },
+                NamedSegment {
+                    name: "items".into(),
+                    offset: Some(35),
+                    length: Some(8),
+                    endian: None,
+                    body: BodySpec::RecordTable {
+                        header_bytes: 0,
+                        trailer_bytes: 0,
+                        stride: 4,
+                        count: CountSpec::Fixed { count: 2 },
+                        terminator: None,
+                        fields: vec![
+                            FieldSpec::new("id", 0, FieldType::U8),
+                            FieldSpec::new("kind", 1, FieldType::U8),
+                        ],
+                        discriminator: Some(TaggedUnionSpec {
+                            tag_offset: 1,
+                            tag_width: ScalarWidth::U8,
+                            endian: None,
+                            variants,
+                        }),
+                    },
+                },
+                NamedSegment {
+                    name: "curve".into(),
+                    offset: Some(43),
+                    length: Some(6),
+                    endian: None,
+                    body: BodySpec::Lut {
+                        header_bytes: 0,
+                        trailer_bytes: 0,
+                        elem: ScalarType::U16,
+                        endian: None,
+                        count: CountSpec::Fixed { count: 3 },
+                        invariants: LutInvariants::default(),
+                    },
+                },
+                NamedSegment {
+                    name: "strings".into(),
+                    offset: Some(49),
+                    length: None,
+                    endian: None,
+                    body: BodySpec::PointerTable {
+                        index: PointerIndexSpec {
+                            table_offset: 0,
+                            count: CountSpec::Fixed { count: 2 },
+                            entry_stride: 2,
+                            pointer_offset: 0,
+                            pointer_width: ScalarWidth::U16,
+                            endian: None,
+                            encoding: PointerEncoding::TableStartRelative,
+                            null_value: Some(0xFFFF),
+                            alignment: 1,
+                        },
+                        target: TargetPayloadSpec::TerminatedString {
+                            encoding: TextEncoding::Utf8,
+                            terminator: vec![0],
+                            max_len: Some(16),
+                            on_error: TextErrorPolicy::Strict,
+                        },
+                        write_policy: RelayoutPolicy::Canvas { fill_byte: 0x00 },
+                    },
+                },
+            ],
+        },
+    );
+
+    // Assemble carrier matching the segmented schema.
+    let mut carrier = Vec::new();
+    // hdr (35 bytes)
+    carrier.extend_from_slice(&(-12i16).to_le_bytes()); // hp = -12
+    carrier.extend_from_slice(&0x0180u16.to_le_bytes()); // ratio = 1.5
+    carrier.extend_from_slice(&[0x45, 0x02]); // bcd = 245 (LE)
+    carrier.push(0b001); // flags = ACTIVE
+    carrier.push(1); // enabled = true
+    carrier.extend_from_slice(&[0x21, 0x43]); // lut BitfieldArray = [1, 2, 3, 4]
+    carrier.extend_from_slice(b"HERO\0\0"); // label
+    carrier.extend_from_slice(b"OK\0\0\0\0\0\0"); // note
+    carrier.extend_from_slice(&[7, 8, 9]); // raw_tag
+    carrier.extend_from_slice(&[1, 2, 3, 4]); // matrix [[1,2],[3,4]]
+    carrier.extend_from_slice(&10u16.to_le_bytes()); // pair.x
+    carrier.extend_from_slice(&20u16.to_le_bytes()); // pair.y
+    assert_eq!(carrier.len(), 35);
+    // items (8 bytes): row 0 = potion(heal=50), row 1 = blade(atk=-5)
+    carrier.extend_from_slice(&[1, 1]);
+    carrier.extend_from_slice(&50u16.to_le_bytes());
+    carrier.extend_from_slice(&[2, 2]);
+    carrier.extend_from_slice(&(-5i16).to_le_bytes());
+    // curve LUT (6 bytes): [100, 200, 300]
+    for v in [100u16, 200, 300] {
+        carrier.extend_from_slice(&v.to_le_bytes());
+    }
+    // strings PointerTable (RegionRelative base=0 inside segment starting at 49):
+    // entry 0 -> offset 4 ("Hi\0"), entry 1 -> NULL (0xFFFF)
+    carrier.extend_from_slice(&4u16.to_le_bytes());
+    carrier.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    carrier.extend_from_slice(b"Hi\0");
+
+    let decoded = decode(&schema, &carrier, &NoopHooks).expect("decode segmented carrier");
+
+    // Unmodified round-trip emits 0 edits.
+    assert!(decoded
+        .value
+        .diff_edits(&schema, &decoded.value)
+        .unwrap()
+        .is_empty());
+
+    // Edit multiple fields using direct Value tree mutations:
+    let mut edited = decoded.value.clone();
+    let root = match &mut edited {
+        Value::Object(m) => m,
+        _ => panic!("expected root object"),
+    };
+    {
+        let hdr = match root.get_mut("hdr").unwrap() {
+            Value::Object(m) => m,
+            _ => panic!("expected hdr object"),
+        };
+        hdr.insert("hp".into(), Value::Int(42));
+        // Edit BitfieldArray named `lut` -> must emit `hdr.lut` (whole array), NOT `hdr.lut[0]`!
+        hdr.insert(
+            "lut".into(),
+            Value::Array(vec![
+                Value::UInt(9),
+                Value::UInt(2),
+                Value::UInt(3),
+                Value::UInt(4),
+            ]),
+        );
+        // Edit flags via active array
+        hdr.insert(
+            "flags".into(),
+            Value::Flags {
+                raw: 1, // intentionally unchanged raw while active changed -> resolves active!
+                active: vec!["ACTIVE".into(), "HIDDEN".into()],
+            },
+        );
+        hdr.insert("note".into(), Value::String("NEW".into()));
+        hdr.insert("raw_tag".into(), Value::Bytes(vec![7, 99, 9]));
+        hdr.insert(
+            "matrix".into(),
+            Value::Array(vec![
+                Value::Array(vec![Value::UInt(1), Value::UInt(2)]),
+                Value::Array(vec![Value::UInt(8), Value::UInt(4)]),
+            ]),
+        );
+        if let Value::Object(pair) = hdr.get_mut("pair").unwrap() {
+            pair.insert("y".into(), Value::UInt(999));
+        }
+    }
+    if let Value::Object(items) = root.get_mut("items").unwrap() {
+        if let Value::Array(rows) = items.get_mut("rows").unwrap() {
+            // Switch row 0 from potion (kind=1) to blade (kind=2)
+            if let Value::Object(row0) = &mut rows[0] {
+                row0.remove("heal");
+                row0.insert("kind".into(), Value::UInt(2));
+                row0.insert("_variant".into(), Value::String("blade".into()));
+                row0.insert("atk".into(), Value::Int(-33));
+            }
+        }
+    }
+    if let Value::Object(curve) = root.get_mut("curve").unwrap() {
+        if let Value::Array(lut) = curve.get_mut("lut").unwrap() {
+            lut[1] = Value::UInt(250);
+        }
+    }
+    if let Value::Object(strings) = root.get_mut("strings").unwrap() {
+        if let Value::Array(entries) = strings.get_mut("entries").unwrap() {
+            entries[0] = Value::String("Hello!".into());
+            entries[1] = Value::String("World".into());
+        }
+    }
+
+    let edits = decoded
+        .value
+        .diff_edits(&schema, &edited)
+        .expect("diff_edits");
+    assert!(edits.iter().any(|e| e.path == "hdr.lut"));
+    assert!(!edits.iter().any(|e| e.path.starts_with("hdr.lut[")));
+    assert!(edits.iter().any(|e| e.path == "hdr.pair.y"));
+    assert!(!edits.iter().any(|e| e.path == "hdr.pair.x"));
+    assert!(edits.iter().any(|e| e.path == "hdr.matrix[1]"));
+    assert!(!edits.iter().any(|e| e.path == "hdr.matrix[0]"));
+    assert!(edits.iter().any(|e| e.path == "curve.lut[1]"));
+    assert!(edits.iter().any(|e| e.path == "strings.entries[0]"));
+    assert!(edits.iter().any(|e| e.path == "strings.entries[1]"));
+
+    let patched = patch(&schema, &carrier, &edits, &NoopHooks).expect("patch from diff_edits");
+    let redecoded = decode(&schema, &patched, &NoopHooks).expect("decode patched");
+    let re_hdr = redecoded.value.as_object().unwrap()["hdr"]
+        .as_object()
+        .unwrap();
+    assert_eq!(re_hdr["hp"].as_i64(), Some(42));
+    assert_eq!(re_hdr["flags"].as_u64(), Some(0b101));
+    assert_eq!(re_hdr["note"].as_str(), Some("NEW"));
+    assert_eq!(re_hdr["raw_tag"], Value::Bytes(vec![7, 99, 9]));
+    assert_eq!(re_hdr["pair"].as_object().unwrap()["y"].as_u64(), Some(999));
+    assert_eq!(re_hdr["pair"].as_object().unwrap()["x"].as_u64(), Some(10));
+    assert_eq!(
+        re_hdr["lut"].as_array().unwrap(),
+        &[
+            Value::UInt(9),
+            Value::UInt(2),
+            Value::UInt(3),
+            Value::UInt(4)
+        ]
+    );
+    let re_rows = redecoded.value.as_object().unwrap()["items"]
+        .as_object()
+        .unwrap()["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        re_rows[0].as_object().unwrap()["_variant"].as_str(),
+        Some("blade")
+    );
+    assert_eq!(re_rows[0].as_object().unwrap()["atk"].as_i64(), Some(-33));
+    assert_eq!(
+        redecoded.value.as_object().unwrap()["curve"]
+            .as_object()
+            .unwrap()["lut"]
+            .as_array()
+            .unwrap()[1]
+            .as_u64(),
+        Some(250)
+    );
+    let re_strings = redecoded.value.as_object().unwrap()["strings"]
+        .as_object()
+        .unwrap()["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(re_strings[0].as_str(), Some("Hello!"));
+    assert_eq!(re_strings[1].as_str(), Some("World"));
+
+    // JSON round-trip test under `json` feature.
+    #[cfg(feature = "json")]
+    {
+        let orig_json = decoded.value.to_json();
+        // Unmodified JSON round-trip emits zero edits (even with Int vs UInt and Bytes vs Array!).
+        let no_edits = decoded
+            .value
+            .diff_json_edits(&schema, &orig_json)
+            .expect("json unmodified diff");
+        assert!(
+            no_edits.is_empty(),
+            "expected zero edits on unmodified JSON round-trip, got {no_edits:?}"
+        );
+
+        let mut mod_json = orig_json.clone();
+        mod_json["hdr"]["note"] = serde_json::json!({ "raw": [0x41, 0x42], "text": null });
+        // Note: setting `text: null` without changing `raw` when orig text was Some("OK") must error,
+        // whereas changing `raw` AND setting `text: null` selects raw bytes!
+        mod_json["hdr"]["flags"] = serde_json::json!({ "raw": 0b110 });
+        mod_json["hdr"]["raw_tag"] = serde_json::json!({ "bytes": [1, 2, 3] });
+        let json_edits = decoded
+            .value
+            .diff_json_edits(&schema, &mod_json)
+            .expect("diff_json_edits");
+        let patched_json =
+            patch(&schema, &carrier, &json_edits, &NoopHooks).expect("patch from diff_json_edits");
+        let redec_json = decode(&schema, &patched_json, &NoopHooks).expect("decode json patched");
+        let j_hdr = redec_json.value.as_object().unwrap()["hdr"]
+            .as_object()
+            .unwrap();
+        assert_eq!(j_hdr["note"].as_str(), Some("AB"));
+        assert_eq!(j_hdr["flags"].as_u64(), Some(0b110));
+        assert_eq!(j_hdr["raw_tag"], Value::Bytes(vec![1, 2, 3]));
+    }
+
+    // Error checks: unknown field & conflicting bitflags & read-only _variant.
+    let mut bad_unknown = Value::Object(BTreeMap::new());
+    if let Value::Object(m) = &mut bad_unknown {
+        let mut h = BTreeMap::new();
+        h.insert("nonexistent".into(), Value::UInt(1));
+        m.insert("hdr".into(), Value::Object(h));
+    }
+    assert!(matches!(
+        decoded.value.diff_edits(&schema, &bad_unknown),
+        Err(SchemaError::EditFailed { .. })
+    ));
+
+    let mut bad_flags = Value::Object(BTreeMap::new());
+    if let Value::Object(m) = &mut bad_flags {
+        let mut h = BTreeMap::new();
+        let mut fobj = BTreeMap::new();
+        fobj.insert("raw".into(), Value::UInt(2));
+        fobj.insert(
+            "active".into(),
+            Value::Array(vec![
+                Value::String("ACTIVE".into()),
+                Value::String("HIDDEN".into()),
+            ]),
+        );
+        h.insert("flags".into(), Value::Object(fobj));
+        m.insert("hdr".into(), Value::Object(h));
+    }
+    assert!(matches!(
+        decoded.value.diff_edits(&schema, &bad_flags),
+        Err(SchemaError::EditFailed { .. })
+    ));
+}
+
+#[test]
+fn value_diff_edits_pointer_table_fixed_struct_and_counted_records() {
+    let schema = SchemaDoc::new(
+        "synthetic.diff_edits_ptr_counted",
+        Endian::Little,
+        BodySpec::PointerTable {
+            index: PointerIndexSpec {
+                table_offset: 0,
+                count: CountSpec::Fixed { count: 2 },
+                entry_stride: 2,
+                pointer_offset: 0,
+                pointer_width: ScalarWidth::U16,
+                endian: None,
+                encoding: PointerEncoding::FileRelative,
+                null_value: Some(0),
+                alignment: 1,
+            },
+            target: TargetPayloadSpec::CountedRecords {
+                count_width: ScalarWidth::U8,
+                endian: None,
+                record_stride: 3,
+                fields: vec![
+                    FieldSpec::new("id", 0, FieldType::U8),
+                    FieldSpec::new("power", 1, FieldType::U16),
+                ],
+            },
+            write_policy: RelayoutPolicy::InPlace,
+        },
+    );
+
+    // Table: entry 0 -> offset 4, entry 1 -> NULL (0)
+    // Offset 4: count = 2, rec0 = (10, 100), rec1 = (20, 200)
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&4u16.to_le_bytes());
+    blob.extend_from_slice(&0u16.to_le_bytes());
+    blob.push(2);
+    blob.push(10);
+    blob.extend_from_slice(&100u16.to_le_bytes());
+    blob.push(20);
+    blob.extend_from_slice(&200u16.to_le_bytes());
+
+    let decoded = decode(&schema, &blob, &NoopHooks).expect("decode counted records");
+    let mut edited = decoded.value.clone();
+    if let Value::Object(root) = &mut edited {
+        if let Value::Array(entries) = root.get_mut("entries").unwrap() {
+            if let Value::Object(e0) = &mut entries[0] {
+                if let Value::Array(recs) = e0.get_mut("records").unwrap() {
+                    if let Value::Object(rec1) = &mut recs[1] {
+                        rec1.insert("power".into(), Value::UInt(777));
+                    }
+                }
+            }
+        }
+    }
+
+    let edits = decoded.value.diff_edits(&schema, &edited).unwrap();
+    assert_eq!(
+        edits,
+        vec![FieldEdit::new(
+            "entries[0].records[1].power",
+            Value::UInt(777)
+        )]
+    );
+    let patched = patch(&schema, &blob, &edits, &NoopHooks).unwrap();
+    let redecoded = decode(&schema, &patched, &NoopHooks).unwrap();
+    assert_eq!(redecoded.value, edited);
+
+    // Mutating read-only `count` fails.
+    let mut bad_count = decoded.value.clone();
+    if let Value::Object(root) = &mut bad_count {
+        if let Value::Array(entries) = root.get_mut("entries").unwrap() {
+            if let Value::Object(e0) = &mut entries[0] {
+                e0.insert("count".into(), Value::UInt(9));
+            }
+        }
+    }
+    assert!(matches!(
+        decoded.value.diff_edits(&schema, &bad_count),
+        Err(SchemaError::EditFailed { .. })
+    ));
+}

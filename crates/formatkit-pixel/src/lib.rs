@@ -77,8 +77,8 @@ pub use formatkit_core::BitOrder;
 /// RGBA image views, cropping, blitting, and grid atlas composition.
 pub mod atlas;
 pub use atlas::{
-    blit_rgba, compose_grid_atlas, crop_rgba, BlitOptions, GridAtlasLayout, Rect, RgbaView,
-    RgbaViewMut,
+    blit_rgba, compose_grid_atlas, crop_rgba, rotate_rgba, rotate_rgba_into, BlitOptions,
+    GridAtlasLayout, Rect, RgbaView, RgbaViewMut, Rotation,
 };
 
 /// Chunky 8×8 tiled surface packing and unpacking.
@@ -132,8 +132,8 @@ pub use planar::{pack_planar_tile_8x8_into, unpack_planar_tile_8x8_into, PlanarP
 #[doc(alias = "bg map")]
 pub mod tilemap;
 pub use tilemap::{
-    blit_indexed_tile_8x8, decode_text_tilemap_le, encode_text_tilemap_le, IndexedTileBlit,
-    ScreenBlockLayout, TextTilemapEntry,
+    analyze_tile_usage, blit_indexed_tile_8x8, decode_text_tilemap_le, encode_text_tilemap_le,
+    IndexedTileBlit, ScreenBlockLayout, TextTilemapEntry, TileUsage,
 };
 
 /// Pixel ordering within a byte for 4-bit packed palette indices.

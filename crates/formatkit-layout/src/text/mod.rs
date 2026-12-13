@@ -13,8 +13,10 @@ pub use charmap::{
     CharmapLimits, CharmapToken,
 };
 pub use string_bank::{
-    pack_aligned_string_bank, parse_aligned_string_bank, AlignedStringBankSpec, StringBankEncoding,
-    StringBankEntry, StringBankLayout, StringBankResult, StringBankTermination,
+    pack_aligned_string_bank, parse_aligned_string_bank, splice_terminated_records,
+    split_terminated_records, AlignedStringBankSpec, SplicedRecordSpan, SplicedStringBank,
+    StringBankEncoding, StringBankEntry, StringBankLayout, StringBankResult, StringBankTermination,
+    StringRecordPad, StringRecordPatch, StringSpliceMode, TerminatedRecord,
 };
 
 use formatkit_core::{

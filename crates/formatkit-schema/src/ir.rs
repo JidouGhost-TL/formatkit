@@ -352,6 +352,50 @@ pub enum GuardSpec {
         /// Permitted version numbers.
         allowed: Vec<u64>,
     },
+    /// Satisfied when at least one inner guard group passes completely (`OR` of `AND` groups).
+    ///
+    /// An empty `groups` list fails because no alternative matched; an empty inner
+    /// group `vec![]` passes vacuously.
+    AnyOf {
+        /// Alternative guard lists; at least one list must have every guard pass.
+        groups: Vec<Vec<GuardSpec>>,
+    },
+    /// Satisfied when every guard in `guards` passes (`AND`).
+    AllOf {
+        /// Guards that must all pass.
+        guards: Vec<GuardSpec>,
+    },
+    /// Satisfied when `[range.start, range.end)` is non-empty, in bounds, and not
+    /// uniformly filled with any byte listed in `blank_bytes`.
+    NonBlank {
+        /// Half-open byte range to inspect.
+        range: ByteRange,
+        /// Fill byte values considered blank (for example `[0x00, 0xFF]`).
+        blank_bytes: Vec<u8>,
+    },
+}
+
+impl GuardSpec {
+    /// Construct an [`Self::AnyOf`] guard from alternative AND-guard groups.
+    #[must_use]
+    pub fn any_of(groups: Vec<Vec<Self>>) -> Self {
+        Self::AnyOf { groups }
+    }
+
+    /// Construct an [`Self::AllOf`] guard requiring every child guard to pass.
+    #[must_use]
+    pub fn all_of(guards: Vec<Self>) -> Self {
+        Self::AllOf { guards }
+    }
+
+    /// Construct a [`Self::NonBlank`] guard rejecting uniform fills of any byte in `blank_bytes`.
+    #[must_use]
+    pub fn non_blank(range: ByteRange, blank_bytes: impl Into<Vec<u8>>) -> Self {
+        Self::NonBlank {
+            range,
+            blank_bytes: blank_bytes.into(),
+        }
+    }
 }
 
 /// Reversible byte transform applied before decoding and inverted after patching.

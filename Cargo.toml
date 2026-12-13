@@ -16,6 +16,7 @@ members = [
     "crates/formatkit-patch",
     "crates/formatkit-gltf",
     "crates/formatkit-schema",
+    "crates/formatkit-asset-map",
 ]
 
 [workspace.package]
@@ -42,3 +43,4 @@ formatkit-archive = { path = "crates/formatkit-archive", version = "=0.2.3", def
 formatkit-patch = { path = "crates/formatkit-patch", version = "=0.2.3", default-features = false }
 formatkit-gltf = { path = "crates/formatkit-gltf", version = "=0.2.3", default-features = false }
 formatkit-schema = { path = "crates/formatkit-schema", version = "=0.2.3", default-features = false }
+formatkit-asset-map = { path = "crates/formatkit-asset-map", version = "=0.2.3", default-features = false }

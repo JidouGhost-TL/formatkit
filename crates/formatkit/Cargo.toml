@@ -27,6 +27,7 @@ std = [
     "formatkit-patch?/std",
     "formatkit-gltf?/std",
     "formatkit-schema?/std",
+    "formatkit-asset-map?/std",
 ]
 shift-jis = ["formatkit-core/shift-jis"]
 patch = ["dep:formatkit-patch"]
@@ -45,6 +46,9 @@ schema = ["dep:formatkit-schema"]
 schema-serde = ["schema", "formatkit-schema/serde"]
 schema-json = ["schema", "formatkit-schema/json"]
 schema-csv = ["schema", "formatkit-schema/csv"]
+asset-map = ["dep:formatkit-asset-map"]
+asset-map-serde = ["asset-map", "formatkit-asset-map/serde"]
+asset-map-json = ["asset-map", "formatkit-asset-map/json"]
 
 [dependencies]
 formatkit-core = { workspace = true }
@@ -61,3 +65,4 @@ formatkit-corpus-test = { workspace = true, optional = true }
 formatkit-patch = { workspace = true, optional = true }
 formatkit-gltf = { workspace = true, optional = true }
 formatkit-schema = { workspace = true, optional = true }
+formatkit-asset-map = { workspace = true, optional = true }

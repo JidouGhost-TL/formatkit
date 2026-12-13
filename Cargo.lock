@@ -127,6 +127,7 @@ name = "formatkit"
 version = "0.2.3"
 dependencies = [
  "formatkit-archive",
+ "formatkit-asset-map",
  "formatkit-audio",
  "formatkit-catalog",
  "formatkit-codec",
@@ -150,6 +151,15 @@ dependencies = [
  "formatkit-core",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "formatkit-asset-map"
+version = "0.2.3"
+dependencies = [
+ "formatkit-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,11 +1,13 @@
 //! Neutral value tree and optional JSON / RFC-4180 CSV adapters.
 
 use crate::prelude::*;
-#[cfg(any(feature = "json", feature = "csv"))]
-use crate::SchemaError;
+use crate::{
+    BodySpec, FieldEdit, FieldSpec, FieldType, ScalarType, SchemaDoc, SchemaError,
+    TargetPayloadSpec,
+};
 
 #[cfg(feature = "csv")]
-use crate::{DecodedDoc, FieldEdit};
+use crate::DecodedDoc;
 
 /// Neutral decoded value tree produced by [`crate::decode()`] and consumed by [`crate::patch()`].
 #[derive(Debug, Clone, PartialEq)]
@@ -208,6 +210,1114 @@ impl Value {
                 Self::Object(out)
             }
         }
+    }
+
+    /// Compute the minimal [`FieldEdit`] list required to transform a decoded
+    /// value (`self`) into `target` according to `schema`.
+    ///
+    /// Uses `schema` structure rather than key-name heuristics so `Bytes`,
+    /// `TextEntry`, `Flags`, `BitfieldArray`, `Array`, `Struct`, `RecordTable`,
+    /// `Lut`, `PointerTable`, and `Segmented` bodies all produce exact,
+    /// patchable [`FieldEdit`] paths.
+    pub fn diff_edits(
+        &self,
+        schema: &SchemaDoc,
+        target: &Self,
+    ) -> Result<Vec<FieldEdit>, SchemaError> {
+        diff_value_edits(schema, self, target)
+    }
+
+    /// Compute the minimal [`FieldEdit`] list required to transform a decoded
+    /// value (`self`) into JSON `target` according to `schema`.
+    #[cfg(feature = "json")]
+    pub fn diff_json_edits(
+        &self,
+        schema: &SchemaDoc,
+        target: &serde_json::Value,
+    ) -> Result<Vec<FieldEdit>, SchemaError> {
+        let target_val = Self::from_json(target);
+        diff_value_edits(schema, self, &target_val)
+    }
+}
+
+/// Compute the minimal [`FieldEdit`] list required to transform `original`
+/// (produced by [`crate::decode()`]) into `target` according to `schema`.
+pub fn diff_value_edits(
+    schema: &SchemaDoc,
+    original: &Value,
+    target: &Value,
+) -> Result<Vec<FieldEdit>, SchemaError> {
+    let mut edits = Vec::new();
+    diff_body(&schema.body, original, target, "", &mut edits, 0)?;
+    Ok(edits)
+}
+
+fn join_path(prefix: &str, segment: &str) -> String {
+    if prefix.is_empty() {
+        segment.to_owned()
+    } else {
+        format!("{prefix}.{segment}")
+    }
+}
+
+fn join_indexed(prefix: &str, name: &str, idx: usize) -> String {
+    if prefix.is_empty() {
+        format!("{name}[{idx}]")
+    } else {
+        format!("{prefix}.{name}[{idx}]")
+    }
+}
+
+fn edit_err(path: &str, detail: impl Into<String>) -> SchemaError {
+    SchemaError::EditFailed {
+        path: if path.is_empty() {
+            "<root>".into()
+        } else {
+            path.to_owned()
+        },
+        detail: detail.into(),
+    }
+}
+
+fn as_byte_vec(val: &Value, path: &str) -> Result<Vec<u8>, SchemaError> {
+    let parse_items = |items: &[Value]| -> Result<Vec<u8>, SchemaError> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let b = item
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| edit_err(path, "byte array contains value outside 0..=255"))?;
+            out.push(b);
+        }
+        Ok(out)
+    };
+    match val {
+        Value::Bytes(b) => Ok(b.clone()),
+        Value::Array(items) => parse_items(items),
+        Value::Object(map) if map.len() == 1 => match map.get("bytes") {
+            Some(Value::Array(items)) => parse_items(items),
+            Some(Value::Bytes(b)) => Ok(b.clone()),
+            _ => Err(edit_err(path, "expected byte array")),
+        },
+        _ => Err(edit_err(path, "expected byte array")),
+    }
+}
+
+fn diff_bytes(
+    orig: Option<&Value>,
+    target: &Value,
+    expected_len: Option<usize>,
+    path: &str,
+) -> Result<Option<Value>, SchemaError> {
+    let new_bytes = as_byte_vec(target, path)?;
+    if let Some(len) = expected_len {
+        if new_bytes.len() != len {
+            return Err(edit_err(
+                path,
+                format!("expected {len} bytes, got {}", new_bytes.len()),
+            ));
+        }
+    }
+    if let Some(Value::Bytes(orig_bytes)) = orig {
+        if orig_bytes == &new_bytes {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Value::Bytes(new_bytes)))
+}
+
+fn diff_text_entry(
+    orig: Option<&Value>,
+    target: &Value,
+    path: &str,
+) -> Result<Option<Value>, SchemaError> {
+    let (orig_raw, orig_text) = match orig {
+        Some(Value::TextEntry { raw, text }) => (Some(raw.as_slice()), Some(text)),
+        _ => (None, None),
+    };
+    match target {
+        Value::String(s) => {
+            if orig_text.and_then(|t| t.as_deref()) == Some(s.as_str()) {
+                Ok(None)
+            } else {
+                Ok(Some(Value::String(s.clone())))
+            }
+        }
+        Value::Bytes(b) => {
+            if orig_raw == Some(b.as_slice()) {
+                Ok(None)
+            } else {
+                Ok(Some(Value::Bytes(b.clone())))
+            }
+        }
+        Value::TextEntry {
+            raw: new_raw,
+            text: new_text,
+        } => {
+            let text_changed = orig_text != Some(new_text);
+            let raw_changed = orig_raw != Some(new_raw.as_slice());
+            if !text_changed && !raw_changed {
+                return Ok(None);
+            }
+            match new_text {
+                Some(s) if text_changed => Ok(Some(Value::String(s.clone()))),
+                None if text_changed && !raw_changed => Err(edit_err(
+                    path,
+                    "cannot clear text entry `text` without providing raw bytes",
+                )),
+                _ => Ok(Some(Value::Bytes(new_raw.clone()))),
+            }
+        }
+        Value::Object(map) => {
+            for k in map.keys() {
+                if k != "text" && k != "raw" {
+                    return Err(edit_err(
+                        path,
+                        format!("unknown key `{k}` in text entry replacement"),
+                    ));
+                }
+            }
+            let new_text = match map.get("text") {
+                None => None,
+                Some(Value::String(s)) => Some(Some(s.clone())),
+                Some(Value::Null) => Some(None),
+                Some(_) => return Err(edit_err(path, "text entry `text` must be string or null")),
+            };
+            let new_raw = match map.get("raw") {
+                None => None,
+                Some(v) => Some(as_byte_vec(v, path)?),
+            };
+            if new_text.is_none() && new_raw.is_none() {
+                return Err(edit_err(
+                    path,
+                    "text entry object must contain `text` or `raw`",
+                ));
+            }
+            let text_changed = new_text.as_ref().is_some_and(|nt| orig_text != Some(nt));
+            let raw_changed = new_raw
+                .as_ref()
+                .is_some_and(|nr| orig_raw != Some(nr.as_slice()));
+            if !text_changed && !raw_changed {
+                return Ok(None);
+            }
+            match new_text {
+                Some(Some(s)) if text_changed => Ok(Some(Value::String(s))),
+                Some(None) if text_changed => {
+                    if let Some(nr) = new_raw.filter(|_| raw_changed) {
+                        Ok(Some(Value::Bytes(nr)))
+                    } else {
+                        Err(edit_err(
+                            path,
+                            "cannot set text entry `text` to null without modifying `raw`",
+                        ))
+                    }
+                }
+                _ => Ok(Some(Value::Bytes(new_raw.expect("raw changed")))),
+            }
+        }
+        _ => Err(edit_err(path, "unsupported replacement for text entry")),
+    }
+}
+
+fn flag_mask_from_names(
+    items: &[Value],
+    flags: &BTreeMap<u8, String>,
+    path: &str,
+) -> Result<u64, SchemaError> {
+    let mut mask = 0u64;
+    for item in items {
+        let name = item
+            .as_str()
+            .ok_or_else(|| edit_err(path, "flag array entries must be strings"))?;
+        let bit = flags
+            .iter()
+            .find_map(|(&b, n)| (n == name).then_some(b))
+            .ok_or_else(|| edit_err(path, format!("unknown flag `{name}`")))?;
+        if bit >= 64 {
+            return Err(SchemaError::InvalidSchema(format!(
+                "Bitflags bit index {bit} must be < 64"
+            )));
+        }
+        mask |= 1u64 << bit;
+    }
+    Ok(mask)
+}
+
+fn diff_flags(
+    orig: Option<&Value>,
+    target: &Value,
+    flags: &BTreeMap<u8, String>,
+    path: &str,
+) -> Result<Option<Value>, SchemaError> {
+    let (orig_raw, orig_active) = match orig {
+        Some(Value::Flags { raw, active }) => (Some(*raw), Some(active.as_slice())),
+        _ => (None, None),
+    };
+    match target {
+        Value::UInt(u) => Ok((orig_raw != Some(*u)).then_some(Value::UInt(*u))),
+        Value::Int(i) => {
+            let u = u64::try_from(*i)
+                .map_err(|_| edit_err(path, "bitflags integer must be non-negative"))?;
+            Ok((orig_raw != Some(u)).then_some(Value::UInt(u)))
+        }
+        Value::Array(items) => {
+            let mask = flag_mask_from_names(items, flags, path)?;
+            Ok((orig_raw != Some(mask)).then_some(Value::UInt(mask)))
+        }
+        Value::Flags {
+            raw: new_raw,
+            active: new_active,
+        } => {
+            let raw_changed = orig_raw != Some(*new_raw);
+            let active_changed = orig_active != Some(new_active.as_slice());
+            if !raw_changed && !active_changed {
+                return Ok(None);
+            }
+            let active_vals: Vec<Value> = new_active.iter().cloned().map(Value::String).collect();
+            let active_mask = flag_mask_from_names(&active_vals, flags, path)?;
+            if raw_changed && active_changed && active_mask != *new_raw {
+                return Err(edit_err(
+                    path,
+                    "conflicting `raw` and `active` bitflags edits",
+                ));
+            }
+            let chosen = if raw_changed { *new_raw } else { active_mask };
+            Ok((orig_raw != Some(chosen)).then_some(Value::UInt(chosen)))
+        }
+        Value::Object(map) => {
+            for k in map.keys() {
+                if k != "raw" && k != "active" {
+                    return Err(edit_err(
+                        path,
+                        format!("unknown key `{k}` in bitflags replacement"),
+                    ));
+                }
+            }
+            let new_raw = match map.get("raw") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| edit_err(path, "bitflags `raw` must be unsigned integer"))?,
+                ),
+            };
+            let new_active = match map.get("active") {
+                None => None,
+                Some(Value::Array(items)) => {
+                    let mut names = Vec::with_capacity(items.len());
+                    for item in items {
+                        names.push(
+                            item.as_str()
+                                .ok_or_else(|| edit_err(path, "bitflags `active` must be strings"))?
+                                .to_owned(),
+                        );
+                    }
+                    let mask = flag_mask_from_names(items, flags, path)?;
+                    Some((names, mask))
+                }
+                Some(_) => return Err(edit_err(path, "bitflags `active` must be an array")),
+            };
+            if new_raw.is_none() && new_active.is_none() {
+                return Err(edit_err(
+                    path,
+                    "bitflags object must contain `raw` or `active`",
+                ));
+            }
+            let raw_changed = new_raw.is_some_and(|r| orig_raw != Some(r));
+            let active_changed = new_active
+                .as_ref()
+                .is_some_and(|(names, _)| orig_active != Some(names.as_slice()));
+            if !raw_changed && !active_changed {
+                return Ok(None);
+            }
+            if let (Some(r), Some((_, a_mask))) = (new_raw, &new_active) {
+                if raw_changed && active_changed && r != *a_mask {
+                    return Err(edit_err(
+                        path,
+                        "conflicting `raw` and `active` bitflags edits",
+                    ));
+                }
+            }
+            let chosen = if raw_changed {
+                new_raw.expect("raw changed")
+            } else {
+                new_active.expect("active changed").1
+            };
+            Ok((orig_raw != Some(chosen)).then_some(Value::UInt(chosen)))
+        }
+        _ => Err(edit_err(path, "unsupported replacement for bitflags")),
+    }
+}
+
+fn diff_scalar(
+    orig: Option<&Value>,
+    target: &Value,
+    scalar: ScalarType,
+    path: &str,
+) -> Result<Option<Value>, SchemaError> {
+    match scalar {
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U24 | ScalarType::U32 | ScalarType::U64 => {
+            let new_v = target
+                .as_u64()
+                .ok_or_else(|| edit_err(path, "expected unsigned integer"))?;
+            Ok((orig.and_then(Value::as_u64) != Some(new_v)).then_some(Value::UInt(new_v)))
+        }
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I24 | ScalarType::I32 | ScalarType::I64 => {
+            let new_v = target
+                .as_i64()
+                .ok_or_else(|| edit_err(path, "expected signed integer"))?;
+            Ok((orig.and_then(Value::as_i64) != Some(new_v)).then_some(Value::Int(new_v)))
+        }
+        ScalarType::F32 | ScalarType::F64 => {
+            let new_v = target
+                .as_f64()
+                .ok_or_else(|| edit_err(path, "expected float"))?;
+            if !new_v.is_finite() {
+                return Err(edit_err(path, "float value must be finite"));
+            }
+            Ok((orig.and_then(Value::as_f64) != Some(new_v)).then_some(Value::Float(new_v)))
+        }
+    }
+}
+
+fn diff_uint(
+    orig: Option<&Value>,
+    target: &Value,
+    path: &str,
+) -> Result<Option<Value>, SchemaError> {
+    let new_v = target
+        .as_u64()
+        .ok_or_else(|| edit_err(path, "expected unsigned integer"))?;
+    Ok((orig.and_then(Value::as_u64) != Some(new_v)).then_some(Value::UInt(new_v)))
+}
+
+fn diff_int(
+    orig: Option<&Value>,
+    target: &Value,
+    path: &str,
+) -> Result<Option<Value>, SchemaError> {
+    let new_v = target
+        .as_i64()
+        .ok_or_else(|| edit_err(path, "expected signed integer"))?;
+    Ok((orig.and_then(Value::as_i64) != Some(new_v)).then_some(Value::Int(new_v)))
+}
+
+fn normalize_field_value(
+    field_type: &FieldType,
+    orig: Option<&Value>,
+    target: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<Option<Value>, SchemaError> {
+    crate::decode::check_depth(depth)?;
+    match field_type {
+        FieldType::U8
+        | FieldType::U16
+        | FieldType::U24
+        | FieldType::U32
+        | FieldType::U64
+        | FieldType::PackedBcd { .. } => diff_uint(orig, target, path),
+        FieldType::I8 | FieldType::I16 | FieldType::I24 | FieldType::I32 | FieldType::I64 => {
+            diff_int(orig, target, path)
+        }
+        FieldType::F32 | FieldType::F64 | FieldType::FixedPoint { .. } => {
+            let new_v = target
+                .as_f64()
+                .ok_or_else(|| edit_err(path, "expected numeric value"))?;
+            if !new_v.is_finite() {
+                return Err(edit_err(path, "numeric value must be finite"));
+            }
+            Ok((orig.and_then(Value::as_f64) != Some(new_v)).then_some(Value::Float(new_v)))
+        }
+        FieldType::Bool => {
+            let b = match target {
+                Value::Bool(b) => *b,
+                Value::Int(i) => *i != 0,
+                Value::UInt(u) => *u != 0,
+                _ => return Err(edit_err(path, "expected boolean")),
+            };
+            let orig_b = orig.and_then(|v| match v {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            });
+            Ok((orig_b != Some(b)).then_some(Value::Bool(b)))
+        }
+        FieldType::Bitfield { signed, .. } => {
+            if *signed {
+                diff_int(orig, target, path)
+            } else {
+                diff_uint(orig, target, path)
+            }
+        }
+        FieldType::Bitflags { flags, .. } => diff_flags(orig, target, flags, path),
+        FieldType::BitfieldArray { count, .. } => {
+            let items = target
+                .as_array()
+                .ok_or_else(|| edit_err(path, "expected array for BitfieldArray"))?;
+            if items.len() != *count {
+                return Err(edit_err(
+                    path,
+                    format!("expected {count} elements, got {}", items.len()),
+                ));
+            }
+            let orig_items = orig.and_then(Value::as_array);
+            let mut normalized = Vec::with_capacity(*count);
+            let mut changed = orig_items.is_none_or(|oa| oa.len() != *count);
+            for (i, item) in items.iter().enumerate() {
+                let u = item
+                    .as_u64()
+                    .ok_or_else(|| edit_err(path, "BitfieldArray entries must be unsigned"))?;
+                if let Some(oa) = orig_items {
+                    if oa.get(i).and_then(Value::as_u64) != Some(u) {
+                        changed = true;
+                    }
+                }
+                normalized.push(Value::UInt(u));
+            }
+            Ok(changed.then_some(Value::Array(normalized)))
+        }
+        FieldType::FixedString { .. } => match target {
+            Value::String(s) => {
+                let unchanged = orig
+                    .and_then(|v| match v {
+                        Value::String(os) => Some(os == s),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                Ok((!unchanged).then(|| Value::String(s.clone())))
+            }
+            Value::Bytes(b) => Ok(Some(Value::Bytes(b.clone()))),
+            Value::TextEntry { .. } => diff_text_entry(orig, target, path),
+            _ => Err(edit_err(path, "expected string or bytes for FixedString")),
+        },
+        FieldType::TerminatedString { .. } => diff_text_entry(orig, target, path),
+        FieldType::Bytes { len } | FieldType::OpaqueBytes { len } => {
+            diff_bytes(orig, target, Some(*len), path)
+        }
+        FieldType::Array { elem, count, .. } => {
+            let items = target
+                .as_array()
+                .ok_or_else(|| edit_err(path, "expected array"))?;
+            if items.len() != *count {
+                return Err(edit_err(
+                    path,
+                    format!("expected {count} elements, got {}", items.len()),
+                ));
+            }
+            let orig_items = orig.and_then(Value::as_array);
+            let mut out_items = Vec::with_capacity(*count);
+            let mut changed = orig_items.is_none_or(|oa| oa.len() != *count);
+            for (i, tv) in items.iter().enumerate() {
+                let ov = orig_items.and_then(|oa| oa.get(i));
+                let elem_path = format!("{path}[{i}]");
+                match normalize_field_value(elem, ov, tv, &elem_path, depth + 1)? {
+                    Some(norm) => {
+                        changed = true;
+                        out_items.push(norm);
+                    }
+                    None => out_items.push(ov.expect("unchanged implies orig present").clone()),
+                }
+            }
+            Ok(changed.then_some(Value::Array(out_items)))
+        }
+        FieldType::Struct { fields, .. } => {
+            let map = target
+                .as_object()
+                .ok_or_else(|| edit_err(path, "expected object for Struct"))?;
+            for k in map.keys() {
+                if !fields.iter().any(|f| &f.name == k) {
+                    return Err(edit_err(path, format!("unknown struct field `{k}`")));
+                }
+            }
+            let orig_map = orig.and_then(Value::as_object);
+            let mut out_map = BTreeMap::new();
+            let mut changed = orig_map.is_none();
+            for f in fields {
+                let ov = orig_map.and_then(|m| m.get(&f.name));
+                let sub_path = join_path(path, &f.name);
+                if let Some(tv) = map.get(&f.name) {
+                    match normalize_field_value(&f.field_type, ov, tv, &sub_path, depth + 1)? {
+                        Some(norm) => {
+                            changed = true;
+                            out_map.insert(f.name.clone(), norm);
+                        }
+                        None => {
+                            out_map.insert(
+                                f.name.clone(),
+                                ov.expect("unchanged implies orig").clone(),
+                            );
+                        }
+                    }
+                } else if let Some(ov) = ov {
+                    out_map.insert(f.name.clone(), ov.clone());
+                }
+            }
+            Ok(changed.then_some(Value::Object(out_map)))
+        }
+        FieldType::Pointer {
+            target: ptr_tgt, ..
+        } => {
+            if pointer_value_unchanged(orig, target, ptr_tgt, path, depth + 1)? {
+                Ok(None)
+            } else {
+                Err(edit_err(
+                    path,
+                    "direct patching of inline Pointer fields is not supported",
+                ))
+            }
+        }
+    }
+}
+
+fn pointer_value_unchanged(
+    orig: Option<&Value>,
+    target: &Value,
+    ptr_tgt: &TargetPayloadSpec,
+    path: &str,
+    depth: usize,
+) -> Result<bool, SchemaError> {
+    let Some(ov) = orig else {
+        return Ok(false);
+    };
+    if ov == &Value::Null || target == &Value::Null {
+        return Ok(ov == target);
+    }
+    match ptr_tgt {
+        TargetPayloadSpec::TerminatedString { .. } => {
+            Ok(diff_text_entry(Some(ov), target, path)?.is_none())
+        }
+        TargetPayloadSpec::RawBytes { len } => {
+            Ok(diff_bytes(Some(ov), target, *len, path)?.is_none())
+        }
+        TargetPayloadSpec::FixedStruct { fields, .. } => {
+            let mut tmp = Vec::new();
+            diff_field_list(fields, ov, target, path, &mut tmp, depth + 1)?;
+            Ok(tmp.is_empty())
+        }
+        TargetPayloadSpec::CountedRecords { fields, .. } => {
+            diff_counted_records(fields, ov, target, path, depth + 1).map(|v| v.is_empty())
+        }
+    }
+}
+
+fn diff_field(
+    field_type: &FieldType,
+    orig: Option<&Value>,
+    target: &Value,
+    path: &str,
+    out: &mut Vec<FieldEdit>,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    crate::decode::check_depth(depth)?;
+    match field_type {
+        FieldType::Struct { fields, .. } => {
+            let map = target
+                .as_object()
+                .ok_or_else(|| edit_err(path, "expected object for Struct"))?;
+            for k in map.keys() {
+                if !fields.iter().any(|f| &f.name == k) {
+                    return Err(edit_err(path, format!("unknown struct field `{k}`")));
+                }
+            }
+            let orig_map = orig.and_then(Value::as_object);
+            for f in fields {
+                if let Some(tv) = map.get(&f.name) {
+                    let ov = orig_map.and_then(|m| m.get(&f.name));
+                    let sub_path = join_path(path, &f.name);
+                    diff_field(&f.field_type, ov, tv, &sub_path, out, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        FieldType::Array { elem, count, .. } => {
+            let items = target
+                .as_array()
+                .ok_or_else(|| edit_err(path, "expected array"))?;
+            if items.len() != *count {
+                return Err(edit_err(
+                    path,
+                    format!("expected {count} elements, got {}", items.len()),
+                ));
+            }
+            let orig_items = orig.and_then(Value::as_array);
+            if orig_items.is_some_and(|oa| oa.len() != *count) {
+                return Err(edit_err(path, "original array length mismatch"));
+            }
+            for (i, tv) in items.iter().enumerate() {
+                let ov = orig_items.and_then(|oa| oa.get(i));
+                let elem_path = format!("{path}[{i}]");
+                if matches!(elem.as_ref(), FieldType::Struct { .. }) {
+                    diff_field(elem, ov, tv, &elem_path, out, depth + 1)?;
+                } else if let Some(norm) =
+                    normalize_field_value(elem, ov, tv, &elem_path, depth + 1)?
+                {
+                    out.push(FieldEdit::new(elem_path, norm));
+                }
+            }
+            Ok(())
+        }
+        other => {
+            if let Some(norm) = normalize_field_value(other, orig, target, path, depth + 1)? {
+                out.push(FieldEdit::new(path, norm));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn diff_field_list(
+    fields: &[FieldSpec],
+    orig: &Value,
+    target: &Value,
+    prefix: &str,
+    out: &mut Vec<FieldEdit>,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    let orig_map = orig
+        .as_object()
+        .ok_or_else(|| edit_err(prefix, "original decoded value is not an object"))?;
+    let target_map = target
+        .as_object()
+        .ok_or_else(|| edit_err(prefix, "expected object for schema fields"))?;
+    for k in target_map.keys() {
+        if !fields.iter().any(|f| &f.name == k) {
+            return Err(edit_err(
+                &join_path(prefix, k),
+                format!("unknown field `{k}`"),
+            ));
+        }
+    }
+    for f in fields {
+        if let Some(tv) = target_map.get(&f.name) {
+            let ov = orig_map.get(&f.name);
+            let f_path = join_path(prefix, &f.name);
+            diff_field(&f.field_type, ov, tv, &f_path, out, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn diff_counted_records(
+    fields: &[FieldSpec],
+    orig: &Value,
+    target: &Value,
+    entry_path: &str,
+    depth: usize,
+) -> Result<Vec<FieldEdit>, SchemaError> {
+    let orig_map = orig
+        .as_object()
+        .ok_or_else(|| edit_err(entry_path, "original counted records is not an object"))?;
+    let target_map = target
+        .as_object()
+        .ok_or_else(|| edit_err(entry_path, "expected object for CountedRecords"))?;
+    for k in target_map.keys() {
+        if k != "count" && k != "records" {
+            return Err(edit_err(
+                &join_path(entry_path, k),
+                format!("unknown CountedRecords key `{k}`"),
+            ));
+        }
+    }
+    if let Some(target_count) = target_map.get("count") {
+        let orig_count = orig_map.get("count").and_then(Value::as_u64);
+        if target_count.as_u64() != orig_count || orig_count.is_none() {
+            return Err(edit_err(
+                &join_path(entry_path, "count"),
+                "CountedRecords `count` cannot be edited directly",
+            ));
+        }
+    }
+    let Some(target_records_val) = target_map.get("records") else {
+        return Ok(Vec::new());
+    };
+    let orig_records = orig_map
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or_else(|| edit_err(entry_path, "original `records` is not an array"))?;
+    let target_records = target_records_val
+        .as_array()
+        .ok_or_else(|| edit_err(&join_path(entry_path, "records"), "expected records array"))?;
+    if target_records.len() != orig_records.len() {
+        return Err(edit_err(
+            &join_path(entry_path, "records"),
+            format!(
+                "record count mismatch ({} vs original {})",
+                target_records.len(),
+                orig_records.len()
+            ),
+        ));
+    }
+    let mut out = Vec::new();
+    for (j, (orec, trec)) in orig_records.iter().zip(target_records.iter()).enumerate() {
+        let rec_prefix = join_indexed(entry_path, "records", j);
+        diff_field_list(fields, orec, trec, &rec_prefix, &mut out, depth + 1)?;
+    }
+    Ok(out)
+}
+
+fn diff_body(
+    body: &BodySpec,
+    orig: &Value,
+    target: &Value,
+    prefix: &str,
+    out: &mut Vec<FieldEdit>,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    crate::decode::check_depth(depth)?;
+    match body {
+        BodySpec::SparseFields { fields } => {
+            diff_field_list(fields, orig, target, prefix, out, depth + 1)
+        }
+        BodySpec::RecordTable {
+            fields,
+            discriminator,
+            ..
+        } => {
+            let orig_map = orig
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "original RecordTable is not an object"))?;
+            let target_map = target
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "expected object for RecordTable"))?;
+            for k in target_map.keys() {
+                if k != "rows" {
+                    return Err(edit_err(
+                        &join_path(prefix, k),
+                        format!("unknown RecordTable key `{k}`"),
+                    ));
+                }
+            }
+            let Some(target_rows_val) = target_map.get("rows") else {
+                return Ok(());
+            };
+            let orig_rows = orig_map
+                .get("rows")
+                .and_then(Value::as_array)
+                .ok_or_else(|| edit_err(prefix, "original `rows` is not an array"))?;
+            let target_rows = target_rows_val
+                .as_array()
+                .ok_or_else(|| edit_err(&join_path(prefix, "rows"), "expected rows array"))?;
+            if target_rows.len() != orig_rows.len() {
+                return Err(edit_err(
+                    &join_path(prefix, "rows"),
+                    format!(
+                        "row count mismatch ({} vs original {})",
+                        target_rows.len(),
+                        orig_rows.len()
+                    ),
+                ));
+            }
+            for (i, (orig_row, target_row)) in orig_rows.iter().zip(target_rows.iter()).enumerate()
+            {
+                let row_prefix = join_indexed(prefix, "rows", i);
+                let orig_row_map = orig_row
+                    .as_object()
+                    .ok_or_else(|| edit_err(&row_prefix, "original row is not an object"))?;
+                let target_row_map = target_row
+                    .as_object()
+                    .ok_or_else(|| edit_err(&row_prefix, "expected object for table row"))?;
+
+                let mut active_variant = None;
+                let mut variant_switched = false;
+                if let Some(disc) = discriminator {
+                    let orig_variant_name = orig_row_map.get("_variant").and_then(Value::as_str);
+                    let orig_variant = orig_variant_name
+                        .and_then(|name| disc.variants.values().find(|v| v.name == name));
+                    let tag_field = fields.iter().find(|f| f.offset == disc.tag_offset);
+                    if let Some(tf) = tag_field {
+                        if let Some(new_tag_val) = target_row_map.get(&tf.name) {
+                            let new_tag = new_tag_val.as_u64();
+                            let old_tag = orig_row_map.get(&tf.name).and_then(Value::as_u64);
+                            if new_tag != old_tag {
+                                let new_tag_u64 = new_tag.ok_or_else(|| {
+                                    edit_err(
+                                        &join_path(&row_prefix, &tf.name),
+                                        "expected unsigned discriminator tag",
+                                    )
+                                })?;
+                                let v = disc.variants.get(&new_tag_u64).ok_or_else(|| {
+                                    edit_err(
+                                        &join_path(&row_prefix, &tf.name),
+                                        format!("unknown tagged-union discriminator {new_tag_u64}"),
+                                    )
+                                })?;
+                                active_variant = Some(v);
+                                variant_switched = true;
+                            } else {
+                                active_variant = orig_variant;
+                            }
+                        } else {
+                            active_variant = orig_variant;
+                        }
+                    } else {
+                        active_variant = orig_variant;
+                    }
+
+                    if let Some(tv) = target_row_map.get("_variant") {
+                        let expected_name = active_variant.map(|v| v.name.as_str());
+                        if !variant_switched && tv.as_str() != expected_name {
+                            return Err(edit_err(
+                                &join_path(&row_prefix, "_variant"),
+                                "`_variant` cannot be changed without changing the discriminator tag",
+                            ));
+                        }
+                        if variant_switched
+                            && tv.as_str() != expected_name
+                            && tv.as_str() != orig_variant_name
+                        {
+                            return Err(edit_err(
+                                &join_path(&row_prefix, "_variant"),
+                                "replacement `_variant` does not match discriminator tag",
+                            ));
+                        }
+                    }
+                }
+
+                let variant_fields: &[FieldSpec] =
+                    active_variant.map_or(&[], |v| v.fields.as_slice());
+                for k in target_row_map.keys() {
+                    if k == "_variant" && discriminator.is_some() {
+                        continue;
+                    }
+                    if !fields.iter().any(|f| &f.name == k)
+                        && !variant_fields.iter().any(|f| &f.name == k)
+                    {
+                        return Err(edit_err(
+                            &join_path(&row_prefix, k),
+                            format!("unknown row field `{k}`"),
+                        ));
+                    }
+                }
+
+                for f in fields {
+                    if let Some(tv) = target_row_map.get(&f.name) {
+                        let ov = orig_row_map.get(&f.name);
+                        let f_path = join_path(&row_prefix, &f.name);
+                        diff_field(&f.field_type, ov, tv, &f_path, out, depth + 1)?;
+                    }
+                }
+                for vf in variant_fields {
+                    if let Some(tv) = target_row_map.get(&vf.name) {
+                        let ov = if variant_switched {
+                            None
+                        } else {
+                            orig_row_map.get(&vf.name)
+                        };
+                        let f_path = join_path(&row_prefix, &vf.name);
+                        diff_field(&vf.field_type, ov, tv, &f_path, out, depth + 1)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        BodySpec::Lut { elem, .. } => {
+            let orig_map = orig
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "original Lut is not an object"))?;
+            let target_map = target
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "expected object for Lut"))?;
+            for k in target_map.keys() {
+                if k != "lut" {
+                    return Err(edit_err(
+                        &join_path(prefix, k),
+                        format!("unknown Lut key `{k}`"),
+                    ));
+                }
+            }
+            let Some(target_lut_val) = target_map.get("lut") else {
+                return Ok(());
+            };
+            let orig_lut = orig_map
+                .get("lut")
+                .and_then(Value::as_array)
+                .ok_or_else(|| edit_err(prefix, "original `lut` is not an array"))?;
+            let target_lut = target_lut_val
+                .as_array()
+                .ok_or_else(|| edit_err(&join_path(prefix, "lut"), "expected lut array"))?;
+            if target_lut.len() != orig_lut.len() {
+                return Err(edit_err(
+                    &join_path(prefix, "lut"),
+                    format!(
+                        "LUT length mismatch ({} vs original {})",
+                        target_lut.len(),
+                        orig_lut.len()
+                    ),
+                ));
+            }
+            for (i, (ov, tv)) in orig_lut.iter().zip(target_lut.iter()).enumerate() {
+                let elem_path = join_indexed(prefix, "lut", i);
+                if let Some(norm) = diff_scalar(Some(ov), tv, *elem, &elem_path)? {
+                    out.push(FieldEdit::new(elem_path, norm));
+                }
+            }
+            Ok(())
+        }
+        BodySpec::PointerTable {
+            target: payload_spec,
+            ..
+        } => {
+            let orig_map = orig
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "original PointerTable is not an object"))?;
+            let target_map = target
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "expected object for PointerTable"))?;
+            for k in target_map.keys() {
+                if k != "entries" {
+                    return Err(edit_err(
+                        &join_path(prefix, k),
+                        format!("unknown PointerTable key `{k}`"),
+                    ));
+                }
+            }
+            let Some(target_entries_val) = target_map.get("entries") else {
+                return Ok(());
+            };
+            let orig_entries = orig_map
+                .get("entries")
+                .and_then(Value::as_array)
+                .ok_or_else(|| edit_err(prefix, "original `entries` is not an array"))?;
+            let target_entries = target_entries_val
+                .as_array()
+                .ok_or_else(|| edit_err(&join_path(prefix, "entries"), "expected entries array"))?;
+            if target_entries.len() != orig_entries.len() {
+                return Err(edit_err(
+                    &join_path(prefix, "entries"),
+                    format!(
+                        "entries count mismatch ({} vs original {})",
+                        target_entries.len(),
+                        orig_entries.len()
+                    ),
+                ));
+            }
+            for (i, (ov, tv)) in orig_entries.iter().zip(target_entries.iter()).enumerate() {
+                let entry_path = join_indexed(prefix, "entries", i);
+                if tv == &Value::Null {
+                    if ov != &Value::Null {
+                        out.push(FieldEdit::new(entry_path, Value::Null));
+                    }
+                    continue;
+                }
+                if ov == &Value::Null {
+                    match payload_spec {
+                        TargetPayloadSpec::TerminatedString { .. } => {
+                            if let Some(norm) = diff_text_entry(None, tv, &entry_path)? {
+                                out.push(FieldEdit::new(entry_path, norm));
+                            }
+                        }
+                        TargetPayloadSpec::RawBytes { len } => {
+                            if let Some(norm) = diff_bytes(None, tv, *len, &entry_path)? {
+                                out.push(FieldEdit::new(entry_path, norm));
+                            }
+                        }
+                        TargetPayloadSpec::FixedStruct { .. }
+                        | TargetPayloadSpec::CountedRecords { .. } => {
+                            return Err(edit_err(
+                                &entry_path,
+                                "cannot materialize NULL struct or counted-records pointer entry",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                match payload_spec {
+                    TargetPayloadSpec::TerminatedString { .. } => {
+                        if let Some(norm) = diff_text_entry(Some(ov), tv, &entry_path)? {
+                            out.push(FieldEdit::new(entry_path, norm));
+                        }
+                    }
+                    TargetPayloadSpec::RawBytes { len } => {
+                        if let Some(norm) = diff_bytes(Some(ov), tv, *len, &entry_path)? {
+                            out.push(FieldEdit::new(entry_path, norm));
+                        }
+                    }
+                    TargetPayloadSpec::FixedStruct { fields, .. } => {
+                        diff_field_list(fields, ov, tv, &entry_path, out, depth + 1)?;
+                    }
+                    TargetPayloadSpec::CountedRecords { fields, .. } => {
+                        out.extend(diff_counted_records(
+                            fields,
+                            ov,
+                            tv,
+                            &entry_path,
+                            depth + 1,
+                        )?);
+                    }
+                }
+            }
+            Ok(())
+        }
+        BodySpec::Container { .. } => {
+            if !values_json_equiv(orig, target) {
+                return Err(edit_err(
+                    prefix,
+                    "container archive repacking must be performed at the member level",
+                ));
+            }
+            Ok(())
+        }
+        BodySpec::Segmented { segments } => {
+            let orig_map = orig
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "original Segmented value is not an object"))?;
+            let target_map = target
+                .as_object()
+                .ok_or_else(|| edit_err(prefix, "expected object for Segmented"))?;
+            for k in target_map.keys() {
+                if !segments.iter().any(|s| &s.name == k) {
+                    return Err(edit_err(
+                        &join_path(prefix, k),
+                        format!("unknown segment `{k}`"),
+                    ));
+                }
+            }
+            for seg in segments {
+                if let Some(tv) = target_map.get(&seg.name) {
+                    let seg_prefix = join_path(prefix, &seg.name);
+                    let ov = orig_map.get(&seg.name).ok_or_else(|| {
+                        edit_err(&seg_prefix, "original segment missing from decoded value")
+                    })?;
+                    diff_body(&seg.body, ov, tv, &seg_prefix, out, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn values_json_equiv(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::UInt(x), Value::UInt(y)) => x == y,
+        (Value::Int(x), Value::UInt(y)) | (Value::UInt(y), Value::Int(x)) => {
+            u64::try_from(*x).ok() == Some(*y)
+        }
+        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Bytes(x), Value::Bytes(y)) => x == y,
+        (Value::Bytes(bytes), Value::Array(items)) | (Value::Array(items), Value::Bytes(bytes)) => {
+            bytes.len() == items.len()
+                && bytes
+                    .iter()
+                    .zip(items.iter())
+                    .all(|(&byte, item)| item.as_u64() == Some(u64::from(byte)))
+        }
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| values_json_equiv(x, y))
+        }
+        (Value::Object(xm), Value::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm
+                    .iter()
+                    .all(|(k, xv)| ym.get(k).is_some_and(|yv| values_json_equiv(xv, yv)))
+        }
+        _ => false,
     }
 }
 

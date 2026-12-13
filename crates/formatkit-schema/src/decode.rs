@@ -183,6 +183,16 @@ pub(crate) fn check_guards(
     bytes: &[u8],
     default_endian: Endian,
 ) -> Result<(), SchemaError> {
+    check_guards_with_depth(guards, bytes, default_endian, 0)
+}
+
+fn check_guards_with_depth(
+    guards: &[GuardSpec],
+    bytes: &[u8],
+    default_endian: Endian,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    check_depth(depth)?;
     for guard in guards {
         match guard {
             GuardSpec::Magic { offset, bytes: exp } => {
@@ -254,6 +264,61 @@ pub(crate) fn check_guards(
                         kind: "version",
                         detail: format!("version {ver} not in allowed set {allowed:?}"),
                     });
+                }
+            }
+            GuardSpec::AnyOf { groups } => {
+                let mut last_err = None;
+                let mut matched = false;
+                for group in groups {
+                    match check_guards_with_depth(group, bytes, default_endian, depth + 1) {
+                        Ok(()) => {
+                            matched = true;
+                            break;
+                        }
+                        Err(err @ SchemaError::InvalidSchema(_)) => return Err(err),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                if !matched {
+                    let detail = match last_err {
+                        Some(err) => format!(
+                            "none of {} guard groups matched (last error: {err})",
+                            groups.len()
+                        ),
+                        None => "no guard group matched (empty AnyOf)".into(),
+                    };
+                    return Err(SchemaError::GuardFailed {
+                        kind: "any_of",
+                        detail,
+                    });
+                }
+            }
+            GuardSpec::AllOf { guards: sub_guards } => {
+                check_guards_with_depth(sub_guards, bytes, default_endian, depth + 1)?;
+            }
+            GuardSpec::NonBlank { range, blank_bytes } => {
+                if range.start >= range.end || range.end > bytes.len() {
+                    return Err(SchemaError::GuardFailed {
+                        kind: "non_blank",
+                        detail: format!(
+                            "invalid or out-of-bounds range {:#x}..{:#x} for length {}",
+                            range.start,
+                            range.end,
+                            bytes.len()
+                        ),
+                    });
+                }
+                let slice = &bytes[range.start..range.end];
+                for &blank in blank_bytes {
+                    if slice.iter().all(|&b| b == blank) {
+                        return Err(SchemaError::GuardFailed {
+                            kind: "non_blank",
+                            detail: format!(
+                                "range {:#x}..{:#x} is uniformly filled with blank byte {blank:#04x}",
+                                range.start, range.end
+                            ),
+                        });
+                    }
                 }
             }
         }

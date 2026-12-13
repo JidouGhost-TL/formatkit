@@ -221,6 +221,8 @@ pub use padding::{
 
 /// Fixed-point 3-D transform math (`Q12` scale).
 pub mod math;
+#[cfg(any(feature = "std", feature = "libm"))]
+pub use math::shannon_entropy;
 
 /// Allocation-free primitive-topology iterators (triangle strips and fans).
 pub mod topology;

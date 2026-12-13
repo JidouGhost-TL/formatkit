@@ -117,7 +117,9 @@ pub use tables::{
 pub use text::string_bank;
 pub use text::{
     format_hex_bytes, pack_aligned_string_bank, parse_aligned_string_bank, parse_hex_bytes,
-    AlignedStringBankSpec, Charmap, CharmapControl, CharmapDecoded, CharmapEntry, CharmapLimits,
-    CharmapToken, FixedByteStringField, StringBankEncoding, StringBankEntry, StringBankLayout,
-    StringBankResult, StringBankTermination,
+    splice_terminated_records, split_terminated_records, AlignedStringBankSpec, Charmap,
+    CharmapControl, CharmapDecoded, CharmapEntry, CharmapLimits, CharmapToken,
+    FixedByteStringField, SplicedRecordSpan, SplicedStringBank, StringBankEncoding,
+    StringBankEntry, StringBankLayout, StringBankResult, StringBankTermination, StringRecordPad,
+    StringRecordPatch, StringSpliceMode, TerminatedRecord,
 };

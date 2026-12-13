@@ -888,6 +888,34 @@ impl Charmap {
     /// and appends a silent terminating control (`ends == true`, empty `text`,
     /// `arg_bytes == 0`) if the encoded stream is not already terminated.
     pub fn encode_with_limits(&self, text: &str, limits: CharmapLimits) -> Result<Vec<u8>> {
+        self.encode_with_limits_inner(text, limits, true)
+    }
+
+    /// Encode UTF-8 text using default limits without auto-appending a silent
+    /// trailing terminating control.
+    ///
+    /// Explicit terminating controls present inside `text` (such as `[END]`)
+    /// are still encoded verbatim.
+    pub fn encode_without_terminator(&self, text: &str) -> Result<Vec<u8>> {
+        self.encode_without_terminator_with_limits(text, CharmapLimits::default())
+    }
+
+    /// Encode UTF-8 text with explicit resource limits without auto-appending a
+    /// silent trailing terminating control.
+    pub fn encode_without_terminator_with_limits(
+        &self,
+        text: &str,
+        limits: CharmapLimits,
+    ) -> Result<Vec<u8>> {
+        self.encode_with_limits_inner(text, limits, false)
+    }
+
+    fn encode_with_limits_inner(
+        &self,
+        text: &str,
+        limits: CharmapLimits,
+        append_silent_terminator: bool,
+    ) -> Result<Vec<u8>> {
         enum EncodeMatch<'a> {
             Entry {
                 switch: Option<&'a [u8]>,
@@ -1046,7 +1074,7 @@ impl Charmap {
             remaining = &remaining[best_len..];
         }
 
-        if !terminated {
+        if append_silent_terminator && !terminated {
             if let Some(end_ctrl) = self
                 .controls
                 .iter()
@@ -1171,6 +1199,11 @@ $F0,1=[COLOR:{args}]
 
         let encoded = map.encode("alpha b".replace(' ', "").as_str()).unwrap();
         assert_eq!(encoded, vec![0x10, 0xF1, 0x10, 0x00]);
+
+        let without_term = map
+            .encode_without_terminator("alpha b".replace(' ', "").as_str())
+            .unwrap();
+        assert_eq!(without_term, vec![0x10, 0xF1, 0x10]);
 
         let decoded = map.decode(&encoded).unwrap();
         assert_eq!(decoded.text, "ab");

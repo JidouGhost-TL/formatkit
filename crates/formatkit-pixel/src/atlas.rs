@@ -302,6 +302,76 @@ pub fn crop_rgba(
     Ok(())
 }
 
+/// Orthogonal rotation angle for RGBA8888 images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rotation {
+    /// 90 degrees clockwise (`(x, y) -> (height - 1 - y, x)`).
+    Cw90,
+    /// 90 degrees counter-clockwise (`(x, y) -> (y, width - 1 - x)`).
+    Ccw90,
+    /// 180 degrees (`(x, y) -> (width - 1 - x, height - 1 - y)`).
+    Deg180,
+}
+
+impl Rotation {
+    /// Output `(width, height)` after rotating a `width × height` image by `self`.
+    #[must_use]
+    pub const fn rotated_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Self::Cw90 | Self::Ccw90 => (height, width),
+            Self::Deg180 => (width, height),
+        }
+    }
+}
+
+/// Rotate an RGBA8888 `src` view by `rot` into a pre-allocated `dst` view.
+pub fn rotate_rgba_into(
+    src: RgbaView<'_>,
+    rot: Rotation,
+    dst: &mut RgbaViewMut<'_>,
+) -> Result<(), PackError> {
+    let (new_w, new_h) = rot.rotated_dimensions(src.width, src.height);
+    let expected = checked_rgba_len(new_w, new_h)?;
+    if dst.pixels.len() != expected {
+        return Err(PackError::LengthMismatch {
+            expected,
+            actual: dst.pixels.len(),
+        });
+    }
+    if dst.width != new_w || dst.height != new_h {
+        return Err(PackError::InvalidLayout {
+            reason: "destination dimensions do not match rotated source dimensions",
+        });
+    }
+
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let dw = new_w as usize;
+    for y in 0..h {
+        for x in 0..w {
+            let src_off = (y * w + x) * 4;
+            let (dx, dy) = match rot {
+                Rotation::Cw90 => (h - 1 - y, x),
+                Rotation::Ccw90 => (y, w - 1 - x),
+                Rotation::Deg180 => (w - 1 - x, h - 1 - y),
+            };
+            let dst_off = (dy * dw + dx) * 4;
+            dst.pixels[dst_off..dst_off + 4].copy_from_slice(&src.pixels[src_off..src_off + 4]);
+        }
+    }
+    Ok(())
+}
+
+/// Rotate an RGBA8888 `src` view by `rot`, returning a newly allocated [`Image`].
+pub fn rotate_rgba(src: RgbaView<'_>, rot: Rotation) -> Result<Image, PackError> {
+    let (new_w, new_h) = rot.rotated_dimensions(src.width, src.height);
+    let total = checked_rgba_len(new_w, new_h)?;
+    let mut buf = vec![0u8; total];
+    let mut dst = RgbaViewMut::new(&mut buf, new_w, new_h)?;
+    rotate_rgba_into(src, rot, &mut dst)?;
+    Ok(Image::new(new_w, new_h, buf))
+}
+
 /// Geometry and memory limit for [`compose_grid_atlas`].
 ///
 /// Each rendered cell is scaled by `scale` and separated from adjacent cells
@@ -629,5 +699,75 @@ mod tests {
                 actual: 8,
             })
         );
+    }
+
+    #[test]
+    fn rotate_rgba_handles_non_square_cw_ccw_deg180_and_4x_identity() {
+        // 3x2 non-square image:
+        // [A, B, C]
+        // [D, E, F]
+        let px = |tag: u8| [tag, tag.wrapping_add(10), tag.wrapping_add(20), 255];
+        let [a, b, c, d, e, f] = [px(1), px(2), px(3), px(4), px(5), px(6)];
+        let mut src = Vec::new();
+        for p in [a, b, c, d, e, f] {
+            src.extend_from_slice(&p);
+        }
+        let img = Image::new(3, 2, src);
+
+        // CW 90 -> 2x3:
+        // [D, A]
+        // [E, B]
+        // [F, C]
+        let cw = rotate_rgba(RgbaView::from_image(&img).unwrap(), Rotation::Cw90).unwrap();
+        assert_eq!((cw.width, cw.height), (2, 3));
+        assert_eq!(cw.rgba, [d, a, e, b, f, c].concat());
+
+        // CCW 90 -> 2x3:
+        // [C, F]
+        // [B, E]
+        // [A, D]
+        let ccw = rotate_rgba(RgbaView::from_image(&img).unwrap(), Rotation::Ccw90).unwrap();
+        assert_eq!((ccw.width, ccw.height), (2, 3));
+        assert_eq!(ccw.rgba, [c, f, b, e, a, d].concat());
+
+        // CW followed by CCW restores original; 2x CW == Deg180 == 2x CCW.
+        let cw_then_ccw = rotate_rgba(RgbaView::from_image(&cw).unwrap(), Rotation::Ccw90).unwrap();
+        assert_eq!(cw_then_ccw, img);
+        let cw2 = rotate_rgba(RgbaView::from_image(&cw).unwrap(), Rotation::Cw90).unwrap();
+        let ccw2 = rotate_rgba(RgbaView::from_image(&ccw).unwrap(), Rotation::Ccw90).unwrap();
+        let deg180 = rotate_rgba(RgbaView::from_image(&img).unwrap(), Rotation::Deg180).unwrap();
+        assert_eq!(cw2, deg180);
+        assert_eq!(ccw2, deg180);
+
+        // 4x90 degree identity for both CW and CCW.
+        let mut cur_cw = img.clone();
+        let mut cur_ccw = img.clone();
+        for _ in 0..4 {
+            cur_cw = rotate_rgba(RgbaView::from_image(&cur_cw).unwrap(), Rotation::Cw90).unwrap();
+            cur_ccw =
+                rotate_rgba(RgbaView::from_image(&cur_ccw).unwrap(), Rotation::Ccw90).unwrap();
+        }
+        assert_eq!(cur_cw, img);
+        assert_eq!(cur_ccw, img);
+
+        // rotate_rgba_into rejects swapped non-square dimensions cleanly.
+        let mut wrong_dims = vec![0u8; 3 * 2 * 4];
+        let mut wrong_view = RgbaViewMut::new(&mut wrong_dims, 3, 2).unwrap();
+        assert_eq!(
+            rotate_rgba_into(
+                RgbaView::from_image(&img).unwrap(),
+                Rotation::Cw90,
+                &mut wrong_view
+            ),
+            Err(PackError::InvalidLayout {
+                reason: "destination dimensions do not match rotated source dimensions",
+            })
+        );
+
+        // Empty 0x3 edge case does not underflow.
+        let empty = RgbaView::new(&[], 0, 3).unwrap();
+        let empty_rot = rotate_rgba(empty, Rotation::Cw90).unwrap();
+        assert_eq!((empty_rot.width, empty_rot.height), (3, 0));
+        assert!(empty_rot.rgba.is_empty());
     }
 }

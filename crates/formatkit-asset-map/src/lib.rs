@@ -496,10 +496,20 @@ pub struct FormatkitReference {
 
 /// Declarative mapping object for a mapped, paired, schema, or opaque entry.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct FormatkitMapping {
     /// Mapping archetype.
     pub kind: MappingKind,
+    /// Reference to a `formatkit.schema/1` definition (e.g. `"shared.schemas.<name>"` or relative schema path) when `kind == MappingKind::Schema`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub schema_ref: Option<String>,
     /// Arbitrary format-specific parameters.
     #[cfg_attr(
         feature = "serde",
@@ -707,6 +717,49 @@ impl FormatkitAssetMapV1 {
         if let Some(sha) = &self.media.fingerprint.main_exe_sha256 {
             check_sha256("media.fingerprint.main_exe_sha256", sha)?;
         }
+        if self.free_space.len() > MAX_ENTRIES {
+            return Err(Error::ResourceLimit {
+                resource: "asset map free_space regions",
+                requested: self.free_space.len() as u64,
+                limit: MAX_ENTRIES as u64,
+            });
+        }
+        for (idx, fs) in self.free_space.iter().enumerate() {
+            let end = fs
+                .offset
+                .checked_add(fs.size)
+                .ok_or_else(|| malformed(format!("free_space[{idx}] offset + size overflow")))?;
+            if let Some(total) = self.media.total_bytes {
+                if end > total {
+                    return Err(malformed(format!(
+                        "free_space[{idx}] end {end} exceeds media.total_bytes {total}"
+                    )));
+                }
+            }
+        }
+        if let Some(shared) = &self.shared {
+            for key in ["schemas", "charmaps", "palettes"] {
+                if let Some(val) = shared.get(key) {
+                    if !matches!(val, AssetMapValue::Object(_)) {
+                        return Err(malformed(format!("shared.{key} must be an object")));
+                    }
+                }
+            }
+            if let Some(screens) = shared.get("screens") {
+                let valid_screens = match screens {
+                    AssetMapValue::Object(_) => true,
+                    AssetMapValue::Array(items) => {
+                        items.iter().all(|v| matches!(v, AssetMapValue::Object(_)))
+                    }
+                    _ => false,
+                };
+                if !valid_screens {
+                    return Err(malformed(
+                        "shared.screens must be an object or an array of objects",
+                    ));
+                }
+            }
+        }
         if self.entries.len() > MAX_ENTRIES {
             return Err(Error::ResourceLimit {
                 resource: "asset map entries",
@@ -722,6 +775,19 @@ impl FormatkitAssetMapV1 {
             }
             if !ids.insert(entry.id.as_str()) {
                 return Err(malformed(format!("duplicate entry id {:?}", entry.id)));
+            }
+            if let Some(offset) = entry.offset {
+                offset.checked_add(entry.size).ok_or_else(|| {
+                    malformed(format!("entry {} offset + size overflow", entry.id))
+                })?;
+                if let Some(cap) = entry.reserved_capacity {
+                    offset.checked_add(cap).ok_or_else(|| {
+                        malformed(format!(
+                            "entry {} offset + reserved_capacity overflow",
+                            entry.id
+                        ))
+                    })?;
+                }
             }
             if let Some(sha) = &entry.sha256 {
                 check_sha256(&format!("entry {} sha256", entry.id), sha)?;
@@ -747,8 +813,22 @@ impl FormatkitAssetMapV1 {
                         entry.id
                     )));
                 }
+                r.at.checked_add(u64::from(r.width)).ok_or_else(|| {
+                    malformed(format!(
+                        "entry {} references[{idx}] at + width overflow",
+                        entry.id
+                    ))
+                })?;
             }
             if let Some(mapping) = &entry.mapping {
+                if let Some(schema_ref) = &mapping.schema_ref {
+                    if schema_ref.is_empty() {
+                        return Err(malformed(format!(
+                            "entry {} mapping.schema_ref must not be empty",
+                            entry.id
+                        )));
+                    }
+                }
                 if let Some(paired) = &mapping.paired_with {
                     paired.check(&format!("entry {} mapping.paired_with", entry.id))?;
                 }
@@ -841,6 +921,7 @@ mod tests {
                     }],
                     mapping: Some(FormatkitMapping {
                         kind: MappingKind::Schema,
+                        schema_ref: Some("shared.schemas.items".into()),
                         params: Some(params),
                         paired_with: Some(StringOrVec::Many(vec!["helper.a".into()])),
                         relations,
@@ -865,6 +946,7 @@ mod tests {
                     references: Vec::new(),
                     mapping: Some(FormatkitMapping {
                         kind: MappingKind::Opaque,
+                        schema_ref: None,
                         params: None,
                         paired_with: None,
                         relations: BTreeMap::new(),
@@ -958,6 +1040,97 @@ mod tests {
             .relations
             .insert("bad".into(), StringOrVec::Many(vec![]));
         assert!(bad_rel.check_structure().is_err());
+
+        // Empty schema_ref rejected
+        let mut bad_schema_ref = valid.clone();
+        bad_schema_ref.entries[0]
+            .mapping
+            .as_mut()
+            .unwrap()
+            .schema_ref = Some(String::new());
+        assert!(bad_schema_ref.check_structure().is_err());
+
+        // shared.schemas/charmaps/palettes must be objects; screens object or array of objects
+        let mut good_shared = valid.clone();
+        let sh = good_shared.shared.as_mut().unwrap();
+        sh.insert("schemas".into(), AssetMapValue::Object(BTreeMap::new()));
+        sh.insert("charmaps".into(), AssetMapValue::Object(BTreeMap::new()));
+        sh.insert("palettes".into(), AssetMapValue::Object(BTreeMap::new()));
+        sh.insert("screens".into(), AssetMapValue::Object(BTreeMap::new()));
+        good_shared.check_structure().expect("shared objects valid");
+        good_shared.shared.as_mut().unwrap().insert(
+            "screens".into(),
+            AssetMapValue::Array(vec![AssetMapValue::Object(BTreeMap::new())]),
+        );
+        good_shared
+            .check_structure()
+            .expect("shared screens array of objects valid");
+
+        for key in ["schemas", "charmaps", "palettes"] {
+            let mut bad_shared = valid.clone();
+            bad_shared
+                .shared
+                .as_mut()
+                .unwrap()
+                .insert(key.into(), AssetMapValue::Array(vec![]));
+            assert!(bad_shared.check_structure().is_err());
+        }
+        let mut bad_screens_scalar = valid.clone();
+        bad_screens_scalar
+            .shared
+            .as_mut()
+            .unwrap()
+            .insert("screens".into(), AssetMapValue::UInt(1));
+        assert!(bad_screens_scalar.check_structure().is_err());
+        let mut bad_screens_arr = valid.clone();
+        bad_screens_arr.shared.as_mut().unwrap().insert(
+            "screens".into(),
+            AssetMapValue::Array(vec![AssetMapValue::String("not-an-object".into())]),
+        );
+        assert!(bad_screens_arr.check_structure().is_err());
+
+        // free_space overflow, bounds against total_bytes, and count cap
+        let mut fs_overflow = valid.clone();
+        fs_overflow.free_space[0].offset = u64::MAX - 4;
+        fs_overflow.free_space[0].size = 16;
+        assert!(fs_overflow.check_structure().is_err());
+
+        let mut fs_oob = valid.clone();
+        fs_oob.free_space[0].offset = 65500;
+        fs_oob.free_space[0].size = 64;
+        assert!(fs_oob.check_structure().is_err());
+
+        let mut fs_too_many = valid.clone();
+        fs_too_many.free_space = vec![
+            FormatkitFreeSpace {
+                offset: 0,
+                size: 0,
+                bank: None,
+                note: None,
+            };
+            MAX_ENTRIES + 1
+        ];
+        assert!(matches!(
+            fs_too_many.check_structure(),
+            Err(Error::ResourceLimit { .. })
+        ));
+
+        // u64 overflow checks on entry.offset + size, entry.offset + reserved_capacity, ref.at + width
+        let mut off_size_ov = valid.clone();
+        off_size_ov.entries[0].offset = Some(u64::MAX - 10);
+        off_size_ov.entries[0].size = 32;
+        assert!(off_size_ov.check_structure().is_err());
+
+        let mut off_cap_ov = valid.clone();
+        off_cap_ov.entries[0].offset = Some(u64::MAX - 10);
+        off_cap_ov.entries[0].size = 4;
+        off_cap_ov.entries[0].reserved_capacity = Some(32);
+        assert!(off_cap_ov.check_structure().is_err());
+
+        let mut ref_ov = valid.clone();
+        ref_ov.entries[0].references[0].at = u64::MAX - 1;
+        ref_ov.entries[0].references[0].width = 4;
+        assert!(ref_ov.check_structure().is_err());
     }
 
     #[cfg(feature = "json")]
@@ -974,6 +1147,7 @@ mod tests {
         let via_str: FormatkitAssetMapV1 = text.parse().expect("FromStr parse");
         assert_eq!(via_str, doc);
         assert!(text.contains("\"kind\": \"schema\""));
+        assert!(text.contains("\"schema_ref\": \"shared.schemas.items\""));
         assert!(text.contains("\"kind\": \"filesystem-rom\""));
 
         // AssetMapValue JSON round-trip
@@ -982,7 +1156,8 @@ mod tests {
         let mval = AssetMapValue::from_json(&jval);
         assert_eq!(mval.to_json(), jval);
 
-        // Unknown field rejected by deny_unknown_fields
+        // Unknown field rejected by deny_unknown_fields (top-level and mapping)
         assert!(FormatkitAssetMapV1::from_json(br#"{"schema":"formatkit.asset-map.v1","schema_version":1,"kit":"k","media":{"kind":"flat-rom","fingerprint":{}},"entries":[],"bogus":1}"#).is_err());
+        assert!(FormatkitAssetMapV1::from_json(br#"{"schema":"formatkit.asset-map.v1","schema_version":1,"kit":"k","media":{"kind":"flat-rom","fingerprint":{}},"entries":[{"id":"a","size":1,"status":"mapped","mapping":{"kind":"schema","unknown_field":true}}]}"#).is_err());
     }
 }

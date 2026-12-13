@@ -297,6 +297,11 @@ fn check_guards_with_depth(
                 check_guards_with_depth(sub_guards, bytes, default_endian, depth + 1)?;
             }
             GuardSpec::NonBlank { range, blank_bytes } => {
+                if blank_bytes.is_empty() {
+                    return Err(SchemaError::InvalidSchema(
+                        "NonBlank guard `blank_bytes` must not be empty".into(),
+                    ));
+                }
                 if range.start >= range.end || range.end > bytes.len() {
                     return Err(SchemaError::GuardFailed {
                         kind: "non_blank",
@@ -2986,7 +2991,7 @@ fn decode_with_depth(
 
     let mut checksum_results = Vec::with_capacity(schema.checksums.len());
     for spec in &schema.checksums {
-        if !checksum_condition_holds(spec, &transformed, schema.endian) {
+        if !checksum_condition_holds(spec, &transformed, schema.endian)? {
             continue;
         }
         let status = verify_checksum(spec, &transformed, schema.endian, hooks)?;

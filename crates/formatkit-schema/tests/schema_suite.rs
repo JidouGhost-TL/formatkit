@@ -4218,8 +4218,9 @@ fn value_diff_edits_round_trip_without_key_heuristics() {
     assert!(!edits.iter().any(|e| e.path.starts_with("hdr.lut[")));
     assert!(edits.iter().any(|e| e.path == "hdr.pair.y"));
     assert!(!edits.iter().any(|e| e.path == "hdr.pair.x"));
-    assert!(edits.iter().any(|e| e.path == "hdr.matrix[1]"));
-    assert!(!edits.iter().any(|e| e.path == "hdr.matrix[0]"));
+    assert!(edits.iter().any(|e| e.path == "hdr.matrix[1][0]"));
+    assert!(!edits.iter().any(|e| e.path == "hdr.matrix[1][1]"));
+    assert!(!edits.iter().any(|e| e.path.starts_with("hdr.matrix[0]")));
     assert!(edits.iter().any(|e| e.path == "curve.lut[1]"));
     assert!(edits.iter().any(|e| e.path == "strings.entries[0]"));
     assert!(edits.iter().any(|e| e.path == "strings.entries[1]"));
@@ -4417,6 +4418,384 @@ fn value_diff_edits_pointer_table_fixed_struct_and_counted_records() {
     }
     assert!(matches!(
         decoded.value.diff_edits(&schema, &bad_count),
+        Err(SchemaError::EditFailed { .. })
+    ));
+}
+
+#[test]
+fn non_blank_empty_blank_bytes_and_checksum_condition_propagate_invalid_schema() {
+    // 1. Direct GuardSpec::NonBlank with empty blank_bytes -> InvalidSchema
+    let mut bad_guard_schema = SchemaDoc::new(
+        "synthetic.non_blank_empty",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("a", 0, FieldType::U8)],
+        },
+    );
+    bad_guard_schema.outer_guards.push(GuardSpec::NonBlank {
+        range: ByteRange { start: 0, end: 4 },
+        blank_bytes: vec![],
+    });
+    assert!(matches!(
+        decode(&bad_guard_schema, &[1, 2, 3, 4], &NoopHooks),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+
+    // 2. ChecksumSpec::condition with InvalidSchema propagates across decode(), verify(), and patch()
+    let mut bad_cond_schema = SchemaDoc::new(
+        "synthetic.checksum_cond_invalid",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new("a", 0, FieldType::U8)],
+        },
+    );
+    bad_cond_schema.checksums.push(ChecksumSpec {
+        name: "csum".into(),
+        algorithm: ChecksumAlgorithm::Sum8,
+        covered_ranges: vec![ByteRange { start: 0, end: 3 }],
+        stored_offset: 3,
+        stored_width: 1,
+        endian: None,
+        zero_stored_field: false,
+        seed: None,
+        xor_out: None,
+        condition: Some(GuardSpec::NonBlank {
+            range: ByteRange { start: 0, end: 3 },
+            blank_bytes: vec![],
+        }),
+    });
+    let blob = [1u8, 2, 3, 6];
+    assert!(matches!(
+        decode(&bad_cond_schema, &blob, &NoopHooks),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+    let report = verify(&bad_cond_schema, &blob, &NoopHooks);
+    assert!(!report.ok);
+    assert!(report.issues.iter().any(|i| i.category == "checksum"));
+    assert!(matches!(
+        patch(
+            &bad_cond_schema,
+            &blob,
+            &[FieldEdit::new("a", Value::UInt(9))],
+            &NoopHooks
+        ),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+}
+
+#[test]
+fn diff_edits_nested_array_of_arrays_of_structs_preserves_sparse_and_untouched_pointer() {
+    let cell_struct = FieldType::Struct {
+        size: Some(8),
+        fields: vec![
+            FieldSpec::new("val", 0, FieldType::U16),
+            FieldSpec::new(
+                "ptr",
+                4,
+                FieldType::Pointer {
+                    width: ScalarWidth::U32,
+                    encoding: PointerEncoding::FileRelative,
+                    null_value: Some(0),
+                    target: Box::new(TargetPayloadSpec::RawBytes { len: Some(2) }),
+                },
+            ),
+        ],
+    };
+    let row_array = FieldType::Array {
+        elem: Box::new(cell_struct),
+        count: 2,
+        stride: Some(8),
+    };
+    let schema = SchemaDoc::new(
+        "synthetic.nested_grid_sparse",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![FieldSpec::new(
+                "grid",
+                0,
+                FieldType::Array {
+                    elem: Box::new(row_array),
+                    count: 2,
+                    stride: Some(16),
+                },
+            )],
+        },
+    );
+    // 32-byte grid + 2-byte pointer target at offset 32 + untouched gap bytes at offsets 2..4, 10..12, etc.
+    let mut blob = vec![0xAAu8; 36];
+    // grid[0][0]: val=10, ptr=32
+    blob[0..2].copy_from_slice(&10u16.to_le_bytes());
+    blob[4..8].copy_from_slice(&32u32.to_le_bytes());
+    // grid[0][1]: val=20, ptr=0 (null)
+    blob[8..10].copy_from_slice(&20u16.to_le_bytes());
+    blob[12..16].copy_from_slice(&0u32.to_le_bytes());
+    // grid[1][0]: val=30, ptr=32
+    blob[16..18].copy_from_slice(&30u16.to_le_bytes());
+    blob[20..24].copy_from_slice(&32u32.to_le_bytes());
+    // grid[1][1]: val=40, ptr=0 (null)
+    blob[24..26].copy_from_slice(&40u16.to_le_bytes());
+    blob[28..32].copy_from_slice(&0u32.to_le_bytes());
+    // target at 32: 0x1234
+    blob[32..34].copy_from_slice(&0x1234u16.to_le_bytes());
+
+    let decoded = decode(&schema, &blob, &NoopHooks).expect("decode nested grid");
+    let mut edited = decoded.value.clone();
+    if let Value::Object(root) = &mut edited {
+        if let Value::Array(rows) = root.get_mut("grid").unwrap() {
+            if let Value::Array(row1) = &mut rows[1] {
+                if let Value::Object(cell10) = &mut row1[0] {
+                    cell10.insert("val".into(), Value::UInt(999));
+                }
+            }
+        }
+    }
+    let edits = decoded
+        .value
+        .diff_edits(&schema, &edited)
+        .expect("diff_edits nested array");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].path, "grid[1][0].val");
+    assert_eq!(edits[0].value, Value::UInt(999));
+
+    let patched = patch(&schema, &blob, &edits, &NoopHooks).expect("patch nested grid");
+    assert_eq!(u16::from_le_bytes([patched[16], patched[17]]), 999);
+    // Untouched padding/gap bytes and pointers preserved
+    assert_eq!(patched[2..4], [0xAA, 0xAA]);
+    assert_eq!(patched[18..20], [0xAA, 0xAA]);
+    assert_eq!(patched[32..34], 0x1234u16.to_le_bytes());
+}
+
+#[test]
+fn diff_edits_text_entry_conflict_and_flags_preserve_unnamed_bits() {
+    let mut flag_map = BTreeMap::new();
+    flag_map.insert(0u8, "poison".into());
+    flag_map.insert(2u8, "haste".into());
+
+    let schema = SchemaDoc::new(
+        "synthetic.text_flags_hardening",
+        Endian::Little,
+        BodySpec::SparseFields {
+            fields: vec![
+                FieldSpec::new(
+                    "label",
+                    0,
+                    FieldType::TerminatedString {
+                        encoding: TextEncoding::Ascii,
+                        terminator: vec![0],
+                        max_len: 4,
+                        on_error: TextErrorPolicy::Strict,
+                    },
+                ),
+                FieldSpec::new(
+                    "status",
+                    4,
+                    FieldType::Bitflags {
+                        width: ScalarWidth::U8,
+                        flags: flag_map,
+                    },
+                ),
+            ],
+        },
+    );
+    // label = "AB\0\0", status = 0x81 (bit 0 = poison, bit 7 = unnamed)
+    let blob = [b'A', b'B', 0, 0, 0x81];
+    let decoded = decode(&schema, &blob, &NoopHooks).expect("decode");
+
+    // 1. Conflicting simultaneous non-null text + raw edit in Value::TextEntry rejected
+    let mut conflict_te = decoded.value.clone();
+    if let Value::Object(m) = &mut conflict_te {
+        m.insert(
+            "label".into(),
+            Value::TextEntry {
+                raw: vec![b'X', b'Y', 0, 0],
+                text: Some("CD".into()),
+            },
+        );
+    }
+    assert!(matches!(
+        decoded.value.diff_edits(&schema, &conflict_te),
+        Err(SchemaError::EditFailed { .. })
+    ));
+
+    // 2. Conflicting simultaneous non-null text + raw edit in Value::Object rejected
+    let mut conflict_obj = decoded.value.clone();
+    if let Value::Object(m) = &mut conflict_obj {
+        let mut obj = BTreeMap::new();
+        obj.insert("text".into(), Value::String("CD".into()));
+        obj.insert("raw".into(), Value::Bytes(vec![b'X', b'Y', 0, 0]));
+        m.insert("label".into(), Value::Object(obj));
+    }
+    assert!(matches!(
+        decoded.value.diff_edits(&schema, &conflict_obj),
+        Err(SchemaError::EditFailed { .. })
+    ));
+
+    // 3. Clearing text to null while modifying raw is still allowed
+    let mut clear_text = decoded.value.clone();
+    if let Value::Object(m) = &mut clear_text {
+        let mut obj = BTreeMap::new();
+        obj.insert("text".into(), Value::Null);
+        obj.insert("raw".into(), Value::Bytes(vec![b'Z', 0, 0, 0]));
+        m.insert("label".into(), Value::Object(obj));
+    }
+    let clear_edits = decoded
+        .value
+        .diff_edits(&schema, &clear_text)
+        .expect("null text + new raw");
+    assert_eq!(clear_edits.len(), 1);
+    assert_eq!(clear_edits[0].value, Value::Bytes(vec![b'Z', 0, 0, 0]));
+
+    // 4. Editing `active` in Value::Flags preserves unnamed bit 7 (0x80 | 0x04 = 0x84)
+    let mut edit_flags = decoded.value.clone();
+    if let Value::Object(m) = &mut edit_flags {
+        m.insert(
+            "status".into(),
+            Value::Flags {
+                raw: 0x81,
+                active: vec!["haste".into()],
+            },
+        );
+    }
+    let flag_edits = decoded
+        .value
+        .diff_edits(&schema, &edit_flags)
+        .expect("preserve unnamed bits in Flags");
+    assert_eq!(flag_edits.len(), 1);
+    assert_eq!(flag_edits[0].value, Value::UInt(0x84));
+
+    // 5. Editing `active` in Value::Object preserves unnamed bit 7
+    let mut edit_flags_obj = decoded.value.clone();
+    if let Value::Object(m) = &mut edit_flags_obj {
+        let mut obj = BTreeMap::new();
+        obj.insert("raw".into(), Value::UInt(0x81));
+        obj.insert(
+            "active".into(),
+            Value::Array(vec![Value::String("haste".into())]),
+        );
+        m.insert("status".into(), Value::Object(obj));
+    }
+    let flag_obj_edits = decoded
+        .value
+        .diff_edits(&schema, &edit_flags_obj)
+        .expect("preserve unnamed bits in Object");
+    assert_eq!(flag_obj_edits.len(), 1);
+    assert_eq!(flag_obj_edits[0].value, Value::UInt(0x84));
+
+    // 6. Editing via Value::Array preserves unnamed bit 7
+    let mut edit_flags_arr = decoded.value.clone();
+    if let Value::Object(m) = &mut edit_flags_arr {
+        m.insert(
+            "status".into(),
+            Value::Array(vec![Value::String("haste".into())]),
+        );
+    }
+    let flag_arr_edits = decoded
+        .value
+        .diff_edits(&schema, &edit_flags_arr)
+        .expect("preserve unnamed bits in Array");
+    assert_eq!(flag_arr_edits.len(), 1);
+    assert_eq!(flag_arr_edits[0].value, Value::UInt(0x84));
+}
+
+#[test]
+fn container_diff_edits_depth_guard_and_value_equivalence() {
+    let container_schema = SchemaDoc::new(
+        "synthetic.container_equiv",
+        Endian::Little,
+        BodySpec::Container {
+            directory: DirectorySpec {
+                table_offset: 0,
+                stride: 8,
+                count: CountSpec::Fixed { count: 0 },
+                offset_field: DirectoryIntField {
+                    offset: 0,
+                    width: ScalarWidth::U32,
+                    endian: None,
+                },
+                size_field: DirectoryIntField {
+                    offset: 4,
+                    width: ScalarWidth::U32,
+                    endian: None,
+                },
+                raw_size_field: None,
+                name_field: None,
+                pointer_encoding: PointerEncoding::FileRelative,
+            },
+            codec_column: None,
+            child_schema: None,
+        },
+    );
+
+    // 1. Deeply nested Value::Array triggers InvalidSchema depth guard instead of stack overflow
+    let mut deep_a = Value::Null;
+    let mut deep_b = Value::Null;
+    for _ in 0..100 {
+        deep_a = Value::Array(vec![deep_a]);
+        deep_b = Value::Array(vec![deep_b]);
+    }
+    assert!(matches!(
+        deep_a.diff_edits(&container_schema, &deep_b),
+        Err(SchemaError::InvalidSchema(_))
+    ));
+
+    // 2. Container equivalence handles TextEntry, Flags (direct & Object form), and Float vs Int/UInt
+    let mut orig_map = BTreeMap::new();
+    orig_map.insert(
+        "te".into(),
+        Value::TextEntry {
+            raw: vec![0x41, 0x00],
+            text: Some("A".into()),
+        },
+    );
+    orig_map.insert(
+        "fl".into(),
+        Value::Flags {
+            raw: 5,
+            active: vec!["a".into(), "c".into()],
+        },
+    );
+    orig_map.insert("f_pos".into(), Value::Float(42.0));
+    orig_map.insert("f_neg".into(), Value::Float(-7.0));
+    let orig = Value::Object(orig_map);
+
+    // Direct Value equality
+    assert!(orig
+        .diff_edits(&container_schema, &orig)
+        .unwrap()
+        .is_empty());
+
+    // JSON-decoded Object equivalent form
+    let mut te_obj = BTreeMap::new();
+    te_obj.insert(
+        "raw".into(),
+        Value::Array(vec![Value::UInt(0x41), Value::UInt(0x00)]),
+    );
+    te_obj.insert("text".into(), Value::String("A".into()));
+    let mut fl_obj = BTreeMap::new();
+    fl_obj.insert("raw".into(), Value::UInt(5));
+    fl_obj.insert(
+        "active".into(),
+        Value::Array(vec![Value::String("a".into()), Value::String("c".into())]),
+    );
+    let mut target_map = BTreeMap::new();
+    target_map.insert("te".into(), Value::Object(te_obj));
+    target_map.insert("fl".into(), Value::Object(fl_obj));
+    target_map.insert("f_pos".into(), Value::UInt(42));
+    target_map.insert("f_neg".into(), Value::Int(-7));
+    let target = Value::Object(target_map);
+
+    assert!(orig
+        .diff_edits(&container_schema, &target)
+        .unwrap()
+        .is_empty());
+
+    // Non-equivalent float vs int is rejected
+    let mut bad_target = target.clone();
+    if let Value::Object(m) = &mut bad_target {
+        m.insert("f_pos".into(), Value::UInt(43));
+    }
+    assert!(matches!(
+        orig.diff_edits(&container_schema, &bad_target),
         Err(SchemaError::EditFailed { .. })
     ));
 }

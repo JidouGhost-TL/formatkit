@@ -112,8 +112,18 @@ pub fn verify(schema: &SchemaDoc, bytes: &[u8], hooks: &dyn SchemaHooks) -> Veri
 
     // Verify checksums even if body issues exist (skipping inactive conditional checksums).
     for spec in &schema.checksums {
-        if !checksum_condition_holds(spec, &transformed, schema.endian) {
-            continue;
+        match checksum_condition_holds(spec, &transformed, schema.endian) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(err) => {
+                report.ok = false;
+                report.issues.push(VerificationIssue {
+                    category: "checksum".into(),
+                    path: Some(spec.name.clone()),
+                    message: err.to_string(),
+                });
+                continue;
+            }
         }
         match verify_checksum(spec, &transformed, schema.endian, hooks) {
             Ok(status) => {

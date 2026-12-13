@@ -577,6 +577,18 @@ impl BpsPatch {
                 applied.len()
             )));
         }
+        if applied.len() < base.len() {
+            let trunc_start = applied.len();
+            let trunc_end = base.len();
+            for ex in options.excluded {
+                if ex.start < ex.end && trunc_start < ex.end && ex.start < trunc_end {
+                    return Err(Error::Malformed(format!(
+                        "BPS splice truncated tail {trunc_start:#x}..{trunc_end:#x} overlaps excluded range {:#x}..{:#x}",
+                        ex.start, ex.end
+                    )));
+                }
+            }
+        }
 
         let spans = compute_diff_spans(base, &applied, options.ignored);
 
@@ -975,5 +987,16 @@ mod tests {
         assert!(shrunk_patch
             .splice_against_base(&base, &mod_target, &[], 256)
             .is_err());
+
+        // Shrinking patch against unmodified base still checks excluded ranges against truncated tail
+        let tail_excluded = 20..24;
+        assert!(shrunk_patch
+            .splice_against_base(&base, &base, core::slice::from_ref(&tail_excluded), 256)
+            .is_err());
+        let prefix_excluded = 0..8;
+        let shrunk_ok = shrunk_patch
+            .splice_against_base(&base, &base, core::slice::from_ref(&prefix_excluded), 256)
+            .expect("excluded range outside truncated tail allowed");
+        assert_eq!(shrunk_ok.bytes, base[..16]);
     }
 }

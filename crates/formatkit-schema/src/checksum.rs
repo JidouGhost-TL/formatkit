@@ -22,16 +22,22 @@ pub struct ChecksumStatus {
     pub actual: Vec<u8>,
 }
 
-/// Return `true` when `spec.condition` is absent or satisfied against `bytes`.
+/// Return `Ok(true)` when `spec.condition` is absent or satisfied against `bytes`,
+/// `Ok(false)` when the guard fails, or propagate non-guard errors (such as
+/// [`SchemaError::InvalidSchema`]).
 pub(crate) fn checksum_condition_holds(
     spec: &ChecksumSpec,
     bytes: &[u8],
     default_endian: Endian,
-) -> bool {
+) -> Result<bool, SchemaError> {
     match &spec.condition {
-        None => true,
+        None => Ok(true),
         Some(guard) => {
-            crate::decode::check_guards(core::slice::from_ref(guard), bytes, default_endian).is_ok()
+            match crate::decode::check_guards(core::slice::from_ref(guard), bytes, default_endian) {
+                Ok(()) => Ok(true),
+                Err(SchemaError::GuardFailed { .. }) => Ok(false),
+                Err(err) => Err(err),
+            }
         }
     }
 }
@@ -482,7 +488,7 @@ pub fn resign_checksums(
     hooks: &dyn SchemaHooks,
 ) -> Result<(), SchemaError> {
     for spec in checksums {
-        if !checksum_condition_holds(spec, bytes, default_endian) {
+        if !checksum_condition_holds(spec, bytes, default_endian)? {
             continue;
         }
         let computed = compute_checksum(spec, bytes, default_endian, hooks)?;

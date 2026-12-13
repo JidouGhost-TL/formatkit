@@ -360,6 +360,10 @@ fn diff_text_entry(
                 return Ok(None);
             }
             match new_text {
+                Some(_) if text_changed && raw_changed => Err(edit_err(
+                    path,
+                    "conflicting `text` and `raw` text entry edits",
+                )),
                 Some(s) if text_changed => Ok(Some(Value::String(s.clone()))),
                 None if text_changed && !raw_changed => Err(edit_err(
                     path,
@@ -401,6 +405,10 @@ fn diff_text_entry(
                 return Ok(None);
             }
             match new_text {
+                Some(Some(_)) if text_changed && raw_changed => Err(edit_err(
+                    path,
+                    "conflicting `text` and `raw` text entry edits",
+                )),
                 Some(Some(s)) if text_changed => Ok(Some(Value::String(s))),
                 Some(None) if text_changed => {
                     if let Some(nr) = new_raw.filter(|_| raw_changed) {
@@ -443,6 +451,19 @@ fn flag_mask_from_names(
     Ok(mask)
 }
 
+fn named_flags_mask(flags: &BTreeMap<u8, String>) -> Result<u64, SchemaError> {
+    let mut mask = 0u64;
+    for &bit in flags.keys() {
+        if bit >= 64 {
+            return Err(SchemaError::InvalidSchema(format!(
+                "Bitflags bit index {bit} must be < 64"
+            )));
+        }
+        mask |= 1u64 << bit;
+    }
+    Ok(mask)
+}
+
 fn diff_flags(
     orig: Option<&Value>,
     target: &Value,
@@ -461,8 +482,10 @@ fn diff_flags(
             Ok((orig_raw != Some(u)).then_some(Value::UInt(u)))
         }
         Value::Array(items) => {
-            let mask = flag_mask_from_names(items, flags, path)?;
-            Ok((orig_raw != Some(mask)).then_some(Value::UInt(mask)))
+            let named_mask = named_flags_mask(flags)?;
+            let active_mask = flag_mask_from_names(items, flags, path)?;
+            let merged = (orig_raw.unwrap_or(0) & !named_mask) | active_mask;
+            Ok((orig_raw != Some(merged)).then_some(Value::UInt(merged)))
         }
         Value::Flags {
             raw: new_raw,
@@ -473,15 +496,20 @@ fn diff_flags(
             if !raw_changed && !active_changed {
                 return Ok(None);
             }
+            let named_mask = named_flags_mask(flags)?;
             let active_vals: Vec<Value> = new_active.iter().cloned().map(Value::String).collect();
             let active_mask = flag_mask_from_names(&active_vals, flags, path)?;
-            if raw_changed && active_changed && active_mask != *new_raw {
+            if raw_changed && active_changed && (*new_raw & named_mask) != active_mask {
                 return Err(edit_err(
                     path,
                     "conflicting `raw` and `active` bitflags edits",
                 ));
             }
-            let chosen = if raw_changed { *new_raw } else { active_mask };
+            let chosen = if raw_changed {
+                *new_raw
+            } else {
+                (orig_raw.unwrap_or(0) & !named_mask) | active_mask
+            };
             Ok((orig_raw != Some(chosen)).then_some(Value::UInt(chosen)))
         }
         Value::Object(map) => {
@@ -529,8 +557,9 @@ fn diff_flags(
             if !raw_changed && !active_changed {
                 return Ok(None);
             }
+            let named_mask = named_flags_mask(flags)?;
             if let (Some(r), Some((_, a_mask))) = (new_raw, &new_active) {
-                if raw_changed && active_changed && r != *a_mask {
+                if raw_changed && active_changed && (r & named_mask) != *a_mask {
                     return Err(edit_err(
                         path,
                         "conflicting `raw` and `active` bitflags edits",
@@ -540,7 +569,7 @@ fn diff_flags(
             let chosen = if raw_changed {
                 new_raw.expect("raw changed")
             } else {
-                new_active.expect("active changed").1
+                (orig_raw.unwrap_or(0) & !named_mask) | new_active.expect("active changed").1
             };
             Ok((orig_raw != Some(chosen)).then_some(Value::UInt(chosen)))
         }
@@ -845,7 +874,10 @@ fn diff_field(
             for (i, tv) in items.iter().enumerate() {
                 let ov = orig_items.and_then(|oa| oa.get(i));
                 let elem_path = format!("{path}[{i}]");
-                if matches!(elem.as_ref(), FieldType::Struct { .. }) {
+                if matches!(
+                    elem.as_ref(),
+                    FieldType::Struct { .. } | FieldType::Array { .. }
+                ) {
                     diff_field(elem, ov, tv, &elem_path, out, depth + 1)?;
                 } else if let Some(norm) =
                     normalize_field_value(elem, ov, tv, &elem_path, depth + 1)?
@@ -1248,7 +1280,7 @@ fn diff_body(
             Ok(())
         }
         BodySpec::Container { .. } => {
-            if !values_json_equiv(orig, target) {
+            if !values_json_equiv(orig, target, depth + 1)? {
                 return Err(edit_err(
                     prefix,
                     "container archive repacking must be performed at the member level",
@@ -1285,8 +1317,48 @@ fn diff_body(
     }
 }
 
-fn values_json_equiv(a: &Value, b: &Value) -> bool {
-    match (a, b) {
+fn float_eq_u64(f: f64, u: u64) -> bool {
+    // 2^64 is exact in IEEE-754 f64; any finite f in [0, 2^64) casts to u64 without saturation.
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+    if !f.is_finite() || !(0.0..TWO_POW_64).contains(&f) {
+        return false;
+    }
+    let from_f = f as u64;
+    from_f == u && (from_f as f64) == f
+}
+
+fn float_eq_i64(f: f64, i: i64) -> bool {
+    if i >= 0 {
+        return float_eq_u64(f, i as u64);
+    }
+    // -2^63 is exact in IEEE-754 f64.
+    const NEG_TWO_POW_63: f64 = -9_223_372_036_854_775_808.0;
+    if !f.is_finite() || !(NEG_TWO_POW_63..0.0).contains(&f) {
+        return false;
+    }
+    let from_f = f as i64;
+    from_f == i && (from_f as f64) == f
+}
+
+fn bytes_eq_array(bytes: &[u8], items: &[Value]) -> bool {
+    bytes.len() == items.len()
+        && bytes
+            .iter()
+            .zip(items.iter())
+            .all(|(&byte, item)| item.as_u64() == Some(u64::from(byte)))
+}
+
+fn bytes_eq_value(bytes: &[u8], val: &Value) -> bool {
+    match val {
+        Value::Bytes(other) => bytes == other.as_slice(),
+        Value::Array(items) => bytes_eq_array(bytes, items),
+        _ => false,
+    }
+}
+
+fn values_json_equiv(a: &Value, b: &Value, depth: usize) -> Result<bool, SchemaError> {
+    crate::decode::check_depth(depth)?;
+    Ok(match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
@@ -1295,30 +1367,85 @@ fn values_json_equiv(a: &Value, b: &Value) -> bool {
             u64::try_from(*x).ok() == Some(*y)
         }
         (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Float(f), Value::UInt(u)) | (Value::UInt(u), Value::Float(f)) => {
+            float_eq_u64(*f, *u)
+        }
+        (Value::Float(f), Value::Int(i)) | (Value::Int(i), Value::Float(f)) => float_eq_i64(*f, *i),
         (Value::String(x), Value::String(y)) => x == y,
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
         (Value::Bytes(bytes), Value::Array(items)) | (Value::Array(items), Value::Bytes(bytes)) => {
-            bytes.len() == items.len()
-                && bytes
+            bytes_eq_array(bytes, items)
+        }
+        (Value::TextEntry { raw: r1, text: t1 }, Value::TextEntry { raw: r2, text: t2 }) => {
+            r1 == r2 && t1 == t2
+        }
+        (Value::TextEntry { raw, text }, Value::Object(map))
+        | (Value::Object(map), Value::TextEntry { raw, text }) => {
+            map.len() == 2
+                && map.get("raw").is_some_and(|rv| bytes_eq_value(raw, rv))
+                && map.get("text").is_some_and(|tv| match (text, tv) {
+                    (Some(s1), Value::String(s2)) => s1 == s2,
+                    (None, Value::Null) => true,
+                    _ => false,
+                })
+        }
+        (
+            Value::Flags {
+                raw: r1,
+                active: a1,
+            },
+            Value::Flags {
+                raw: r2,
+                active: a2,
+            },
+        ) => r1 == r2 && a1 == a2,
+        (Value::Flags { raw, active }, Value::Object(map))
+        | (Value::Object(map), Value::Flags { raw, active }) => {
+            if map.len() != 2 {
+                return Ok(false);
+            }
+            let Some(rv) = map.get("raw") else {
+                return Ok(false);
+            };
+            if !values_json_equiv(&Value::UInt(*raw), rv, depth + 1)? {
+                return Ok(false);
+            }
+            let Some(Value::Array(items)) = map.get("active") else {
+                return Ok(false);
+            };
+            items.len() == active.len()
+                && items
                     .iter()
-                    .zip(items.iter())
-                    .all(|(&byte, item)| item.as_u64() == Some(u64::from(byte)))
+                    .zip(active.iter())
+                    .all(|(item, name)| item.as_str() == Some(name.as_str()))
         }
         (Value::Array(xs), Value::Array(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys.iter())
-                    .all(|(x, y)| values_json_equiv(x, y))
+            if xs.len() != ys.len() {
+                return Ok(false);
+            }
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                if !values_json_equiv(x, y, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            true
         }
         (Value::Object(xm), Value::Object(ym)) => {
-            xm.len() == ym.len()
-                && xm
-                    .iter()
-                    .all(|(k, xv)| ym.get(k).is_some_and(|yv| values_json_equiv(xv, yv)))
+            if xm.len() != ym.len() {
+                return Ok(false);
+            }
+            for (k, xv) in xm {
+                let Some(yv) = ym.get(k) else {
+                    return Ok(false);
+                };
+                if !values_json_equiv(xv, yv, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            true
         }
         _ => false,
-    }
+    })
 }
 
 #[cfg(feature = "json")]

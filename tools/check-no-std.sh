@@ -35,11 +35,12 @@ declare -A SETS=(
     [formatkit-patch]='""'
     [formatkit-gltf]='"" png libm png,libm'
     [formatkit-schema]='"" serde json csv serde,json,csv'
-    [formatkit]='"" shift-jis archive pixel codec image audio patch gltf schema schema-serde schema-json schema-csv image,dds,deflate shift-jis,archive,pixel,codec,image,audio,dds,deflate,patch,gltf,schema,schema-serde,schema-json,schema-csv'
+    [formatkit-asset-map]='"" serde json serde,json'
+    [formatkit]='"" shift-jis archive pixel codec image audio patch gltf schema schema-serde schema-json schema-csv asset-map asset-map-serde asset-map-json image,dds,deflate shift-jis,archive,pixel,codec,image,audio,dds,deflate,patch,gltf,schema,schema-serde,schema-json,schema-csv,asset-map,asset-map-serde,asset-map-json'
 )
 ORDER=(formatkit-core formatkit-layout formatkit-catalog formatkit-runtime formatkit-pixel
     formatkit-codec formatkit-image formatkit-audio formatkit-archive formatkit-patch
-    formatkit-gltf formatkit-schema formatkit)
+    formatkit-gltf formatkit-schema formatkit-asset-map formatkit)
 
 if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
     echo "error: $TARGET is not installed (rustup target add $TARGET)" >&2

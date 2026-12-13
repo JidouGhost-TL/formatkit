@@ -21,8 +21,8 @@ fn read_tag(bytes: &[u8]) -> Result<u32> {
 ```
 
 The umbrella package enables `core`, `layout`, `catalog` and `runtime` with `default = ["std"]`
-(no optional crates enabled by default). Archive, pixel, codec, image, audio, patch, gltf and corpus re-exports
-are opt-in via the `archive`, `pixel`, `codec`, `image`, `audio`, `patch`, `gltf`, `gltf-png` and `corpus` features. Individual
+(no optional crates enabled by default). Archive, pixel, codec, image, audio, patch, gltf, schema, asset-map and corpus re-exports
+are opt-in via the `archive`, `pixel`, `codec`, `image`, `audio`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json` and `corpus` features. Individual
 packages can also be consumed directly without the umbrella.
 
 ## Quick Navigation
@@ -36,18 +36,20 @@ packages can also be consumed directly without the umbrella.
 
 | Package | Responsibility |
 | --- | --- |
-| `formatkit` | Umbrella re-export crate (`default = ["std"]`; optional `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `patch`, `gltf`, `gltf-png`, `corpus` features) |
-| `formatkit-core` | Checked bytes/bits, sources, budgets, errors, images, PCM audio buffers, `checksum`, `bcd`, `math`, `topology`, `pointer_table`, `padding`, and optional Shift-JIS text |
-| `formatkit-layout` | Configured fields, records, declarative `spec` (`IntFieldSpec`, `OffsetBase`, `PackPolicy`), `tables`, `chunks`, `marker_scan`, `iff`, `charmap`, ranges, resident edits, symmetric `pack_*` writers, and `offset_graph` exact rewrites |
+| `formatkit` | Umbrella re-export crate (`default = ["std"]`; optional `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json`, `corpus` features) |
+| `formatkit-core` | Checked bytes/bits, sources, budgets, errors, images, PCM audio buffers, `checksum`, `bcd`, `math` (including `shannon_entropy`), `topology`, `pointer_table`, `padding`, and optional Shift-JIS text |
+| `formatkit-layout` | Configured fields, records, declarative `spec` (`IntFieldSpec`, `OffsetBase`, `PackPolicy`), `tables`, `chunks`, `marker_scan`, `iff`, `charmap`, `string_bank` (`split_terminated_records`/`splice_terminated_records`), ranges, resident edits, symmetric `pack_*` writers, and `offset_graph` exact rewrites |
 | `formatkit-catalog` | Open typed identities, detection catalogs and executable operation contracts |
 | `formatkit-runtime` | Explicit owner-module composition (`Strict`/`Legacy`), resident writers and operation dispatch |
 | `formatkit-archive` | Mounted browsing, extraction to caller sinks, injected traversal and `paired_stored_mount` |
-| `formatkit-pixel` | Generic packed pixels, `palette`, `planar`, `glyph`, `morton`, `atlas`, `tilemap`, channel masks and `dxt` (S3TC) |
+| `formatkit-pixel` | Generic packed pixels, `palette`, `planar`, `glyph`, `morton`, `atlas` (including `rotate_rgba`), `tilemap` (including `analyze_tile_usage`), channel masks and `dxt` (S3TC) |
 | `formatkit-codec` | Bounded compression (`okumura`, `flag_lzss`, `counted_lsb`, `lz`, `sliding_window`, `deflate`/`inflate`/`gzip`/`lzma`/`rnc`), tagged-header LZ77/Huffman/RLE/delta streams, `bit_unpack`, `delta`, `huffman`, and `rle` |
 | `formatkit-image` | Bounded image container codecs: `png` (stored or compressed), `gif`, `pcx`, `tga`, and optional `dds` |
 | `formatkit-audio` | Bounded audio and music codecs: `wav` (RIFF/WAVE with `fact` and `smpl` loops), `ima_adpcm`, `smf` (MIDI reader/writer), and `sf2` (SoundFont 2 writer/validator) |
 | `formatkit-gltf` | Dependency-free glTF 2.0 (`.glb` and split `.gltf` + `.bin`) builder, strict GLB reader/writer, and 3D transform helpers |
-| `formatkit-patch` | `ips`, `bps`, `ups`, and `vli` parsing, serialization, creation and policy-controlled application |
+| `formatkit-patch` | `ips`, `bps` (including `BpsDiffSpan`/`BpsSpliceOptions`), `ups`, and `vli` parsing, serialization, creation and policy-controlled application |
+| `formatkit-schema` | Declarative binary schema IR (`formatkit.schema/1`), decode, verify, patch, `diff_edits`, and CSV/JSON interchange |
+| `formatkit-asset-map` | Canonical `formatkit.asset-map.v1` declarative asset-map schema, structural validator, and optional JSON serialization |
 | `formatkit-corpus` | Explicit-root discovery without a built-in sample set |
 | `formatkit-corpus-test` | JSON specs, golden digests, codec pairs and sealed packages |
 

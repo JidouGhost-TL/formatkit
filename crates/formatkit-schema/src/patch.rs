@@ -51,6 +51,24 @@ fn parse_indexed_prefix(segment: &str, expected: &str) -> Option<usize> {
     inner.parse::<usize>().ok()
 }
 
+fn parse_indexed_chain(segment: &str) -> Option<(&str, Vec<usize>)> {
+    let bracket = segment.find('[')?;
+    let name = &segment[..bracket];
+    let mut rem = &segment[bracket..];
+    let mut indices = Vec::new();
+    while !rem.is_empty() {
+        let after_open = rem.strip_prefix('[')?;
+        let close = after_open.find(']')?;
+        let idx = after_open[..close].parse::<usize>().ok()?;
+        indices.push(idx);
+        rem = &after_open[close + 1..];
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    Some((name, indices))
+}
+
 fn split_first_path(path: &str) -> (&str, Option<&str>) {
     match path.find('.') {
         Some(pos) => (&path[..pos], Some(&path[pos + 1..])),
@@ -662,16 +680,15 @@ fn apply_field_list_edit(
 ) -> Result<(), SchemaError> {
     check_depth(depth)?;
     let (head, rest) = split_first_path(edit_path);
-    // Support array element path like `arr[2]`
-    let (field_name, array_idx) = if let Some(bracket) = head.find('[') {
-        let name = &head[..bracket];
-        let idx = parse_indexed_prefix(head, name).ok_or_else(|| SchemaError::EditFailed {
+    // Support array element paths like `arr[2]` and nested arrays like `grid[0][1]`.
+    let (field_name, array_indices) = if head.contains('[') {
+        let (name, indices) = parse_indexed_chain(head).ok_or_else(|| SchemaError::EditFailed {
             path: full_path.into(),
             detail: format!("invalid indexed path segment `{head}`"),
         })?;
-        (name, Some(idx))
+        (name, indices)
     } else {
-        (head, None)
+        (head, Vec::new())
     };
 
     let field = fields
@@ -701,71 +718,79 @@ fn apply_field_list_edit(
     let f_endian = field.endian.unwrap_or(endian);
     let abs_off = checked_add(base_offset, field.offset, "field offset")?;
 
-    if let Some(idx) = array_idx {
-        match &field.field_type {
-            FieldType::Array {
-                elem,
-                count,
-                stride,
-            } => {
-                if idx >= *count {
-                    return Err(SchemaError::EditFailed {
-                        path: full_path.into(),
-                        detail: format!("array index {idx} out of bounds (count {count})"),
-                    });
-                }
-                let elem_stride = (*stride)
-                    .or_else(|| elem.checked_byte_len(depth + 1))
-                    .ok_or_else(|| {
-                        SchemaError::InvalidSchema("Array element has unknown stride".into())
-                    })?;
-                if *count > 0 && elem_stride == 0 {
-                    return Err(SchemaError::InvalidSchema(
-                        "Array element stride must be nonzero".into(),
-                    ));
-                }
-                let delta = checked_mul(idx, elem_stride, "Array element offset")?;
-                let elem_off = checked_add(abs_off, delta, "Array element offset")?;
-                if let Some(sub) = rest {
-                    if let FieldType::Struct { fields: sf, .. } = elem.as_ref() {
-                        return apply_field_list_edit(
-                            sf,
-                            &[],
-                            buf,
-                            elem_off,
-                            f_endian,
-                            sub,
-                            full_path,
-                            value,
-                            hooks,
-                            authorized,
-                            depth + 1,
-                        );
-                    }
-                    return Err(SchemaError::EditFailed {
-                        path: full_path.into(),
-                        detail: "cannot traverse into non-struct array element".into(),
-                    });
-                }
-                return encode_field_into(
+    if !array_indices.is_empty() {
+        let mut cur_type = &field.field_type;
+        let mut cur_off = abs_off;
+        let mut cur_depth = depth;
+        for idx in array_indices {
+            check_depth(cur_depth)?;
+            match cur_type {
+                FieldType::Array {
                     elem,
-                    buf,
-                    elem_off,
-                    f_endian,
-                    value,
-                    full_path,
-                    hooks,
-                    authorized,
-                    depth + 1,
-                );
-            }
-            _ => {
-                return Err(SchemaError::EditFailed {
-                    path: full_path.into(),
-                    detail: format!("field `{field_name}` is not an array"),
-                });
+                    count,
+                    stride,
+                } => {
+                    if idx >= *count {
+                        return Err(SchemaError::EditFailed {
+                            path: full_path.into(),
+                            detail: format!("array index {idx} out of bounds (count {count})"),
+                        });
+                    }
+                    let elem_stride = (*stride)
+                        .or_else(|| elem.checked_byte_len(cur_depth + 1))
+                        .ok_or_else(|| {
+                            SchemaError::InvalidSchema("Array element has unknown stride".into())
+                        })?;
+                    if *count > 0 && elem_stride == 0 {
+                        return Err(SchemaError::InvalidSchema(
+                            "Array element stride must be nonzero".into(),
+                        ));
+                    }
+                    let delta = checked_mul(idx, elem_stride, "Array element offset")?;
+                    cur_off = checked_add(cur_off, delta, "Array element offset")?;
+                    cur_type = elem.as_ref();
+                    cur_depth += 1;
+                }
+                _ => {
+                    return Err(SchemaError::EditFailed {
+                        path: full_path.into(),
+                        detail: format!("field `{field_name}` is not an array"),
+                    });
+                }
             }
         }
+        if let Some(sub) = rest {
+            if let FieldType::Struct { fields: sf, .. } = cur_type {
+                return apply_field_list_edit(
+                    sf,
+                    &[],
+                    buf,
+                    cur_off,
+                    f_endian,
+                    sub,
+                    full_path,
+                    value,
+                    hooks,
+                    authorized,
+                    cur_depth + 1,
+                );
+            }
+            return Err(SchemaError::EditFailed {
+                path: full_path.into(),
+                detail: "cannot traverse into non-struct array element".into(),
+            });
+        }
+        return encode_field_into(
+            cur_type,
+            buf,
+            cur_off,
+            f_endian,
+            value,
+            full_path,
+            hooks,
+            authorized,
+            cur_depth + 1,
+        );
     }
 
     if let Some(sub) = rest {
@@ -1946,7 +1971,7 @@ pub fn patch(
 
     // Re-sign active checksums in declared order (skipping those whose condition does not hold).
     for spec in &schema.checksums {
-        if !checksum_condition_holds(spec, &working, schema.endian) {
+        if !checksum_condition_holds(spec, &working, schema.endian)? {
             continue;
         }
         resign_checksums(

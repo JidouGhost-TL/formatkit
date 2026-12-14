@@ -2,15 +2,22 @@
 
 Platform-neutral Rust foundations for reading, writing and inspecting binary data.
 
-Formatkit supplies checked byte and bit operations, resident layouts, bounded
-source access, mounted archive services, format catalogs, runtime composition,
-pixel mechanics, selected compression codecs, binary patches and specification-driven corpus testing. Format owners retain
-their grammars, validation policies, diagnostics and read/write capabilities.
+Building binary format parsers, editors, and converters usually means
+reimplementing checked I/O, bounded allocation, codecs, pixel/audio transforms,
+and golden corpus tests for every format. Formatkit provides those reusable,
+`no_std`-capable building blocks while format owners retain their grammars,
+validation policies, diagnostics, and read/write capabilities.
 
 The libraries require Rust 1.94.1 or newer. By default they use the Rust standard
 library; every crate except the corpus pair also builds `no_std` + `alloc` (see
 [`no_std`](#no_std)).
 No platform catalog, game assets or implicit corpus location is included.
+
+```sh
+cargo add formatkit
+# Or enable optional crates/features as needed:
+cargo add formatkit --features archive,codec,image,dds,deflate
+```
 
 ```rust
 use formatkit::core::{Reader, Result};
@@ -21,8 +28,8 @@ fn read_tag(bytes: &[u8]) -> Result<u32> {
 ```
 
 The umbrella package enables `core`, `layout`, `catalog` and `runtime` with `default = ["std"]`
-(no optional crates enabled by default). Archive, pixel, codec, image, audio, patch, gltf, schema, asset-map and corpus re-exports
-are opt-in via the `archive`, `pixel`, `codec`, `image`, `audio`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json` and `corpus` features. Individual
+(no optional crates enabled by default). Additional crates and codec/text options
+are opt-in via the `shift-jis`, `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `lzma`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json` and `corpus` features. Individual
 packages can also be consumed directly without the umbrella.
 
 ## Quick Navigation
@@ -36,7 +43,7 @@ packages can also be consumed directly without the umbrella.
 
 | Package | Responsibility |
 | --- | --- |
-| `formatkit` | Umbrella re-export crate (`default = ["std"]`; optional `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json`, `corpus` features) |
+| `formatkit` | Umbrella re-export crate (`default = ["std"]`; optional `shift-jis`, `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `lzma`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json`, `corpus` features) |
 | `formatkit-core` | Checked bytes/bits, sources, budgets, errors, images, PCM audio buffers, `checksum`, `bcd`, `math` (including `shannon_entropy`), `topology`, `pointer_table`, `padding`, and optional Shift-JIS text |
 | `formatkit-layout` | Configured fields, records, declarative `spec` (`IntFieldSpec`, `OffsetBase`, `PackPolicy`), `tables`, `chunks`, `marker_scan`, `iff`, `charmap`, `string_bank` (`split_terminated_records`/`splice_terminated_records`), ranges, resident edits, symmetric `pack_*` writers, and `offset_graph` exact rewrites |
 | `formatkit-catalog` | Open typed identities, detection catalogs and executable operation contracts |

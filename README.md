@@ -99,8 +99,8 @@ default = ["std"]
 std = ["formatkit-core/std", "formatkit-layout/std"]
 
 [dependencies]
-formatkit-core = { version = "0.1", default-features = false, features = ["shift-jis"] }
-formatkit-layout = { version = "0.1", default-features = false }
+formatkit-core = { version = "0.2", default-features = false, features = ["shift-jis"] }
+formatkit-layout = { version = "0.2", default-features = false }
 ```
 
 `tools/check-no-std.sh` builds each crate, with every combination of its other

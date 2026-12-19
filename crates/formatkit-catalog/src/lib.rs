@@ -83,6 +83,10 @@ pub enum HostPath {}
 /// Format descriptors, probe outcomes, input schemas, and executable operation contracts.
 pub mod catalog;
 pub use catalog::*;
+pub mod capabilities_manifest;
+pub use capabilities_manifest::{
+    CapabilitiesManifest, CapabilityAxes, CapabilityEntry, CapabilityTier, CAPABILITIES_SCHEMA,
+};
 mod compatibility;
 #[allow(deprecated)]
 pub use compatibility::{CompatibilityRecognitionContribution, CompatibilityRecognitionRule};

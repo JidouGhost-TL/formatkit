@@ -1279,6 +1279,22 @@ pub(crate) fn eval_condition(
             .get(field)
             .and_then(Value::as_u64)
             .is_some_and(|v| (v & *mask) != 0),
+        FieldCondition::BitClear { field, mask } => siblings
+            .get(field)
+            .and_then(Value::as_u64)
+            .is_some_and(|v| (v & *mask) == 0),
+        FieldCondition::LessThan { field, value } => siblings
+            .get(field)
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v < *value),
+        FieldCondition::GreaterThan { field, value } => siblings
+            .get(field)
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v > *value),
+        FieldCondition::MaskedEquals { field, mask, value } => siblings
+            .get(field)
+            .and_then(Value::as_u64)
+            .is_some_and(|v| (v & *mask) == *value),
     }
 }
 

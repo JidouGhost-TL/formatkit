@@ -12,7 +12,7 @@ pub const SCHEMA_VERSION_1: &str = "formatkit.schema/1";
 pub const MAX_SCHEMA_DEPTH: usize = 32;
 
 #[cfg(feature = "serde")]
-mod endian_serde {
+pub(crate) mod endian_serde {
     use formatkit_core::Endian;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -1631,6 +1631,36 @@ pub enum FieldCondition {
         field: String,
         /// Bitmask to test.
         mask: u64,
+    },
+    /// Field is active when `(sibling_value & mask) == 0`.
+    BitClear {
+        /// Sibling field name.
+        field: String,
+        /// Bitmask to test.
+        mask: u64,
+    },
+    /// Field is active when `sibling_value < value`.
+    LessThan {
+        /// Sibling field name.
+        field: String,
+        /// Exclusive upper bound.
+        value: i64,
+    },
+    /// Field is active when `sibling_value > value`.
+    GreaterThan {
+        /// Sibling field name.
+        field: String,
+        /// Exclusive lower bound.
+        value: i64,
+    },
+    /// Field is active when `(sibling_value & mask) == value`.
+    MaskedEquals {
+        /// Sibling field name.
+        field: String,
+        /// Bitmask applied before comparison.
+        mask: u64,
+        /// Expected masked value.
+        value: u64,
     },
     /// Always active.
     Always,

@@ -348,6 +348,7 @@ pub fn unpack_planar_rows_into(
 ) -> Result<(), PackError> {
     let min_bytes = layout.min_planar_bytes()?;
     let pixel_count = layout.pixel_count()?;
+    layout.validate_non_overlapping()?;
     if out.len() != pixel_count {
         return Err(PackError::LengthMismatch {
             expected: pixel_count,
@@ -672,7 +673,8 @@ mod tests {
         assert_eq!(padded_interleaved.min_planar_bytes().unwrap(), 35);
 
         // Mutating a constructed layout to overlap must still be rejected by
-        // pack_planar_rows_into before touching the destination buffer.
+        // both pack_planar_rows_into and unpack_planar_rows_into before
+        // touching the destination buffer.
         let mut mutated = PlanarRowLayout::separate_planes(8, 2, 2, BitOrder::MsbFirst).unwrap();
         mutated.plane_stride = 1;
         let pixels = [1u8; 16];
@@ -682,5 +684,13 @@ mod tests {
             Err(PackError::InvalidLayout { .. })
         ));
         assert_eq!(dst, [0xA5u8; 4]);
+
+        let src = [0xFFu8; 4];
+        let mut unpacked = [0x5Au8; 16];
+        assert!(matches!(
+            unpack_planar_rows_into(&src, mutated, &mut unpacked),
+            Err(PackError::InvalidLayout { .. })
+        ));
+        assert_eq!(unpacked, [0x5Au8; 16]);
     }
 }

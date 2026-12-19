@@ -213,6 +213,103 @@ pub struct FlagLzssMatch {
 /// Alias for [`FlagLzssMatch`] representing a decoded `(distance, length)` LZ back-reference.
 pub type LzMatch = FlagLzssMatch;
 
+/// One decoded token observed by [`visit_flag_lzss`] or
+/// [`crate::tagged_lz77::visit_tagged_lz77`], carrying its exact byte offset
+/// in the compressed input stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LzToken {
+    /// A literal byte read at `input_offset`.
+    Literal {
+        /// Byte offset of this literal in the compressed input stream.
+        input_offset: usize,
+        /// Literal byte value.
+        byte: u8,
+    },
+    /// A back-reference match token starting at `input_offset`.
+    Match {
+        /// Byte offset of this match token in the compressed input stream.
+        input_offset: usize,
+        /// One-based lookback distance.
+        distance: usize,
+        /// Effective number of output bytes produced (after any overshoot clamping).
+        length: usize,
+    },
+}
+
+/// Walk a bounded flag-byte or flag-word LZSS stream and invoke `on_token` for
+/// every decoded [`LzToken`] without allocating an output buffer.
+///
+/// Each visited token carries its exact `input_offset` in `src` so callers can
+/// inspect or preserve compressed token layout without duplicating the flag
+/// loop. Returns the exact number of bytes consumed from `src`.
+pub fn visit_flag_lzss<F, V>(
+    src: &[u8],
+    decoded_size: usize,
+    config: FlagLzssConfig,
+    mut decode_match: F,
+    mut on_token: V,
+) -> Result<usize>
+where
+    F: FnMut(&[u8], usize) -> Result<(FlagLzssMatch, usize)>,
+    V: FnMut(LzToken) -> Result<()>,
+{
+    if decoded_size == 0 {
+        return Ok(0);
+    }
+
+    let mut produced = 0usize;
+    let mut pos = 0usize;
+    let mut flag_word = 0u32;
+    let mut remaining_bits = 0u8;
+
+    while produced < decoded_size {
+        if remaining_bits == 0 {
+            let (word, bits) = load_flag_word(src, &mut pos, config)?;
+            flag_word = word;
+            remaining_bits = bits;
+        }
+
+        if next_flag_is_literal(&mut flag_word, &mut remaining_bits, config) {
+            let input_offset = pos;
+            let byte = u8_at(src, pos)?;
+            pos += 1;
+            on_token(LzToken::Literal { input_offset, byte })?;
+            produced += 1;
+        } else {
+            let input_offset = pos;
+            let (m, token_bytes) = decode_match(src, pos)?;
+            pos = advance_token_pos(src, pos, token_bytes)?;
+            if m.distance == 0 || m.length == 0 {
+                return Err(Error::Malformed(
+                    "flag_lzss match distance and length must be nonzero".into(),
+                ));
+            }
+            let remaining = decoded_size - produced;
+            let eff_len = if m.length > remaining {
+                match config.overshoot {
+                    OvershootPolicy::Reject => {
+                        return Err(Error::Malformed(format!(
+                            "flag_lzss match length {} exceeds remaining output {remaining}",
+                            m.length
+                        )));
+                    }
+                    OvershootPolicy::ClampToDecodedSize => remaining,
+                }
+            } else {
+                m.length
+            };
+            on_token(LzToken::Match {
+                input_offset,
+                distance: m.distance,
+                length: eff_len,
+            })?;
+            produced += eff_len;
+        }
+    }
+
+    Ok(pos)
+}
+
 /// Decoded non-literal action returned by a format's token parser in
 /// [`decode_flag_lzss_actions`] or [`decode_flag_lzss_ring_to_end`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1778,5 +1875,66 @@ mod tests {
             decode_yaz0_match_token(&mut r2),
             Err(Error::Truncated { .. })
         ));
+    }
+
+    #[test]
+    fn visit_flag_lzss_reports_exact_input_offsets_and_consumed_extent() {
+        // Flag byte (MSB-first, 0 = literal, 1 = match):
+        // bit 7 = 0 ('A' at offset 1)
+        // bit 6 = 0 ('B' at offset 2)
+        // bit 5 = 1 (match at offset 3: dist=2, len=4 -> 2-byte token [0x10, 0x01])
+        // bit 4 = 0 ('!' at offset 5)
+        let stream = [0b0010_0000u8, b'A', b'B', 0x10, 0x01, b'!', 0xAA, 0xBB];
+        let cfg = FlagLzssConfig::new(
+            FlagWidth::U8,
+            BitOrder::MsbFirst,
+            FlagPolarity::LiteralIsZero,
+        );
+        let mut tokens = Vec::new();
+        let consumed = visit_flag_lzss(
+            &stream,
+            7,
+            cfg,
+            |src, pos| {
+                let b0 = usize::from(u8_at(src, pos)?);
+                let b1 = usize::from(u8_at(src, pos + 1)?);
+                Ok((
+                    FlagLzssMatch {
+                        distance: ((b0 & 0x0F) << 8 | b1) + 1,
+                        length: (b0 >> 4) + 3,
+                    },
+                    2,
+                ))
+            },
+            |tok| {
+                tokens.push(tok);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(consumed, 6);
+        assert_eq!(
+            tokens,
+            vec![
+                LzToken::Literal {
+                    input_offset: 1,
+                    byte: b'A',
+                },
+                LzToken::Literal {
+                    input_offset: 2,
+                    byte: b'B',
+                },
+                LzToken::Match {
+                    input_offset: 3,
+                    distance: 2,
+                    length: 4,
+                },
+                LzToken::Literal {
+                    input_offset: 5,
+                    byte: b'!',
+                },
+            ]
+        );
     }
 }

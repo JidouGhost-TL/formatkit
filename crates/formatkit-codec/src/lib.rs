@@ -102,9 +102,9 @@ pub use delta::{
 pub mod flag_lzss;
 pub use flag_lzss::{
     decode_flag_lzss, decode_flag_lzss_actions, decode_flag_lzss_ring_to_end,
-    decode_yaz0_match_token, encode_flag_lzss, encode_yaz0_match_token, FlagAction, FlagLzssConfig,
-    FlagLzssEncodeConfig, FlagLzssMatch, FlagLzssOutcome, FlagPolarity, FlagWidth, LzMatch,
-    OvershootPolicy,
+    decode_yaz0_match_token, encode_flag_lzss, encode_yaz0_match_token, visit_flag_lzss,
+    FlagAction, FlagLzssConfig, FlagLzssEncodeConfig, FlagLzssMatch, FlagLzssOutcome, FlagPolarity,
+    FlagWidth, LzMatch, LzToken, OvershootPolicy,
 };
 /// Canonical Huffman code-length construction and table decoding.
 pub mod huffman;
@@ -130,7 +130,9 @@ pub use lzo1x::{decode_lzo1x, encode_lzo1x_1};
 /// Bounded raw RefPack (QFS / LZ77) command-stream decompression.
 #[doc(alias = "qfs")]
 pub mod refpack;
-pub use refpack::{decode_refpack, decode_refpack_with_budget, RefpackConfig, RefpackDecoded};
+pub use refpack::{
+    decode_refpack, decode_refpack_with_budget, encode_refpack, RefpackConfig, RefpackDecoded,
+};
 /// Configurable high-bit and double-byte run-length encoding (RLE) and decoding, plus tagged-header framing.
 pub mod rle;
 pub use rle::{
@@ -142,7 +144,7 @@ pub use rle::{
 pub mod sliding_window;
 pub use sliding_window::{
     append_match, find_longest_match, find_longest_match_with_tie_break, HashIndexMode,
-    HashMatcher, MatchError, MatchTieBreak, RingBuffer,
+    HashMatcher, LazyMatchConfig, MatchError, MatchTieBreak, RingBuffer,
 };
 /// Tag byte + 24-bit little-endian size stream headers (with 32-bit extended form).
 pub mod tagged_header;
@@ -163,5 +165,5 @@ pub use tagged_huffman::{decode_tagged_huffman, encode_tagged_huffman, TaggedHuf
 pub mod tagged_lz77;
 pub use tagged_lz77::{
     decode_tagged_lz77, decode_tagged_lz77_extended, encode_tagged_lz77,
-    encode_tagged_lz77_extended, encode_tagged_lz77_with_min_distance,
+    encode_tagged_lz77_extended, encode_tagged_lz77_with_min_distance, visit_tagged_lz77,
 };

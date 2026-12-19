@@ -24,10 +24,6 @@ pub struct IffChunk {
     pub payload_offset: usize,
     /// Declared payload length in bytes (excluding any odd-length pad byte).
     pub payload_len: usize,
-    /// Original alignment pad byte observed immediately after an odd-length
-    /// payload within the container boundary, or `None` when the payload length
-    /// is even or an unpadded final odd chunk ends at the container boundary.
-    pub pad_byte: Option<u8>,
 }
 
 impl IffChunk {
@@ -35,6 +31,19 @@ impl IffChunk {
     #[must_use]
     pub const fn span(&self) -> SourceRange {
         SourceRange::new(self.payload_offset as u64, self.payload_len as u64)
+    }
+
+    /// Read the odd-length alignment pad byte immediately following this
+    /// chunk's payload in `input`, or `None` when `self.payload_len` is even
+    /// or no byte exists at `self.payload_offset + self.payload_len`.
+    #[must_use]
+    pub fn pad_byte_in(&self, input: &[u8]) -> Option<u8> {
+        if (self.payload_len & 1) == 0 {
+            return None;
+        }
+        self.payload_offset
+            .checked_add(self.payload_len)
+            .and_then(|idx| input.get(idx).copied())
     }
 }
 
@@ -231,7 +240,6 @@ fn parse_form_explicit(
                     id,
                     payload_offset,
                     payload_len: clamped_len,
-                    pad_byte: None,
                 });
                 break;
             }
@@ -242,20 +250,15 @@ fn parse_form_explicit(
             });
         }
 
-        let pad_byte = if (chunk_len & 1) == 1 && payload_end < form_end {
-            Some(bytes[payload_end])
-        } else {
-            None
-        };
+        let has_pad = (chunk_len & 1) == 1 && payload_end < form_end;
 
         chunks.push(IffChunk {
             id,
             payload_offset,
             payload_len: chunk_len,
-            pad_byte,
         });
 
-        pos = if pad_byte.is_some() {
+        pos = if has_pad {
             payload_end + 1
         } else {
             payload_end
@@ -608,7 +611,7 @@ pub fn pack_iff_form(form_type: [u8; 4], chunks: &[([u8; 4], &[u8])]) -> Result<
 /// let opts = IffPackOptions::new().with_preserve_pad_bytes(true);
 /// let packed = pack_iff_form_with_options(*b"TEST", &[chunk], opts).unwrap();
 /// let parsed = parse_iff_form(&packed).unwrap();
-/// assert_eq!(parsed.chunks[0].pad_byte, Some(0xFF));
+/// assert_eq!(parsed.chunks[0].pad_byte_in(&packed), Some(0xFF));
 /// ```
 pub fn pack_iff_form_with_options(
     form_type: [u8; 4],
@@ -706,7 +709,6 @@ mod tests {
                 id: *b"HDR ",
                 payload_offset: 20,
                 payload_len: 4,
-                pad_byte: None,
             }
         );
         assert_eq!(
@@ -715,9 +717,9 @@ mod tests {
                 id: *b"ODD ",
                 payload_offset: 32,
                 payload_len: 3,
-                pad_byte: Some(0),
             }
         );
+        assert_eq!(form.chunks[1].pad_byte_in(&bytes), Some(0));
         // 32 + 3 + 1 pad = 36 header -> 44 payload
         assert_eq!(
             form.chunks[2],
@@ -725,7 +727,6 @@ mod tests {
                 id: *b"TAIL",
                 payload_offset: 44,
                 payload_len: 2,
-                pad_byte: None,
             }
         );
     }
@@ -811,18 +812,18 @@ mod tests {
                 id: *b"ODD ",
                 payload_offset: 20,
                 payload_len: 3,
-                pad_byte: Some(0),
             }
         );
+        assert_eq!(form.chunks[0].pad_byte_in(&riff), Some(0));
         assert_eq!(
             form.chunks[1],
             IffChunk {
                 id: *b"data",
                 payload_offset: 32,
                 payload_len: 4,
-                pad_byte: None,
             }
         );
+        assert_eq!(form.chunks[1].pad_byte_in(&riff), None);
         assert!(matches!(
             parse_riff_form(b"FORM\x04\x00\x00\x00TEST"),
             Err(Error::BadMagic { offset: 0, .. })
@@ -986,15 +987,16 @@ mod tests {
         raw_iff.extend_from_slice(b"wxyz");
 
         let parsed = parse_iff_form(&raw_iff).unwrap();
-        assert_eq!(parsed.chunks[0].pad_byte, Some(0xA5));
-        assert_eq!(parsed.chunks[1].pad_byte, None);
+        assert_eq!(parsed.chunks[0].pad_byte_in(&raw_iff), Some(0xA5));
+        assert_eq!(parsed.chunks[1].pad_byte_in(&raw_iff), None);
 
         // Repacking with preserve_pad_bytes = true reproduces the exact bytes.
         let preserve_opts = IffPackOptions::new().with_preserve_pad_bytes(true);
         let chunks = [
-            IffPackChunk::new(parsed.chunks[0].id, b"abc").with_pad_byte(parsed.chunks[0].pad_byte),
+            IffPackChunk::new(parsed.chunks[0].id, b"abc")
+                .with_pad_byte(parsed.chunks[0].pad_byte_in(&raw_iff)),
             IffPackChunk::new(parsed.chunks[1].id, b"wxyz")
-                .with_pad_byte(parsed.chunks[1].pad_byte),
+                .with_pad_byte(parsed.chunks[1].pad_byte_in(&raw_iff)),
         ];
         let repacked = pack_iff_form_with_options(*b"TEST", &chunks, preserve_opts).unwrap();
         assert_eq!(repacked, raw_iff);
@@ -1003,18 +1005,26 @@ mod tests {
         let canonical =
             pack_iff_form_with_options(*b"TEST", &chunks, IffPackOptions::default()).unwrap();
         let canonical_parsed = parse_iff_form(&canonical).unwrap();
-        assert_eq!(canonical_parsed.chunks[0].pad_byte, Some(0x00));
+        assert_eq!(
+            canonical_parsed.chunks[0].pad_byte_in(&canonical),
+            Some(0x00)
+        );
 
         // Parity-changing edits:
         // - Odd chunk edited to even length drops the pad byte.
         // - Even chunk edited to odd length gets default 0x00 pad (no original pad).
         let edited = [
-            IffPackChunk::new(*b"ODD ", b"abcd").with_pad_byte(parsed.chunks[0].pad_byte),
-            IffPackChunk::new(*b"EVEN", b"wxy").with_pad_byte(parsed.chunks[1].pad_byte),
+            IffPackChunk::new(*b"ODD ", b"abcd")
+                .with_pad_byte(parsed.chunks[0].pad_byte_in(&raw_iff)),
+            IffPackChunk::new(*b"EVEN", b"wxy")
+                .with_pad_byte(parsed.chunks[1].pad_byte_in(&raw_iff)),
         ];
         let edited_riff = pack_riff_form_with_options(*b"WAVE", &edited, preserve_opts).unwrap();
         let edited_parsed = parse_riff_form(&edited_riff).unwrap();
-        assert_eq!(edited_parsed.chunks[0].pad_byte, None);
-        assert_eq!(edited_parsed.chunks[1].pad_byte, Some(0x00));
+        assert_eq!(edited_parsed.chunks[0].pad_byte_in(&edited_riff), None);
+        assert_eq!(
+            edited_parsed.chunks[1].pad_byte_in(&edited_riff),
+            Some(0x00)
+        );
     }
 }

@@ -41,8 +41,8 @@ use crate::prelude::*;
 use formatkit_core::{bytes_at, Error, Result};
 
 use crate::flag_lzss::{
-    decode_flag_lzss, BitOrder, FlagLzssConfig, FlagLzssMatch, FlagPolarity, FlagWidth,
-    OvershootPolicy,
+    decode_flag_lzss, visit_flag_lzss, BitOrder, FlagLzssConfig, FlagLzssMatch, FlagPolarity,
+    FlagWidth, LzToken, OvershootPolicy,
 };
 use crate::sliding_window::HashMatcher;
 use crate::tagged_header::{
@@ -219,6 +219,147 @@ pub fn decode_tagged_lz77_extended(input: &[u8], max_output: usize) -> Result<De
         bytes: outcome.output,
         consumed: header.header_len + outcome.bytes_consumed,
     })
+}
+
+/// Visit all [`LzToken`]s of a compact (`0x10`) or extended (`0x11`) tagged
+/// LZ77 stream starting at `input[0]` without allocating an output buffer.
+///
+/// Each visited token's `input_offset` is relative to `input[0]` (including the
+/// tagged header). Returns the exact number of bytes consumed from `input`.
+pub fn visit_tagged_lz77<V>(input: &[u8], max_output: usize, mut on_token: V) -> Result<usize>
+where
+    V: FnMut(LzToken) -> Result<()>,
+{
+    let base = read_tagged_header(input)?;
+    match base.tag {
+        TAG_LZ77 => {
+            check_decoded_size(
+                base,
+                "tagged LZ77 decoded size",
+                "tagged LZ77 decoded output",
+                max_output,
+            )?;
+            let body = &input[TAGGED_HEADER_LEN..];
+            let body_consumed = visit_flag_lzss(
+                body,
+                base.decoded_size,
+                FLAG_CONFIG,
+                |src, pos| {
+                    let token = bytes_at(src, pos, 2)?;
+                    let (b1, b2) = (usize::from(token[0]), usize::from(token[1]));
+                    Ok((
+                        FlagLzssMatch {
+                            distance: ((b1 & 0x0F) << 8 | b2) + 1,
+                            length: (b1 >> 4) + TAGGED_LZ77_MIN_LEN,
+                        },
+                        2,
+                    ))
+                },
+                |tok| {
+                    let shifted = match tok {
+                        LzToken::Literal { input_offset, byte } => LzToken::Literal {
+                            input_offset: input_offset + TAGGED_HEADER_LEN,
+                            byte,
+                        },
+                        LzToken::Match {
+                            input_offset,
+                            distance,
+                            length,
+                        } => LzToken::Match {
+                            input_offset: input_offset + TAGGED_HEADER_LEN,
+                            distance,
+                            length,
+                        },
+                    };
+                    on_token(shifted)
+                },
+            )
+            .map_err(|err| shift_truncated(err, TAGGED_HEADER_LEN))?;
+            Ok(TAGGED_HEADER_LEN + body_consumed)
+        }
+        TAG_LZ77_EXTENDED => {
+            let header = read_tagged_header_extended(input)?;
+            check_decoded_size(
+                header,
+                "tagged LZ77 extended decoded size",
+                "tagged LZ77 extended decoded output",
+                max_output,
+            )?;
+            let hdr_len = header.header_len;
+            let body = &input[hdr_len..];
+            let body_consumed = visit_flag_lzss(
+                body,
+                header.decoded_size,
+                FLAG_CONFIG,
+                |src, pos| {
+                    let b1 = usize::from(*src.get(pos).ok_or(Error::Truncated {
+                        offset: pos,
+                        needed: 1,
+                        available: src.len().saturating_sub(pos),
+                    })?);
+                    match b1 >> 4 {
+                        0 => {
+                            let t = bytes_at(src, pos, 3)?;
+                            let (b2, b3) = (usize::from(t[1]), usize::from(t[2]));
+                            Ok((
+                                FlagLzssMatch {
+                                    distance: ((b2 & 0x0F) << 8 | b3) + 1,
+                                    length: ((b1 & 0x0F) << 4 | b2 >> 4) + 0x11,
+                                },
+                                3,
+                            ))
+                        }
+                        1 => {
+                            let t = bytes_at(src, pos, 4)?;
+                            let (b2, b3, b4) =
+                                (usize::from(t[1]), usize::from(t[2]), usize::from(t[3]));
+                            Ok((
+                                FlagLzssMatch {
+                                    distance: ((b3 & 0x0F) << 8 | b4) + 1,
+                                    length: ((b1 & 0x0F) << 12 | b2 << 4 | b3 >> 4) + 0x111,
+                                },
+                                4,
+                            ))
+                        }
+                        mode => {
+                            let t = bytes_at(src, pos, 2)?;
+                            Ok((
+                                FlagLzssMatch {
+                                    distance: ((b1 & 0x0F) << 8 | usize::from(t[1])) + 1,
+                                    length: mode + 1,
+                                },
+                                2,
+                            ))
+                        }
+                    }
+                },
+                |tok| {
+                    let shifted = match tok {
+                        LzToken::Literal { input_offset, byte } => LzToken::Literal {
+                            input_offset: input_offset + hdr_len,
+                            byte,
+                        },
+                        LzToken::Match {
+                            input_offset,
+                            distance,
+                            length,
+                        } => LzToken::Match {
+                            input_offset: input_offset + hdr_len,
+                            distance,
+                            length,
+                        },
+                    };
+                    on_token(shifted)
+                },
+            )
+            .map_err(|err| shift_truncated(err, hdr_len))?;
+            Ok(hdr_len + body_consumed)
+        }
+        other => Err(Error::InvalidField {
+            what: "tagged LZ77 tag",
+            value: u64::from(other),
+        }),
+    }
 }
 
 /// Encode `data` as an extended-length tagged LZ77 (`0x11`) stream.
@@ -488,6 +629,47 @@ mod tests {
                     assert!(dec.consumed <= mutated.len());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn visit_tagged_lz77_replays_both_compact_and_extended_with_exact_offsets() {
+        let data = b"ABCDABCDABCDABCDXYZ".repeat(3);
+        for encoded in [
+            encode_tagged_lz77(&data).unwrap(),
+            encode_tagged_lz77_extended(&data).unwrap(),
+        ] {
+            let mut replayed = Vec::new();
+            let mut saw_match = false;
+            let consumed = visit_tagged_lz77(&encoded, 1 << 16, |tok| {
+                match tok {
+                    LzToken::Literal { input_offset, byte } => {
+                        assert_eq!(encoded[input_offset], byte);
+                        replayed.push(byte);
+                    }
+                    LzToken::Match {
+                        input_offset,
+                        distance,
+                        length,
+                    } => {
+                        assert!(input_offset >= TAGGED_HEADER_LEN && input_offset < encoded.len());
+                        saw_match = true;
+                        crate::sliding_window::append_match(
+                            &mut replayed,
+                            &[],
+                            distance,
+                            length,
+                            data.len(),
+                        )
+                        .map_err(|_| Error::Malformed("replay match failed".into()))?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(consumed, encoded.len());
+            assert_eq!(replayed, data);
+            assert!(saw_match);
         }
     }
 }

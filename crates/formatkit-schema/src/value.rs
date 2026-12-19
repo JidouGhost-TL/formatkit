@@ -1932,7 +1932,7 @@ pub fn object_csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
 }
 
 #[cfg(feature = "csv")]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedLeafType {
     Unsigned,
     Signed,
@@ -2077,13 +2077,24 @@ fn resolve_fields_path(
 }
 
 #[cfg(feature = "csv")]
+#[cfg(feature = "csv")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedBodyLeaf {
+    Field(ResolvedLeafType),
+    ReadOnlyMetadata,
+}
+
+#[cfg(feature = "csv")]
 fn resolve_body_path(
     body: &BodySpec,
     path: &str,
     full_path: &str,
-) -> Result<ResolvedLeafType, SchemaError> {
+    row_variants: &BTreeMap<String, String>,
+) -> Result<ResolvedBodyLeaf, SchemaError> {
     match body {
-        BodySpec::SparseFields { fields } => resolve_fields_path(fields, path, full_path),
+        BodySpec::SparseFields { fields } => {
+            resolve_fields_path(fields, path, full_path).map(ResolvedBodyLeaf::Field)
+        }
         BodySpec::RecordTable {
             fields,
             discriminator,
@@ -2104,14 +2115,61 @@ fn resolve_body_path(
                     "expected `rows[<i>].<field>` path, got `{full_path}`"
                 ))
             })?;
+            let row_key_len = full_path
+                .len()
+                .checked_sub(subpath.len() + 1)
+                .ok_or_else(|| {
+                    SchemaError::Csv(format!("invalid record table path `{full_path}`"))
+                })?;
+            let row_key = &full_path[..row_key_len];
+
+            if subpath == "_variant" {
+                if let Some(disc) = discriminator {
+                    if let Some(variant_name) = row_variants.get(row_key) {
+                        if !disc.variants.values().any(|v| v.name == *variant_name) {
+                            return Err(SchemaError::Csv(format!(
+                                "unknown variant `{variant_name}` at `{full_path}`"
+                            )));
+                        }
+                    }
+                    return Ok(ResolvedBodyLeaf::ReadOnlyMetadata);
+                }
+            }
+
             if let Ok(resolved) = resolve_fields_path(fields, subpath, full_path) {
-                return Ok(resolved);
+                return Ok(ResolvedBodyLeaf::Field(resolved));
             }
             if let Some(disc) = discriminator {
+                if let Some(variant_name) = row_variants.get(row_key) {
+                    let variant = disc
+                        .variants
+                        .values()
+                        .find(|v| v.name == *variant_name)
+                        .ok_or_else(|| {
+                            SchemaError::Csv(format!(
+                                "unknown variant `{variant_name}` for row `{row_key}`"
+                            ))
+                        })?;
+                    return resolve_fields_path(&variant.fields, subpath, full_path)
+                        .map(ResolvedBodyLeaf::Field);
+                }
+
+                let mut matched: Option<ResolvedLeafType> = None;
                 for variant in disc.variants.values() {
                     if let Ok(resolved) = resolve_fields_path(&variant.fields, subpath, full_path) {
-                        return Ok(resolved);
+                        if let Some(prev) = matched {
+                            if prev != resolved {
+                                return Err(SchemaError::Csv(format!(
+                                    "ambiguous variant field path `{full_path}`; include `{row_key}._variant` to disambiguate"
+                                )));
+                            }
+                        } else {
+                            matched = Some(resolved);
+                        }
                     }
+                }
+                if let Some(resolved) = matched {
+                    return Ok(ResolvedBodyLeaf::Field(resolved));
                 }
             }
             Err(SchemaError::Csv(format!(
@@ -2125,7 +2183,7 @@ fn resolve_body_path(
                     "expected `lut[<i>]` path, got `{full_path}`"
                 )));
             }
-            Ok(resolve_scalar_type(*elem))
+            Ok(ResolvedBodyLeaf::Field(resolve_scalar_type(*elem)))
         }
         BodySpec::Segmented { segments } => {
             let (head, rest) = match path.find('.') {
@@ -2138,7 +2196,7 @@ fn resolve_body_path(
             let subpath = rest.ok_or_else(|| {
                 SchemaError::Csv(format!("segment path `{full_path}` is missing a field"))
             })?;
-            resolve_body_path(&seg.body, subpath, full_path)
+            resolve_body_path(&seg.body, subpath, full_path, row_variants)
         }
         _ => Err(SchemaError::Csv(format!(
             "schema-typed object CSV is not supported for path `{full_path}`"
@@ -2258,7 +2316,7 @@ pub fn object_csv_to_edits_for_schema(
             "expected `path,value` header for object CSV".into(),
         ));
     }
-    let mut edits = Vec::with_capacity(rows.len().saturating_sub(1));
+    let mut row_variants: BTreeMap<String, String> = BTreeMap::new();
     for (line_no, row) in rows.iter().enumerate().skip(1) {
         if row.len() != 2 {
             return Err(SchemaError::Csv(format!(
@@ -2274,12 +2332,24 @@ pub fn object_csv_to_edits_for_schema(
                 line_no + 1
             )));
         }
-        let leaf = resolve_body_path(&doc.body, path, path)?;
-        let value = parse_csv_cell_for_leaf(&row[1], leaf, path)?;
-        edits.push(FieldEdit {
-            path: path.clone(),
-            value,
-        });
+        if let Some(row_key) = path.strip_suffix("._variant") {
+            row_variants.insert(row_key.to_owned(), row[1].clone());
+        }
+    }
+
+    let mut edits = Vec::with_capacity(rows.len().saturating_sub(1));
+    for row in rows.iter().skip(1) {
+        let path = &row[0];
+        match resolve_body_path(&doc.body, path, path, &row_variants)? {
+            ResolvedBodyLeaf::ReadOnlyMetadata => {}
+            ResolvedBodyLeaf::Field(leaf) => {
+                let value = parse_csv_cell_for_leaf(&row[1], leaf, path)?;
+                edits.push(FieldEdit {
+                    path: path.clone(),
+                    value,
+                });
+            }
+        }
     }
     Ok(edits)
 }
@@ -2532,5 +2602,112 @@ mod csv_tests {
         let obj = redecoded.value.as_object().unwrap();
         assert_eq!(obj.get("numeric_str"), Some(&Value::String("0099".into())));
         assert_eq!(obj.get("sig"), Some(&Value::Bytes(vec![0xBE, 0xEF])));
+    }
+
+    #[test]
+    fn object_csv_round_trips_discriminated_records_with_variant_specific_types() {
+        use crate::{CountSpec, ScalarWidth, TaggedUnionSpec, VariantSpec};
+
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            1u64,
+            VariantSpec {
+                name: "text_entry".into(),
+                fields: vec![FieldSpec::new(
+                    "payload",
+                    2,
+                    FieldType::FixedString {
+                        len: 4,
+                        encoding: TextEncoding::Ascii,
+                        pad: 0,
+                        trim: true,
+                        on_error: Default::default(),
+                    },
+                )],
+            },
+        );
+        variants.insert(
+            2u64,
+            VariantSpec {
+                name: "numeric_entry".into(),
+                fields: vec![FieldSpec::new("payload", 2, FieldType::U32)],
+            },
+        );
+
+        let schema = SchemaDoc::new(
+            "test.discriminated_csv",
+            Endian::Little,
+            BodySpec::RecordTable {
+                header_bytes: 0,
+                trailer_bytes: 0,
+                stride: 6,
+                count: CountSpec::Fixed { count: 2 },
+                terminator: None,
+                fields: vec![FieldSpec::new("tag", 0, FieldType::U16)],
+                discriminator: Some(TaggedUnionSpec {
+                    tag_offset: 0,
+                    tag_width: ScalarWidth::U16,
+                    endian: None,
+                    variants,
+                }),
+            },
+        );
+
+        // Row 0: tag=1 ("text_entry"), payload="0042" (FixedString)
+        // Row 1: tag=2 ("numeric_entry"), payload=42u32 (U32)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(b"0042");
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&42u32.to_le_bytes());
+
+        let decoded = decode(&schema, &raw, &NoopHooks).unwrap();
+        let csv = object_to_csv(&decoded).unwrap();
+        assert!(csv.contains("rows[0]._variant,text_entry\n"));
+        assert!(csv.contains("rows[1]._variant,numeric_entry\n"));
+
+        let edits = object_csv_to_edits_for_schema(&csv, &schema).unwrap();
+        // `_variant` metadata rows are skipped rather than emitted as edits.
+        assert!(!edits.iter().any(|e| e.path.ends_with("._variant")));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "rows[0].payload" && e.value == Value::String("0042".into())));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "rows[1].payload" && e.value == Value::UInt(42)));
+
+        let patched = patch(&schema, &raw, &edits, &NoopHooks).unwrap();
+        assert_eq!(patched, raw);
+
+        // Edit both rows via CSV, patch, and re-decode.
+        let modified_csv = csv
+            .replace("rows[0].payload,0042", "rows[0].payload,0099")
+            .replace("rows[1].payload,42", "rows[1].payload,1234");
+        let mod_edits = object_csv_to_edits_for_schema(&modified_csv, &schema).unwrap();
+        let mod_bytes = patch(&schema, &raw, &mod_edits, &NoopHooks).unwrap();
+        let redecoded = decode(&schema, &mod_bytes, &NoopHooks).unwrap();
+        let rows = redecoded
+            .value
+            .as_object()
+            .unwrap()
+            .get("rows")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rows[0].as_object().unwrap().get("payload"),
+            Some(&Value::String("0099".into()))
+        );
+        assert_eq!(
+            rows[1].as_object().unwrap().get("payload"),
+            Some(&Value::UInt(1234))
+        );
+
+        // Omitting `_variant` for a shared field with differing types must fail explicitly.
+        let ambiguous_csv = "path,value\nrows[0].payload,0042\n";
+        assert!(matches!(
+            object_csv_to_edits_for_schema(ambiguous_csv, &schema),
+            Err(SchemaError::Csv(_))
+        ));
     }
 }

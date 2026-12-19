@@ -46,6 +46,8 @@ pub mod decode;
 pub mod ir;
 /// Validated in-place and canvas-relayout patching with conservation checks.
 pub mod patch;
+/// Declarative multi-slot validity, inactive-field masks, and copy-group arbitration.
+pub mod slot_validity;
 /// Neutral value tree plus optional JSON and zero-dependency CSV adapters.
 pub mod value;
 /// Structured schema verification reports.
@@ -55,6 +57,10 @@ pub use checksum::{compute_checksum, resign_checksums, verify_checksum, Checksum
 pub use decode::{decode, DecodedDoc};
 pub use ir::*;
 pub use patch::{patch, FieldEdit};
+pub use slot_validity::{
+    evaluate_slot_validity, resolve_copy_group, CopyGroupPolicy, CopyGroupResolution,
+    InactiveFieldMask, SlotChecksumRule, SlotState, SlotValiditySpec,
+};
 #[cfg(feature = "csv")]
 pub use value::{
     csv_to_edits, format_csv_cell, lut_to_csv, object_csv_to_edits, object_csv_to_edits_for_schema,

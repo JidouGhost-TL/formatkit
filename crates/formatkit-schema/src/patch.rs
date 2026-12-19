@@ -108,7 +108,11 @@ fn eval_live_condition(
         FieldCondition::Always => return Ok(true),
         FieldCondition::Equals { field, .. }
         | FieldCondition::NotEquals { field, .. }
-        | FieldCondition::BitSet { field, .. } => field.as_str(),
+        | FieldCondition::BitSet { field, .. }
+        | FieldCondition::BitClear { field, .. }
+        | FieldCondition::LessThan { field, .. }
+        | FieldCondition::GreaterThan { field, .. }
+        | FieldCondition::MaskedEquals { field, .. } => field.as_str(),
     };
     check_depth(depth)?;
     let Some(sib_spec) = fields
@@ -159,6 +163,14 @@ fn eval_live_condition(
         FieldCondition::Equals { value, .. } => live_val.as_i64().is_some_and(|v| v == *value),
         FieldCondition::NotEquals { value, .. } => live_val.as_i64().is_some_and(|v| v != *value),
         FieldCondition::BitSet { mask, .. } => live_val.as_u64().is_some_and(|v| (v & *mask) != 0),
+        FieldCondition::BitClear { mask, .. } => {
+            live_val.as_u64().is_some_and(|v| (v & *mask) == 0)
+        }
+        FieldCondition::LessThan { value, .. } => live_val.as_i64().is_some_and(|v| v < *value),
+        FieldCondition::GreaterThan { value, .. } => live_val.as_i64().is_some_and(|v| v > *value),
+        FieldCondition::MaskedEquals { mask, value, .. } => {
+            live_val.as_u64().is_some_and(|v| (v & *mask) == *value)
+        }
     };
     Ok(ok)
 }

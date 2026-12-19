@@ -20,7 +20,7 @@ use crate::prelude::*;
 
 use formatkit_core::{Error, Result, WorkBudget, WorkResource};
 
-use crate::sliding_window::{self, MatchError};
+use crate::sliding_window::{self, HashMatcher, MatchError};
 
 const MAX_PREALLOC_BYTES: usize = 64 * 1024;
 const CANCEL_CHECK_INTERVAL: usize = 256;
@@ -69,12 +69,15 @@ pub struct RefpackDecoded {
 }
 
 #[inline]
-fn read_byte(input: &[u8], pos: &mut usize) -> Result<u8> {
+fn read_byte(input: &[u8], pos: &mut usize, budget: Option<&mut WorkBudget>) -> Result<u8> {
     let b = *input.get(*pos).ok_or(Error::Truncated {
         offset: *pos,
         needed: 1,
         available: 0,
     })?;
+    if let Some(budget) = budget {
+        budget.charge(WorkResource::LogicalReadBytes, 1)?;
+    }
     *pos += 1;
     Ok(b)
 }
@@ -86,6 +89,7 @@ fn copy_literals(
     lit_len: usize,
     expected_len: usize,
     out: &mut Vec<u8>,
+    budget: Option<&mut WorkBudget>,
 ) -> Result<()> {
     if lit_len == 0 {
         return Ok(());
@@ -97,6 +101,9 @@ fn copy_literals(
             needed: lit_len,
             available,
         });
+    }
+    if let Some(budget) = budget {
+        budget.charge(WorkResource::LogicalReadBytes, lit_len as u64)?;
     }
     let new_len = out
         .len()
@@ -207,25 +214,25 @@ fn decode_refpack_impl(
         }
         commands += 1;
 
-        let b0 = read_byte(input, &mut pos)?;
+        let b0 = read_byte(input, &mut pos, budget.as_deref_mut())?;
 
         let (lit_len, copy_len, distance, stop) = if b0 < 0x80 {
-            let b1 = read_byte(input, &mut pos)?;
+            let b1 = read_byte(input, &mut pos, budget.as_deref_mut())?;
             let lit_len = usize::from(b0 & 0x03);
             let copy_len = usize::from((b0 >> 2) & 0x07) + 3;
             let distance = ((usize::from(b0 & 0x60) << 3) | usize::from(b1)) + 1;
             (lit_len, copy_len, distance, false)
         } else if b0 < 0xC0 {
-            let b1 = read_byte(input, &mut pos)?;
-            let b2 = read_byte(input, &mut pos)?;
+            let b1 = read_byte(input, &mut pos, budget.as_deref_mut())?;
+            let b2 = read_byte(input, &mut pos, budget.as_deref_mut())?;
             let lit_len = usize::from((b1 >> 6) & 0x03);
             let copy_len = usize::from(b0 & 0x3F) + 4;
             let distance = ((usize::from(b1 & 0x3F) << 8) | usize::from(b2)) + 1;
             (lit_len, copy_len, distance, false)
         } else if b0 < 0xE0 {
-            let b1 = read_byte(input, &mut pos)?;
-            let b2 = read_byte(input, &mut pos)?;
-            let b3 = read_byte(input, &mut pos)?;
+            let b1 = read_byte(input, &mut pos, budget.as_deref_mut())?;
+            let b2 = read_byte(input, &mut pos, budget.as_deref_mut())?;
+            let b3 = read_byte(input, &mut pos, budget.as_deref_mut())?;
             let lit_len = usize::from(b0 & 0x03);
             let copy_len = ((usize::from((b0 >> 2) & 0x03) << 8) | usize::from(b3)) + 5;
             let distance =
@@ -239,7 +246,14 @@ fn decode_refpack_impl(
             (lit_len, 0, 0, true)
         };
 
-        copy_literals(input, &mut pos, lit_len, expected_len, &mut out)?;
+        copy_literals(
+            input,
+            &mut pos,
+            lit_len,
+            expected_len,
+            &mut out,
+            budget.as_deref_mut(),
+        )?;
 
         if copy_len > 0 {
             sliding_window::append_match(&mut out, &[], distance, copy_len, expected_len).map_err(
@@ -267,14 +281,117 @@ fn decode_refpack_impl(
         )));
     }
 
-    if let Some(b) = budget {
-        b.charge(WorkResource::LogicalReadBytes, pos as u64)?;
-    }
-
     Ok(RefpackDecoded {
         bytes: out,
         consumed: pos,
     })
+}
+
+const REFPACK_SHORT_MAX_DIST: usize = 1024;
+const REFPACK_SHORT_MAX_LEN: usize = 10;
+const REFPACK_MED_MAX_DIST: usize = 16_384;
+const REFPACK_MED_MAX_LEN: usize = 67;
+const REFPACK_LONG_MAX_DIST: usize = 131_072;
+const REFPACK_LONG_MAX_LEN: usize = 1028;
+
+fn flush_refpack_literals_to_tail(
+    input: &[u8],
+    lit_start: &mut usize,
+    pos: usize,
+    out: &mut Vec<u8>,
+) {
+    while pos - *lit_start >= 4 {
+        let blocks = ((pos - *lit_start) / 4).min(28);
+        let chunk = blocks * 4;
+        out.push(0xE0 | ((blocks - 1) as u8));
+        out.extend_from_slice(&input[*lit_start..*lit_start + chunk]);
+        *lit_start += chunk;
+    }
+}
+
+/// Encode `input` as a standard raw RefPack (QFS / LZ77) command stream
+/// decodable by [`decode_refpack`].
+///
+/// Emits the 5 standard command classes (short/medium/long back-references,
+/// 4-byte-multiple literal runs up to 112 bytes, and the `0xFC..=0xFF` stop
+/// command with `0..=3` trailing literals) without any container header.
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_codec::{RefpackConfig, decode_refpack, encode_refpack};
+///
+/// let input = b"ABCDABCDABCDABCDxyz";
+/// let encoded = encode_refpack(input).unwrap();
+/// let decoded = decode_refpack(&encoded, input.len(), &RefpackConfig::default()).unwrap();
+/// assert_eq!(decoded.bytes, input);
+/// assert_eq!(decoded.consumed, encoded.len());
+/// ```
+pub fn encode_refpack(input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() + input.len() / 16 + 4);
+    let mut matcher = HashMatcher::new(REFPACK_LONG_MAX_DIST);
+    let mut lit_start = 0usize;
+    let mut pos = 0usize;
+
+    while pos < input.len() {
+        let found = matcher.find_longest_match_filtered(
+            input,
+            pos,
+            1,
+            3,
+            REFPACK_LONG_MAX_LEN,
+            |dist, len| {
+                (len >= 3 && dist <= REFPACK_SHORT_MAX_DIST)
+                    || (len >= 4 && dist <= REFPACK_MED_MAX_DIST)
+                    || (len >= 5 && dist <= REFPACK_LONG_MAX_DIST)
+            },
+        );
+        if let Some((dist, len)) = found {
+            flush_refpack_literals_to_tail(input, &mut lit_start, pos, &mut out);
+            let lit_len = pos - lit_start;
+            let d = dist - 1;
+            if dist <= REFPACK_SHORT_MAX_DIST && len <= REFPACK_SHORT_MAX_LEN {
+                let l = len - 3;
+                let b0 =
+                    (((d >> 8) as u8 & 0x03) << 5) | (((l as u8) & 0x07) << 2) | (lit_len as u8);
+                let b1 = (d & 0xFF) as u8;
+                out.push(b0);
+                out.push(b1);
+            } else if dist <= REFPACK_MED_MAX_DIST && (4..=REFPACK_MED_MAX_LEN).contains(&len) {
+                let l = len - 4;
+                let b0 = 0x80 | (l as u8);
+                let b1 = ((lit_len as u8) << 6) | (((d >> 8) as u8) & 0x3F);
+                let b2 = (d & 0xFF) as u8;
+                out.push(b0);
+                out.push(b1);
+                out.push(b2);
+            } else {
+                let l = len - 5;
+                let b0 = 0xC0
+                    | (((d >> 16) as u8 & 0x01) << 4)
+                    | (((l >> 8) as u8 & 0x03) << 2)
+                    | (lit_len as u8);
+                let b1 = ((d >> 8) & 0xFF) as u8;
+                let b2 = (d & 0xFF) as u8;
+                let b3 = (l & 0xFF) as u8;
+                out.push(b0);
+                out.push(b1);
+                out.push(b2);
+                out.push(b3);
+            }
+            out.extend_from_slice(&input[lit_start..pos]);
+            pos += len;
+            lit_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+
+    flush_refpack_literals_to_tail(input, &mut lit_start, input.len(), &mut out);
+    let rem = input.len() - lit_start;
+    out.push(0xFC | (rem as u8));
+    out.extend_from_slice(&input[lit_start..]);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -392,5 +509,80 @@ mod tests {
             decode_refpack_with_budget(&stream, 6, &RefpackConfig::new(64), &mut cancelled),
             Err(Error::Cancelled)
         ));
+
+        // Zero LogicalReadBytes rejects on the very first byte before decoding.
+        let mut zero_read =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::LogicalReadBytes, 0));
+        assert!(matches!(
+            decode_refpack_with_budget(&stream, 6, &RefpackConfig::new(64), &mut zero_read),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(zero_read.spent(WorkResource::LogicalReadBytes), 0);
+
+        // Tiny LogicalReadBytes rejects mid-stream and retains admitted charges.
+        let mut tiny_read =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::LogicalReadBytes, 2));
+        assert!(matches!(
+            decode_refpack_with_budget(&stream, 6, &RefpackConfig::new(64), &mut tiny_read),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(tiny_read.spent(WorkResource::LogicalReadBytes), 2);
+
+        // Truncated stream retains bytes admitted before EOF.
+        let mut trunc_budget = WorkBudget::new(WorkLimits::unlimited());
+        assert!(matches!(
+            decode_refpack_with_budget(&stream[..2], 6, &RefpackConfig::new(64), &mut trunc_budget),
+            Err(Error::Truncated { .. })
+        ));
+        assert_eq!(trunc_budget.spent(WorkResource::LogicalReadBytes), 2);
+    }
+
+    #[test]
+    fn encode_refpack_round_trips_empty_literals_matches_and_overlapping_runs() {
+        // 1. Empty input.
+        let empty = encode_refpack(b"").unwrap();
+        assert_eq!(empty, [0xFC]);
+        let dec_empty = decode_refpack(&empty, 0, &RefpackConfig::new(64)).unwrap();
+        assert!(dec_empty.bytes.is_empty());
+        assert_eq!(dec_empty.consumed, 1);
+
+        // 2. Pure non-repeating literals > 112 bytes (exercises multiple literal runs + stop).
+        let literals: Vec<u8> = (0u8..=250).collect();
+        let enc_lit = encode_refpack(&literals).unwrap();
+        let dec_lit = decode_refpack(&enc_lit, literals.len(), &RefpackConfig::new(1024)).unwrap();
+        assert_eq!(dec_lit.bytes, literals);
+        assert_eq!(dec_lit.consumed, enc_lit.len());
+
+        // 3. Overlapping RLE run (> 1028 bytes exercises long matches).
+        let rle = vec![0x5Au8; 1500];
+        let enc_rle = encode_refpack(&rle).unwrap();
+        assert!(enc_rle.len() < 32);
+        let dec_rle = decode_refpack(&enc_rle, rle.len(), &RefpackConfig::new(4096)).unwrap();
+        assert_eq!(dec_rle.bytes, rle);
+        assert_eq!(dec_rle.consumed, enc_rle.len());
+
+        // 4. Short, medium (>1024 distance), and long (>16384 distance) back-references.
+        let mut mixed = Vec::new();
+        let pattern = b"SYNTHETIC_PATTERN_0123456789ABCDEF";
+        mixed.extend_from_slice(pattern);
+        // Short-distance repeat
+        mixed.extend_from_slice(&pattern[..8]);
+        // Push > 2000 unique-ish bytes to force medium-distance match (>1024)
+        for i in 0u16..1100 {
+            mixed.extend_from_slice(&i.to_le_bytes());
+        }
+        mixed.extend_from_slice(pattern);
+        // Push > 17000 bytes to force long-distance match (>16384)
+        for i in 1100u16..9800 {
+            mixed.extend_from_slice(&i.to_le_bytes());
+        }
+        mixed.extend_from_slice(pattern);
+        mixed.extend_from_slice(b"!!");
+
+        let enc_mixed = encode_refpack(&mixed).unwrap();
+        let dec_mixed =
+            decode_refpack(&enc_mixed, mixed.len(), &RefpackConfig::new(65536)).unwrap();
+        assert_eq!(dec_mixed.bytes, mixed);
+        assert_eq!(dec_mixed.consumed, enc_mixed.len());
     }
 }

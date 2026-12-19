@@ -540,6 +540,67 @@ impl HashMatcher {
             None
         }
     }
+
+    /// Find a match at `pos` using one-byte lazy lookahead controlled by `config`.
+    ///
+    /// Queries the best match at `pos` (respecting this matcher's
+    /// [`MatchTieBreak`]). When `pos + 1 < data.len()` and the match at `pos`
+    /// is shorter than `max_len`, also checks the best match at `pos + 1`: if
+    /// `next_len >= cur_len + config.min_gain`, returns `None` so the caller
+    /// can emit a literal at `pos` and take the longer match at `pos + 1`.
+    pub fn find_lazy_match(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        min_dist: usize,
+        min_len: usize,
+        max_len: usize,
+        config: LazyMatchConfig,
+    ) -> Option<(usize, usize)> {
+        let cur = self.find_longest_match(data, pos, min_dist, min_len, max_len)?;
+        if cur.1 >= max_len || pos + 1 >= data.len() {
+            return Some(cur);
+        }
+        if let Some((_, next_len)) =
+            self.find_longest_match(data, pos + 1, min_dist, min_len, max_len)
+        {
+            if next_len >= cur.1.saturating_add(config.min_gain) {
+                return None;
+            }
+        }
+        Some(cur)
+    }
+}
+
+/// Configuration for one-byte lazy LZ lookahead in [`HashMatcher::find_lazy_match`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LazyMatchConfig {
+    /// Minimum additional length the match at `pos + 1` must achieve over the
+    /// match at `pos` before deferring (`next.len >= cur.len + min_gain`).
+    /// Defaults to `2`.
+    pub min_gain: usize,
+}
+
+impl Default for LazyMatchConfig {
+    fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+impl LazyMatchConfig {
+    /// Construct a [`LazyMatchConfig`] with an explicit `min_gain`.
+    #[must_use]
+    pub const fn new(min_gain: usize) -> Self {
+        Self { min_gain }
+    }
+
+    /// Set [`Self::min_gain`].
+    #[must_use]
+    pub const fn with_min_gain(mut self, min_gain: usize) -> Self {
+        self.min_gain = min_gain;
+        self
+    }
 }
 
 /// Fixed-capacity circular history buffer for ring-buffer LZSS codecs.
@@ -951,5 +1012,39 @@ mod tests {
         );
         let mut far_rle = HashMatcher::new(4).with_tie_break(MatchTieBreak::Farthest);
         assert_eq!(far_rle.find_longest_match(rle, 4, 1, 3, 3), Some((4, 3)));
+    }
+
+    #[test]
+    fn lazy_match_defers_when_next_byte_achieves_min_gain_and_respects_tie_break() {
+        // History has "ABC" at 0 and "BCDEFG" at 4.
+        // At pos=11 ("ABCDEFG"):
+        //   pos=11 matches "ABC" (len 3)
+        //   pos=12 matches "BCDEFG" (len 6, gain = 3 >= default min_gain 2)
+        let data = b"ABC_BCDEFG_ABCDEFG";
+        let mut matcher = HashMatcher::new(32);
+        assert_eq!(
+            matcher.find_lazy_match(data, 11, 1, 3, 16, LazyMatchConfig::default()),
+            None
+        );
+        // After emitting literal 'A' at 11, pos=12 takes the 6-byte match.
+        assert_eq!(
+            matcher.find_lazy_match(data, 12, 1, 3, 16, LazyMatchConfig::default()),
+            Some((8, 6))
+        );
+
+        // Raising min_gain to 4 prevents deferring (gain is only 3).
+        let mut strict = HashMatcher::new(32);
+        assert_eq!(
+            strict.find_lazy_match(data, 11, 1, 3, 16, LazyMatchConfig::new(4)),
+            Some((11, 3))
+        );
+
+        // Respects Farthest tie-break when taking a match.
+        let tie_data = b"ABCD_ABCD_ABCD";
+        let mut far = HashMatcher::new(32).with_tie_break(MatchTieBreak::Farthest);
+        assert_eq!(
+            far.find_lazy_match(tie_data, 10, 1, 3, 4, LazyMatchConfig::default()),
+            Some((10, 4))
+        );
     }
 }

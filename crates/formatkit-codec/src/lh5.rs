@@ -113,33 +113,92 @@ enum Lh5Tree {
     Table(CanonicalHuffmanTable),
 }
 
-impl Lh5Tree {
-    fn decode(&self, cursor: &mut MsbBitCursor<'_>) -> Result<usize> {
-        match self {
-            Self::Single(sym) => Ok(*sym),
-            Self::Table(table) => table.decode_symbol_msb(cursor),
+struct Lh5Reader<'a, 'b> {
+    cursor: MsbBitCursor<'a>,
+    budget: Option<&'b mut WorkBudget>,
+    charged_bytes: usize,
+}
+
+impl<'a, 'b> Lh5Reader<'a, 'b> {
+    fn new(input: &'a [u8], budget: Option<&'b mut WorkBudget>) -> Self {
+        Self {
+            cursor: MsbBitCursor::new(input),
+            budget,
+            charged_bytes: 0,
         }
+    }
+
+    #[inline]
+    fn admit_up_to(&mut self, target_extent: usize) -> Result<()> {
+        if target_extent > self.charged_bytes {
+            let delta = target_extent - self.charged_bytes;
+            if let Some(b) = self.budget.as_deref_mut() {
+                b.charge(WorkResource::LogicalReadBytes, delta as u64)?;
+            }
+            self.charged_bytes = target_extent;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_bits(&mut self, bits: u8) -> Result<u32> {
+        let width = u32::from(bits);
+        if u64::from(width) > self.cursor.remaining_bits() {
+            return Err(Error::Truncated {
+                offset: self.cursor.byte_extent(),
+                needed: 1,
+                available: 0,
+            });
+        }
+        let target_bits = self.cursor.position_bits() + u64::from(width);
+        let target_extent = target_bits.div_ceil(8) as usize;
+        self.admit_up_to(target_extent)?;
+        self.cursor.read(width).ok_or(Error::Truncated {
+            offset: self.cursor.byte_extent(),
+            needed: 1,
+            available: 0,
+        })
+    }
+
+    fn decode_symbol(&mut self, tree: &Lh5Tree) -> Result<usize> {
+        match tree {
+            Lh5Tree::Single(sym) => Ok(*sym),
+            Lh5Tree::Table(table) => {
+                if self.cursor.remaining_bits() > 0 {
+                    let min_extent = (self.cursor.position_bits() + 1).div_ceil(8) as usize;
+                    self.admit_up_to(min_extent)?;
+                }
+                let res = table.decode_symbol_msb(&mut self.cursor);
+                let actual_extent = self.cursor.byte_extent();
+                self.admit_up_to(actual_extent)?;
+                res
+            }
+        }
+    }
+
+    #[inline]
+    fn check_cancelled(&mut self) -> Result<()> {
+        if let Some(b) = self.budget.as_deref_mut() {
+            b.check_cancelled()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn consumed(&self) -> usize {
+        self.cursor.byte_extent()
     }
 }
 
-#[inline]
-fn read_bits(cursor: &mut MsbBitCursor<'_>, bits: u8) -> Result<u32> {
-    cursor.read(u32::from(bits)).ok_or(Error::Truncated {
-        offset: cursor.byte_extent(),
-        needed: 1,
-        available: 0,
-    })
-}
-
 fn read_pt_len(
-    cursor: &mut MsbBitCursor<'_>,
+    reader: &mut Lh5Reader<'_, '_>,
     nn: usize,
     nbit: u8,
     i_special: Option<usize>,
 ) -> Result<Lh5Tree> {
-    let n = read_bits(cursor, nbit)? as usize;
+    let n = reader.read_bits(nbit)? as usize;
     if n == 0 {
-        let sym = read_bits(cursor, nbit)? as usize;
+        let sym = reader.read_bits(nbit)? as usize;
         if sym >= nn {
             return Err(Error::Malformed(format!(
                 "LH5 single-symbol code {sym} out of range (alphabet {nn})"
@@ -156,9 +215,9 @@ fn read_pt_len(
     let mut lengths = vec![0u8; nn];
     let mut i = 0usize;
     while i < n {
-        let mut c = read_bits(cursor, 3)? as u8;
+        let mut c = reader.read_bits(3)? as u8;
         if c == 7 {
-            while read_bits(cursor, 1)? != 0 {
+            while reader.read_bits(1)? != 0 {
                 c = c
                     .checked_add(1)
                     .ok_or_else(|| Error::Malformed("LH5 code length overflow".into()))?;
@@ -172,7 +231,7 @@ fn read_pt_len(
         lengths[i] = c;
         i += 1;
         if i_special == Some(i) {
-            let skip = read_bits(cursor, 2)? as usize;
+            let skip = reader.read_bits(2)? as usize;
             if i.checked_add(skip).is_none_or(|end| end > nn) {
                 return Err(Error::Malformed(
                     "LH5 T-table zero-skip exceeds alphabet size".into(),
@@ -186,10 +245,10 @@ fn read_pt_len(
     Ok(Lh5Tree::Table(table))
 }
 
-fn read_c_len(cursor: &mut MsbBitCursor<'_>, t_tree: &Lh5Tree) -> Result<Lh5Tree> {
-    let n = read_bits(cursor, CBIT)? as usize;
+fn read_c_len(reader: &mut Lh5Reader<'_, '_>, t_tree: &Lh5Tree) -> Result<Lh5Tree> {
+    let n = reader.read_bits(CBIT)? as usize;
     if n == 0 {
-        let sym = read_bits(cursor, CBIT)? as usize;
+        let sym = reader.read_bits(CBIT)? as usize;
         if sym >= NC {
             return Err(Error::Malformed(format!(
                 "LH5 single-symbol C code {sym} out of range (alphabet {NC})"
@@ -206,12 +265,12 @@ fn read_c_len(cursor: &mut MsbBitCursor<'_>, t_tree: &Lh5Tree) -> Result<Lh5Tree
     let mut lengths = vec![0u8; NC];
     let mut i = 0usize;
     while i < n {
-        let c = t_tree.decode(cursor)?;
+        let c = reader.decode_symbol(t_tree)?;
         if c <= 2 {
             let run = match c {
                 0 => 1,
-                1 => (read_bits(cursor, 4)? as usize) + 3,
-                2 => (read_bits(cursor, CBIT)? as usize) + 20,
+                1 => (reader.read_bits(4)? as usize) + 3,
+                2 => (reader.read_bits(CBIT)? as usize) + 20,
                 _ => unreachable!(),
             };
             if i.checked_add(run).is_none_or(|end| end > NC) {
@@ -236,8 +295,8 @@ fn read_c_len(cursor: &mut MsbBitCursor<'_>, t_tree: &Lh5Tree) -> Result<Lh5Tree
     Ok(Lh5Tree::Table(table))
 }
 
-fn decode_distance(cursor: &mut MsbBitCursor<'_>, p_tree: &Lh5Tree) -> Result<usize> {
-    let p = p_tree.decode(cursor)?;
+fn decode_distance(reader: &mut Lh5Reader<'_, '_>, p_tree: &Lh5Tree) -> Result<usize> {
+    let p = reader.decode_symbol(p_tree)?;
     if p >= NP {
         return Err(Error::Malformed(format!(
             "LH5 position symbol {p} out of range (alphabet {NP})"
@@ -247,7 +306,7 @@ fn decode_distance(cursor: &mut MsbBitCursor<'_>, p_tree: &Lh5Tree) -> Result<us
         p
     } else {
         let extra_bits = (p - 1) as u8;
-        let extra = read_bits(cursor, extra_bits)? as usize;
+        let extra = reader.read_bits(extra_bits)? as usize;
         (1usize << (p - 1)) | extra
     };
     Ok(offset + 1)
@@ -352,37 +411,33 @@ fn decode_lh5_impl(
     out.try_reserve(prealloc)
         .map_err(|_| Error::Malformed("LH5 output allocation failed".into()))?;
 
-    let mut cursor = MsbBitCursor::new(input);
+    let mut reader = Lh5Reader::new(input, budget);
 
     while out.len() < decoded_len {
-        if let Some(b) = budget.as_deref_mut() {
-            b.check_cancelled()?;
-        }
+        reader.check_cancelled()?;
 
-        let block_size = read_bits(&mut cursor, 16)? as usize;
+        let block_size = reader.read_bits(16)? as usize;
         if block_size == 0 {
             return Err(Error::Malformed("LH5 block size must be nonzero".into()));
         }
 
-        let t_tree = read_pt_len(&mut cursor, NT, TBIT, Some(3))?;
-        let c_tree = read_c_len(&mut cursor, &t_tree)?;
-        let p_tree = read_pt_len(&mut cursor, NP, PBIT, None)?;
+        let t_tree = read_pt_len(&mut reader, NT, TBIT, Some(3))?;
+        let c_tree = read_c_len(&mut reader, &t_tree)?;
+        let p_tree = read_pt_len(&mut reader, NP, PBIT, None)?;
 
         for token_idx in 0..block_size {
             if out.len() >= decoded_len {
                 break;
             }
             if token_idx > 0 && token_idx.is_multiple_of(CANCEL_CHECK_INTERVAL) {
-                if let Some(b) = budget.as_deref_mut() {
-                    b.check_cancelled()?;
-                }
+                reader.check_cancelled()?;
             }
-            let sym = c_tree.decode(&mut cursor)?;
+            let sym = reader.decode_symbol(&c_tree)?;
             if sym < 256 {
                 out.push(sym as u8);
             } else {
                 let raw_len = sym - 256 + THRESHOLD;
-                let distance = decode_distance(&mut cursor, &p_tree)?;
+                let distance = decode_distance(&mut reader, &p_tree)?;
                 let remaining = decoded_len - out.len();
                 let match_len = if raw_len > remaining {
                     match config.overshoot {
@@ -415,10 +470,7 @@ fn decode_lh5_impl(
         }
     }
 
-    let consumed = cursor.byte_extent();
-    if let Some(b) = budget {
-        b.charge(WorkResource::LogicalReadBytes, consumed as u64)?;
-    }
+    let consumed = reader.consumed();
 
     Ok(Lh5Decoded {
         bytes: out,
@@ -857,5 +909,31 @@ mod tests {
             decode_lh5_with_budget(&stream, 8, &Lh5Config::new(64), &mut cancelled),
             Err(Error::Cancelled)
         ));
+
+        // Zero LogicalReadBytes limit rejects immediately before reading the stream.
+        let mut zero_read =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::LogicalReadBytes, 0));
+        assert!(matches!(
+            decode_lh5_with_budget(&stream, 8, &Lh5Config::new(64), &mut zero_read),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(zero_read.spent(WorkResource::LogicalReadBytes), 0);
+
+        // Tiny LogicalReadBytes limit rejects early and retains admitted charges.
+        let mut tiny_read =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::LogicalReadBytes, 2));
+        assert!(matches!(
+            decode_lh5_with_budget(&stream, 8, &Lh5Config::new(64), &mut tiny_read),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(tiny_read.spent(WorkResource::LogicalReadBytes), 2);
+
+        // Truncated stream retains bytes admitted before hitting EOF.
+        let mut trunc_budget = WorkBudget::new(WorkLimits::unlimited());
+        assert!(matches!(
+            decode_lh5_with_budget(&stream[..2], 8, &Lh5Config::new(64), &mut trunc_budget),
+            Err(Error::Truncated { .. })
+        ));
+        assert_eq!(trunc_budget.spent(WorkResource::LogicalReadBytes), 2);
     }
 }

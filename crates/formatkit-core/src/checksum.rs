@@ -1881,6 +1881,257 @@ pub fn folded_le32(bytes: &[u8]) -> u16 {
     state.finish()
 }
 
+/// Compute a linearly weighted wrapping 32-bit byte sum:
+/// `seed + sum_i (bytes[i] * (start_weight + i * step))`.
+#[must_use]
+pub fn weighted_sum(bytes: &[u8], seed: u32, start_weight: u32, step: i32) -> u32 {
+    let mut acc = seed;
+    let mut weight = start_weight;
+    let step_u32 = step as u32;
+    for &b in bytes {
+        acc = acc.wrapping_add(u32::from(b).wrapping_mul(weight));
+        weight = weight.wrapping_add(step_u32);
+    }
+    acc
+}
+
+/// Compute a position-XOR weighted wrapping 32-bit byte sum:
+/// `seed + sum_i (bytes[i] ^ (start_weight + i * step))`.
+#[must_use]
+pub fn xor_weighted_sum(bytes: &[u8], seed: u32, start_weight: u32, step: i32) -> u32 {
+    let mut acc = seed;
+    let mut weight = start_weight;
+    let step_u32 = step as u32;
+    for &b in bytes {
+        acc = acc.wrapping_add(u32::from(b) ^ weight);
+        weight = weight.wrapping_add(step_u32);
+    }
+    acc
+}
+
+#[inline]
+fn jenkins_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *a = a.wrapping_sub(*b).wrapping_sub(*c) ^ (*c >> 13);
+    *b = b.wrapping_sub(*c).wrapping_sub(*a) ^ (*a << 8);
+    *c = c.wrapping_sub(*a).wrapping_sub(*b) ^ (*b >> 13);
+    *a = a.wrapping_sub(*b).wrapping_sub(*c) ^ (*c >> 12);
+    *b = b.wrapping_sub(*c).wrapping_sub(*a) ^ (*a << 16);
+    *c = c.wrapping_sub(*a).wrapping_sub(*b) ^ (*b >> 5);
+    *a = a.wrapping_sub(*b).wrapping_sub(*c) ^ (*c >> 3);
+    *b = b.wrapping_sub(*c).wrapping_sub(*a) ^ (*a << 10);
+    *c = c.wrapping_sub(*a).wrapping_sub(*b) ^ (*b >> 15);
+}
+
+/// Compute Bob Jenkins' 32-bit `lookup2` hash over `bytes` with initial seed `initval`.
+#[must_use]
+pub fn jenkins_lookup2(bytes: &[u8], initval: u32) -> u32 {
+    let mut a: u32 = 0x9E37_79B9;
+    let mut b: u32 = 0x9E37_79B9;
+    let mut c: u32 = initval;
+
+    let mut pos = 0usize;
+    while bytes.len() - pos >= 12 {
+        a = a.wrapping_add(u32::from_le_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]));
+        b = b.wrapping_add(u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]));
+        c = c.wrapping_add(u32::from_le_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+        ]));
+        jenkins_mix(&mut a, &mut b, &mut c);
+        pos += 12;
+    }
+
+    c = c.wrapping_add(bytes.len() as u32);
+    let rem = &bytes[pos..];
+    if rem.len() >= 11 {
+        c = c.wrapping_add(u32::from(rem[10]) << 24);
+    }
+    if rem.len() >= 10 {
+        c = c.wrapping_add(u32::from(rem[9]) << 16);
+    }
+    if rem.len() >= 9 {
+        c = c.wrapping_add(u32::from(rem[8]) << 8);
+    }
+    if rem.len() >= 8 {
+        b = b.wrapping_add(u32::from(rem[7]) << 24);
+    }
+    if rem.len() >= 7 {
+        b = b.wrapping_add(u32::from(rem[6]) << 16);
+    }
+    if rem.len() >= 6 {
+        b = b.wrapping_add(u32::from(rem[5]) << 8);
+    }
+    if rem.len() >= 5 {
+        b = b.wrapping_add(u32::from(rem[4]));
+    }
+    if rem.len() >= 4 {
+        a = a.wrapping_add(u32::from(rem[3]) << 24);
+    }
+    if rem.len() >= 3 {
+        a = a.wrapping_add(u32::from(rem[2]) << 16);
+    }
+    if rem.len() >= 2 {
+        a = a.wrapping_add(u32::from(rem[1]) << 8);
+    }
+    if !rem.is_empty() {
+        a = a.wrapping_add(u32::from(rem[0]));
+    }
+    jenkins_mix(&mut a, &mut b, &mut c);
+    c
+}
+
+/// Compute the end-around-carry (ones'-complement) Fletcher-32 checksum over
+/// 16-bit words in `endian` byte order.
+///
+/// Unlike modular [`fletcher32`] (which seeds at `0` and reduces modulo `0xFFFF`),
+/// this variant seeds both 16-bit accumulators at `0xFFFF` and folds carries
+/// via `(sum & 0xFFFF) + (sum >> 16)` so all-zero inputs yield `0xFFFF_FFFF`
+/// and every non-zero result stays in `1..=0xFFFF` per half. An odd trailing
+/// byte is zero-padded to a 16-bit word in `endian` order.
+#[must_use]
+pub fn fletcher_ones(bytes: &[u8], endian: crate::Endian) -> u32 {
+    const NMAX: usize = 359;
+    let mut sum1: u32 = 0xFFFF;
+    let mut sum2: u32 = 0xFFFF;
+
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    for chunk in pairs.chunks(NMAX) {
+        for &pair in chunk {
+            let word = match endian {
+                crate::Endian::Big => u16::from_be_bytes(pair),
+                crate::Endian::Little => u16::from_le_bytes(pair),
+            };
+            sum1 += u32::from(word);
+            sum2 += sum1;
+        }
+        sum1 = (sum1 & 0xFFFF) + (sum1 >> 16);
+        sum2 = (sum2 & 0xFFFF) + (sum2 >> 16);
+    }
+    if !rem.is_empty() {
+        let word = match endian {
+            crate::Endian::Big => u16::from_be_bytes([rem[0], 0]),
+            crate::Endian::Little => u16::from_le_bytes([rem[0], 0]),
+        };
+        sum1 += u32::from(word);
+        sum2 += sum1;
+    }
+    sum1 = (sum1 & 0xFFFF) + (sum1 >> 16);
+    sum1 = (sum1 & 0xFFFF) + (sum1 >> 16);
+    sum2 = (sum2 & 0xFFFF) + (sum2 >> 16);
+    sum2 = (sum2 & 0xFFFF) + (sum2 >> 16);
+    (sum2 << 16) | sum1
+}
+
+/// Parameters for a bit-serial [`LfsrChecksum`] of width `1..=32` bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LfsrChecksumParams {
+    /// Register width in bits (`1..=32`).
+    pub width: u8,
+    /// Feedback polynomial (LSB-aligned for `lsb_first = true`, MSB-aligned
+    /// within `width` bits for `lsb_first = false`).
+    pub polynomial: u32,
+    /// Initial shift-register state.
+    pub seed: u32,
+    /// Final XOR mask applied on completion.
+    pub xor_out: u32,
+    /// When `true`, input bytes and shift register advance LSB-first (right
+    /// shift); when `false`, MSB-first (left shift).
+    pub lsb_first: bool,
+}
+
+impl LfsrChecksumParams {
+    /// Compute the finalized LFSR checksum over `bytes`.
+    pub fn compute(self, bytes: &[u8]) -> crate::Result<u32> {
+        let mut state = LfsrChecksum::new(self)?;
+        state.update(bytes);
+        Ok(state.finish())
+    }
+}
+
+/// Incremental bit-serial LFSR checksum state machine (`1..=32` bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LfsrChecksum {
+    params: LfsrChecksumParams,
+    mask: u32,
+    state: u32,
+}
+
+impl LfsrChecksum {
+    /// Start a new bit-serial LFSR checksum. Rejects `params.width == 0` or
+    /// `params.width > 32`.
+    pub fn new(params: LfsrChecksumParams) -> crate::Result<Self> {
+        if params.width == 0 || params.width > 32 {
+            return Err(crate::Error::InvalidField {
+                what: "LFSR checksum width",
+                value: u64::from(params.width),
+            });
+        }
+        let mask = if params.width == 32 {
+            u32::MAX
+        } else {
+            (1u32 << params.width) - 1
+        };
+        Ok(Self {
+            params,
+            mask,
+            state: params.seed & mask,
+        })
+    }
+
+    /// Feed a single input bit into the LFSR shift register.
+    #[inline]
+    pub fn update_bit(&mut self, bit: bool) {
+        if self.params.lsb_first {
+            let feedback = (self.state ^ u32::from(bit)) & 1;
+            self.state >>= 1;
+            if feedback != 0 {
+                self.state ^= self.params.polynomial;
+            }
+            self.state &= self.mask;
+        } else {
+            let top_bit = 1u32 << (self.params.width - 1);
+            let feedback = ((self.state & top_bit) != 0) ^ bit;
+            self.state = (self.state << 1) & self.mask;
+            if feedback {
+                self.state ^= self.params.polynomial & self.mask;
+            }
+        }
+    }
+
+    /// Feed a byte slice bit-by-bit in the configured bit order.
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.params.lsb_first {
+                for shift in 0..8 {
+                    self.update_bit(((b >> shift) & 1) != 0);
+                }
+            } else {
+                for shift in (0..8).rev() {
+                    self.update_bit(((b >> shift) & 1) != 0);
+                }
+            }
+        }
+    }
+
+    /// Return the finalized LFSR register masked to `width` bits with `xor_out` applied.
+    #[must_use]
+    pub const fn finish(self) -> u32 {
+        (self.state ^ self.params.xor_out) & self.mask
+    }
+}
+
 /// Pluggable provider for variable-width byte digests (such as cryptographic
 /// hashes or keyed MACs) without adding hash dependencies to `formatkit-core`.
 ///
@@ -2688,5 +2939,121 @@ mod arithmetic_checksum_tests {
             p.digest("xor8", &[0xAA, 0x55]).unwrap()
         }
         assert_eq!(call_generic(&provider), vec![0xFF]);
+    }
+
+    #[test]
+    fn weighted_and_xor_weighted_sums_match_direct_formulas() {
+        let data = [10u8, 20, 30, 40];
+        // 1*10 + 2*20 + 3*30 + 4*40 = 10 + 40 + 90 + 160 = 300
+        assert_eq!(weighted_sum(&data, 0, 1, 1), 300);
+        // Countdown weights: 4*10 + 3*20 + 2*30 + 1*40 = 40 + 60 + 60 + 40 = 200
+        assert_eq!(weighted_sum(&data, 5, 4, -1), 205);
+        assert_eq!(weighted_sum(&[], 7, 1, 1), 7);
+
+        // (10 ^ 1) + (20 ^ 2) + (30 ^ 3) + (40 ^ 4) = 11 + 22 + 29 + 44 = 106
+        assert_eq!(xor_weighted_sum(&data, 0, 1, 1), 106);
+        assert_eq!(xor_weighted_sum(&data, 10, 1, 1), 116);
+    }
+
+    #[test]
+    fn jenkins_lookup2_matches_reference_vectors() {
+        // Published Bob Jenkins lookup2 test vectors.
+        assert_eq!(jenkins_lookup2(b"", 0), 0xBD49_D10D);
+        assert_eq!(
+            jenkins_lookup2(b"Four score and seven years ago", 0),
+            0x50F2_424B
+        );
+        assert_eq!(
+            jenkins_lookup2(b"Four score and seven years ago", 1),
+            0x89DE_AE7E
+        );
+        // Verify all tail lengths 0..=15 produce deterministic distinct outputs.
+        let sample = b"0123456789ABCDEF";
+        let mut seen = alloc::collections::BTreeSet::new();
+        for len in 0..=sample.len() {
+            assert!(seen.insert(jenkins_lookup2(&sample[..len], 0)));
+        }
+    }
+
+    #[test]
+    fn fletcher_ones_end_around_carry_handles_empty_words_and_odd_tail() {
+        // Empty input preserves ones'-complement 0xFFFF_FFFF seed.
+        assert_eq!(fletcher_ones(b"", crate::Endian::Little), 0xFFFF_FFFF);
+        // All-zero words stay 0xFFFF_FFFF under end-around-carry.
+        assert_eq!(fletcher_ones(&[0u8; 8], crate::Endian::Big), 0xFFFF_FFFF);
+        // Known 16-bit LE words: [0x0001, 0x0002]
+        // sum1: 0xFFFF + 1 -> 0x10000 -> fold 1; + 2 -> 3
+        // sum2: 0xFFFF + 1 -> fold 1; + 3 -> 4
+        assert_eq!(
+            fletcher_ones(&[0x01, 0x00, 0x02, 0x00], crate::Endian::Little),
+            (4 << 16) | 3
+        );
+        // Odd trailing byte in big-endian pads low byte with 0: [0x01] -> 0x0100.
+        assert_eq!(
+            fletcher_ones(&[0x01], crate::Endian::Big),
+            (0x0100 << 16) | 0x0100
+        );
+    }
+
+    #[test]
+    fn lfsr_checksum_matches_crc16_and_rejects_invalid_width() {
+        // Invalid widths rejected.
+        assert!(LfsrChecksum::new(LfsrChecksumParams {
+            width: 0,
+            polynomial: 1,
+            seed: 0,
+            xor_out: 0,
+            lsb_first: true,
+        })
+        .is_err());
+        assert!(LfsrChecksum::new(LfsrChecksumParams {
+            width: 33,
+            polynomial: 1,
+            seed: 0,
+            xor_out: 0,
+            lsb_first: true,
+        })
+        .is_err());
+
+        // 16-bit LSB-first LFSR with reflected CRC-16/MODBUS polynomial 0xA001,
+        // seed 0xFFFF, xor_out 0x0000 must match Crc16Params::MODBUS.
+        let modbus_lfsr = LfsrChecksumParams {
+            width: 16,
+            polynomial: 0xA001,
+            seed: 0xFFFF,
+            xor_out: 0x0000,
+            lsb_first: true,
+        };
+        assert_eq!(
+            modbus_lfsr.compute(b"123456789").unwrap(),
+            u32::from(Crc16Params::MODBUS.compute(b"123456789"))
+        );
+
+        // 16-bit MSB-first LFSR with CCITT-FALSE polynomial 0x1021, seed 0xFFFF
+        // must match Crc16Params::CCITT_FALSE.
+        let ccitt_lfsr = LfsrChecksumParams {
+            width: 16,
+            polynomial: 0x1021,
+            seed: 0xFFFF,
+            xor_out: 0x0000,
+            lsb_first: false,
+        };
+        assert_eq!(
+            ccitt_lfsr.compute(b"123456789").unwrap(),
+            u32::from(Crc16Params::CCITT_FALSE.compute(b"123456789"))
+        );
+
+        // 32-bit LSB-first LFSR matches CRC-32/ISO-HDLC.
+        let crc32_lfsr = LfsrChecksumParams {
+            width: 32,
+            polynomial: 0xEDB8_8320,
+            seed: 0xFFFF_FFFF,
+            xor_out: 0xFFFF_FFFF,
+            lsb_first: true,
+        };
+        assert_eq!(
+            crc32_lfsr.compute(b"123456789").unwrap(),
+            crc32_iso_hdlc(b"123456789")
+        );
     }
 }

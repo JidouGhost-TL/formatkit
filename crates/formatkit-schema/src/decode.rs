@@ -326,6 +326,29 @@ fn check_guards_with_depth(
                     }
                 }
             }
+            GuardSpec::RawScalar(pred) => match pred.evaluate_checked(bytes) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(SchemaError::GuardFailed {
+                        kind: "raw_scalar",
+                        detail: format!(
+                            "raw scalar predicate at {:#x} ({:?} {:?} {}) did not hold",
+                            pred.offset, pred.scalar, pred.op, pred.value
+                        ),
+                    });
+                }
+                Err(_) => {
+                    return Err(SchemaError::GuardFailed {
+                        kind: "raw_scalar",
+                        detail: format!(
+                            "truncated raw scalar predicate at {:#x} (needed {} bytes, len {})",
+                            pred.offset,
+                            pred.scalar.byte_len(),
+                            bytes.len()
+                        ),
+                    });
+                }
+            },
         }
     }
     Ok(())
@@ -1258,13 +1281,47 @@ pub(crate) fn encode_text(
     }
 }
 
+/// Evaluate a [`FieldCondition`] against decoded `siblings` and optional raw
+/// backing image `raw_bytes`.
+///
+/// Out-of-bounds raw scalar reads, missing sibling fields, or condition trees
+/// exceeding [`MAX_SCHEMA_DEPTH`] evaluate to `false`.
+#[must_use]
+pub fn evaluate_field_condition(
+    condition: &FieldCondition,
+    siblings: &BTreeMap<String, Value>,
+    raw_bytes: Option<&[u8]>,
+) -> bool {
+    eval_condition_depth(Some(condition), siblings, raw_bytes, 0)
+}
+
 pub(crate) fn eval_condition(
     condition: Option<&FieldCondition>,
     siblings: &BTreeMap<String, Value>,
 ) -> bool {
+    eval_condition_depth(condition, siblings, None, 0)
+}
+
+pub(crate) fn eval_condition_with_bytes(
+    condition: Option<&FieldCondition>,
+    siblings: &BTreeMap<String, Value>,
+    raw_bytes: &[u8],
+) -> bool {
+    eval_condition_depth(condition, siblings, Some(raw_bytes), 0)
+}
+
+fn eval_condition_depth(
+    condition: Option<&FieldCondition>,
+    siblings: &BTreeMap<String, Value>,
+    raw_bytes: Option<&[u8]>,
+    depth: usize,
+) -> bool {
     let Some(cond) = condition else {
         return true;
     };
+    if depth > MAX_SCHEMA_DEPTH {
+        return false;
+    }
     match cond {
         FieldCondition::Always => true,
         FieldCondition::Equals { field, value } => siblings
@@ -1295,6 +1352,16 @@ pub(crate) fn eval_condition(
             .get(field)
             .and_then(Value::as_u64)
             .is_some_and(|v| (v & *mask) == *value),
+        FieldCondition::RawScalar(pred) => raw_bytes.is_some_and(|b| pred.evaluate(b)),
+        FieldCondition::All { conditions } => conditions
+            .iter()
+            .all(|c| eval_condition_depth(Some(c), siblings, raw_bytes, depth + 1)),
+        FieldCondition::Any { conditions } => conditions
+            .iter()
+            .any(|c| eval_condition_depth(Some(c), siblings, raw_bytes, depth + 1)),
+        FieldCondition::Not { condition } => {
+            !eval_condition_depth(Some(condition), siblings, raw_bytes, depth + 1)
+        }
     }
 }
 
@@ -1685,7 +1752,7 @@ pub(crate) fn decode_field_type(
             let mut map = BTreeMap::new();
             let ranges_start = claimed.ranges.len();
             for f in fields {
-                if !eval_condition(f.condition.as_ref(), &map) {
+                if !eval_condition_with_bytes(f.condition.as_ref(), &map, full_carrier) {
                     continue;
                 }
                 let f_path = format!("{path}.{}", f.name);
@@ -1881,7 +1948,7 @@ pub(crate) fn decode_target_payload(
                 let rec_base = checked_add(body_start, rec_off, "CountedRecords record base")?;
                 let mut map = BTreeMap::new();
                 for f in fields {
-                    if !eval_condition(f.condition.as_ref(), &map) {
+                    if !eval_condition_with_bytes(f.condition.as_ref(), &map, reader.data()) {
                         continue;
                     }
                     let f_path = format!("{path}.records[{idx}].{}", f.name);
@@ -1919,7 +1986,7 @@ pub(crate) fn decode_target_payload(
             let mut map = BTreeMap::new();
             let mut dummy_claimed = ClaimTracker::new();
             for f in fields {
-                if !eval_condition(f.condition.as_ref(), &map) {
+                if !eval_condition_with_bytes(f.condition.as_ref(), &map, reader.data()) {
                     continue;
                 }
                 let f_path = format!("{path}.{}", f.name);
@@ -2426,7 +2493,7 @@ pub(crate) fn decode_body(
             let mut map = BTreeMap::new();
             let mut max_end = 0usize;
             for f in fields {
-                if !eval_condition(f.condition.as_ref(), &map) {
+                if !eval_condition_with_bytes(f.condition.as_ref(), &map, full_carrier) {
                     continue;
                 }
                 let f_path = if prefix.is_empty() {
@@ -2493,7 +2560,7 @@ pub(crate) fn decode_body(
                 let row_claims_start = claimed.ranges.len();
                 let mut row_map = BTreeMap::new();
                 for f in fields {
-                    if !eval_condition(f.condition.as_ref(), &row_map) {
+                    if !eval_condition_with_bytes(f.condition.as_ref(), &row_map, full_carrier) {
                         continue;
                     }
                     let f_path = if prefix.is_empty() {
@@ -2532,7 +2599,11 @@ pub(crate) fn decode_body(
                     if let Some(variant) = disc.variants.get(&tag) {
                         row_map.insert("_variant".into(), Value::String(variant.name.clone()));
                         for vf in &variant.fields {
-                            if !eval_condition(vf.condition.as_ref(), &row_map) {
+                            if !eval_condition_with_bytes(
+                                vf.condition.as_ref(),
+                                &row_map,
+                                full_carrier,
+                            ) {
                                 continue;
                             }
                             let f_path = if prefix.is_empty() {

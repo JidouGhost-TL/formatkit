@@ -13,7 +13,7 @@ use crate::prelude::*;
 use formatkit_core::{u16_at_endian, u32_at_endian, u64_at_endian, Endian, Error as CoreError};
 
 use crate::checksum::compute_checksum;
-use crate::decode::{check_guards, eval_condition};
+use crate::decode::{check_guards, eval_condition, eval_condition_with_bytes};
 use crate::{
     ByteRange, ChecksumSpec, FieldCondition, GuardSpec, ScalarWidth, SchemaError, SchemaHooks,
     Value,
@@ -94,6 +94,16 @@ impl InactiveFieldMask {
     #[must_use]
     pub fn is_active(&self, siblings: &BTreeMap<String, Value>) -> bool {
         eval_condition(self.condition.as_ref(), siblings)
+    }
+
+    /// Return `true` when this field is active under `siblings` and raw image `raw_bytes`.
+    #[must_use]
+    pub fn is_active_with_bytes(
+        &self,
+        siblings: &BTreeMap<String, Value>,
+        raw_bytes: &[u8],
+    ) -> bool {
+        eval_condition_with_bytes(self.condition.as_ref(), siblings, raw_bytes)
     }
 
     /// Fill `slot_buf[range.start..range.end]` with [`Self::fill_byte`] when

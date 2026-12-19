@@ -373,6 +373,8 @@ pub enum GuardSpec {
         /// Fill byte values considered blank (for example `[0x00, 0xFF]`).
         blank_bytes: Vec<u8>,
     },
+    /// Satisfied when a raw scalar read directly from the buffer satisfies `predicate`.
+    RawScalar(RawScalarPredicate),
 }
 
 impl GuardSpec {
@@ -395,6 +397,12 @@ impl GuardSpec {
             range,
             blank_bytes: blank_bytes.into(),
         }
+    }
+
+    /// Construct a [`Self::RawScalar`] guard from a [`RawScalarPredicate`].
+    #[must_use]
+    pub const fn raw_scalar(predicate: RawScalarPredicate) -> Self {
+        Self::RawScalar(predicate)
     }
 }
 
@@ -1602,7 +1610,254 @@ pub struct ForeignKeyRef {
     pub target_field: String,
 }
 
-/// Predicate controlling whether a field is active based on a sibling field value.
+/// Fixed-width integer type read directly from raw image bytes for [`RawScalarPredicate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum RawScalarType {
+    /// Unsigned 8-bit integer.
+    U8,
+    /// Unsigned 16-bit little-endian integer.
+    U16Le,
+    /// Unsigned 16-bit big-endian integer.
+    U16Be,
+    /// Unsigned 32-bit little-endian integer.
+    U32Le,
+    /// Unsigned 32-bit big-endian integer.
+    U32Be,
+    /// Signed 8-bit integer.
+    I8,
+    /// Signed 16-bit little-endian integer.
+    I16Le,
+    /// Signed 16-bit big-endian integer.
+    I16Be,
+    /// Signed 32-bit little-endian integer.
+    I32Le,
+    /// Signed 32-bit big-endian integer.
+    I32Be,
+}
+
+impl RawScalarType {
+    /// Byte length of this raw scalar type (`1`, `2`, or `4`).
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::U8 | Self::I8 => 1,
+            Self::U16Le | Self::U16Be | Self::I16Le | Self::I16Be => 2,
+            Self::U32Le | Self::U32Be | Self::I32Le | Self::I32Be => 4,
+        }
+    }
+
+    /// Return `true` if this scalar type is signed.
+    #[must_use]
+    pub const fn is_signed(self) -> bool {
+        matches!(
+            self,
+            Self::I8 | Self::I16Le | Self::I16Be | Self::I32Le | Self::I32Be
+        )
+    }
+
+    /// Read this scalar as a sign-extended (or zero-extended for unsigned) `i64`
+    /// from `bytes` at `offset`, returning `None` if out of bounds.
+    #[must_use]
+    pub fn read_i64(self, bytes: &[u8], offset: u64) -> Option<i64> {
+        let off = usize::try_from(offset).ok()?;
+        let end = off.checked_add(self.byte_len())?;
+        let raw = bytes.get(off..end)?;
+        Some(match self {
+            Self::U8 => i64::from(raw[0]),
+            Self::U16Le => i64::from(u16::from_le_bytes([raw[0], raw[1]])),
+            Self::U16Be => i64::from(u16::from_be_bytes([raw[0], raw[1]])),
+            Self::U32Le => i64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
+            Self::U32Be => i64::from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])),
+            Self::I8 => i64::from(raw[0] as i8),
+            Self::I16Le => i64::from(i16::from_le_bytes([raw[0], raw[1]])),
+            Self::I16Be => i64::from(i16::from_be_bytes([raw[0], raw[1]])),
+            Self::I32Le => i64::from(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
+            Self::I32Be => i64::from(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])),
+        })
+    }
+
+    /// Read the zero-extended raw bit pattern of this scalar from `bytes` at
+    /// `offset`, returning `None` if out of bounds.
+    #[must_use]
+    pub fn read_bits(self, bytes: &[u8], offset: u64) -> Option<u64> {
+        let off = usize::try_from(offset).ok()?;
+        let end = off.checked_add(self.byte_len())?;
+        let raw = bytes.get(off..end)?;
+        Some(match self {
+            Self::U8 | Self::I8 => u64::from(raw[0]),
+            Self::U16Le | Self::I16Le => u64::from(u16::from_le_bytes([raw[0], raw[1]])),
+            Self::U16Be | Self::I16Be => u64::from(u16::from_be_bytes([raw[0], raw[1]])),
+            Self::U32Le | Self::I32Le => {
+                u64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+            }
+            Self::U32Be | Self::I32Be => {
+                u64::from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+            }
+        })
+    }
+}
+
+/// Comparison or bitmask operator used by [`RawScalarPredicate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum ConditionOp {
+    /// Equal (`lhs == value`).
+    Eq,
+    /// Not equal (`lhs != value`).
+    Ne,
+    /// Strictly greater than (`lhs > value`).
+    Gt,
+    /// Greater than or equal (`lhs >= value`).
+    Gte,
+    /// Strictly less than (`lhs < value`).
+    Lt,
+    /// Less than or equal (`lhs <= value`).
+    Lte,
+    /// At least one bit in `mask` (or `value` when `mask` is `None`) is set.
+    BitSet,
+    /// All bits in `mask` (or `value` when `mask` is `None`) are clear.
+    BitClear,
+    /// Masked equality: `(bits & mask) == value` (`mask` defaults to `u64::MAX`).
+    MaskedEq,
+}
+
+/// Predicate that reads a fixed-width integer directly from raw image bytes at
+/// `offset` without requiring a decoded sibling field.
+///
+/// # Example
+///
+/// ```
+/// use formatkit_schema::{ConditionOp, RawScalarPredicate, RawScalarType};
+///
+/// let image = [0x34u8, 0x12, 0x85, 0xFF];
+/// let eq_u16 = RawScalarPredicate::new(0, RawScalarType::U16Le, ConditionOp::Eq, 0x1234);
+/// assert!(eq_u16.evaluate(&image));
+///
+/// let masked = RawScalarPredicate::new(2, RawScalarType::U8, ConditionOp::MaskedEq, 0x05)
+///     .with_mask(0x0F);
+/// assert!(masked.evaluate(&image));
+///
+/// // Out-of-bounds reads evaluate cleanly to `false`.
+/// let oob = RawScalarPredicate::new(10, RawScalarType::U32Le, ConditionOp::Eq, 0);
+/// assert!(!oob.evaluate(&image));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct RawScalarPredicate {
+    /// Byte offset from the start of the backing image/buffer.
+    pub offset: u64,
+    /// Integer width, signedness, and endianness.
+    pub scalar: RawScalarType,
+    /// Comparison or bitmask operator.
+    pub op: ConditionOp,
+    /// Comparison operand (for `BitSet`/`BitClear`, used as the bitmask when `mask` is `None`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub value: i64,
+    /// Optional bitmask applied before testing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mask: Option<u64>,
+}
+
+impl RawScalarPredicate {
+    /// Construct a [`RawScalarPredicate`] with `mask: None`.
+    #[must_use]
+    pub const fn new(offset: u64, scalar: RawScalarType, op: ConditionOp, value: i64) -> Self {
+        Self {
+            offset,
+            scalar,
+            op,
+            value,
+            mask: None,
+        }
+    }
+
+    /// Attach an explicit bitmask to this predicate.
+    #[must_use]
+    pub const fn with_mask(mut self, mask: u64) -> Self {
+        self.mask = Some(mask);
+        self
+    }
+
+    /// Evaluate this predicate against `bytes`, returning `false` if the scalar
+    /// read is out of bounds.
+    #[must_use]
+    pub fn evaluate(&self, bytes: &[u8]) -> bool {
+        let Some(bits) = self.scalar.read_bits(bytes, self.offset) else {
+            return false;
+        };
+        let Some(signed) = self.scalar.read_i64(bytes, self.offset) else {
+            return false;
+        };
+        let lhs = match self.mask {
+            Some(m) => (bits & m) as i64,
+            None => signed,
+        };
+        match self.op {
+            ConditionOp::Eq => lhs == self.value,
+            ConditionOp::Ne => lhs != self.value,
+            ConditionOp::Gt => lhs > self.value,
+            ConditionOp::Gte => lhs >= self.value,
+            ConditionOp::Lt => lhs < self.value,
+            ConditionOp::Lte => lhs <= self.value,
+            ConditionOp::BitSet => {
+                let m = self.mask.unwrap_or(self.value as u64);
+                (bits & m) != 0
+            }
+            ConditionOp::BitClear => {
+                let m = self.mask.unwrap_or(self.value as u64);
+                (bits & m) == 0
+            }
+            ConditionOp::MaskedEq => {
+                let m = self.mask.unwrap_or(u64::MAX);
+                (bits & m) == (self.value as u64)
+            }
+        }
+    }
+
+    /// Evaluate this predicate against `bytes`, returning
+    /// [`formatkit_core::Error::Truncated`] if the raw scalar read is out of bounds.
+    pub fn evaluate_checked(&self, bytes: &[u8]) -> Result<bool, crate::SchemaError> {
+        let needed = self.scalar.byte_len();
+        let off = usize::try_from(self.offset).map_err(|_| {
+            crate::SchemaError::Core(formatkit_core::Error::Truncated {
+                offset: usize::MAX,
+                needed,
+                available: 0,
+            })
+        })?;
+        let end = off.checked_add(needed).ok_or(crate::SchemaError::Core(
+            formatkit_core::Error::Truncated {
+                offset: off,
+                needed,
+                available: bytes.len().saturating_sub(off),
+            },
+        ))?;
+        if end > bytes.len() {
+            return Err(crate::SchemaError::Core(formatkit_core::Error::Truncated {
+                offset: off,
+                needed,
+                available: bytes.len().saturating_sub(off),
+            }));
+        }
+        Ok(self.evaluate(bytes))
+    }
+}
+
+/// Predicate controlling whether a field is active based on sibling field values
+/// and/or raw scalar reads from the backing image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serde",
@@ -1662,8 +1917,64 @@ pub enum FieldCondition {
         /// Expected masked value.
         value: u64,
     },
+    /// Field is active when a raw scalar read from the backing image satisfies the predicate.
+    RawScalar(RawScalarPredicate),
+    /// Field is active when every child condition is satisfied (`AND`).
+    All {
+        /// Child conditions that must all hold.
+        conditions: Vec<FieldCondition>,
+    },
+    /// Field is active when at least one child condition is satisfied (`OR`).
+    Any {
+        /// Child conditions of which at least one must hold.
+        conditions: Vec<FieldCondition>,
+    },
+    /// Field is active when the inner condition is not satisfied (`NOT`).
+    Not {
+        /// Negated child condition.
+        condition: Box<FieldCondition>,
+    },
     /// Always active.
     Always,
+}
+
+impl FieldCondition {
+    /// Construct a [`Self::RawScalar`] condition.
+    #[must_use]
+    pub const fn raw_scalar(predicate: RawScalarPredicate) -> Self {
+        Self::RawScalar(predicate)
+    }
+
+    /// Construct a [`Self::All`] conjunction (`AND`) of child conditions.
+    #[must_use]
+    pub fn all(conditions: Vec<Self>) -> Self {
+        Self::All { conditions }
+    }
+
+    /// Construct a [`Self::Any`] disjunction (`OR`) of child conditions.
+    #[must_use]
+    pub fn any(conditions: Vec<Self>) -> Self {
+        Self::Any { conditions }
+    }
+
+    /// Construct a [`Self::Not`] negation (`NOT`) of a child condition.
+    #[allow(clippy::should_implement_trait)]
+    #[must_use]
+    pub fn not(condition: Self) -> Self {
+        Self::Not {
+            condition: Box::new(condition),
+        }
+    }
+}
+
+impl core::ops::Not for FieldCondition {
+    type Output = Self;
+
+    fn not(self) -> Self::Output {
+        Self::Not {
+            condition: Box::new(self),
+        }
+    }
 }
 
 /// Optional UI, confidence, and display hints for editors.
@@ -1726,4 +2037,271 @@ pub struct SchemaMetadata {
     /// Optional host validator hook name invoked during `decode` and `verify`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub validator_hook: Option<String>,
+}
+
+#[cfg(test)]
+mod raw_predicate_tests {
+    use super::*;
+    use crate::{
+        decode, evaluate_field_condition, evaluate_slot_validity, patch, verify, FieldEdit,
+        InactiveFieldMask, NoopHooks, SchemaError, SlotChecksumRule, SlotState, SlotValiditySpec,
+        Value,
+    };
+
+    #[test]
+    fn raw_scalar_types_and_relational_bitmask_ops() {
+        // Layout:
+        //   0:     U8 / I8 = 0xFE (254u8 / -2i8)
+        //   1..3:  U16Le / I16Le = [0x34, 0x12] -> 0x1234
+        //   3..5:  U16Be / I16Be = [0xFF, 0xF6] -> 0xFFF6u16 / -10i16
+        //   5..9:  U32Le / I32Le = [0x78, 0x56, 0x34, 0x12] -> 0x12345678
+        //   9..13: U32Be / I32Be = [0xFF, 0xFF, 0xFF, 0xFC] -> 0xFFFFFFFCu32 / -4i32
+        let buf = [
+            0xFEu8, 0x34, 0x12, 0xFF, 0xF6, 0x78, 0x56, 0x34, 0x12, 0xFF, 0xFF, 0xFF, 0xFC,
+        ];
+
+        // U8 / I8
+        assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Eq, 0xFE).evaluate(&buf));
+        assert!(RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Eq, -2).evaluate(&buf));
+        assert!(RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Lt, 0).evaluate(&buf));
+        assert!(RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Lte, -2).evaluate(&buf));
+        assert!(!RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Lt, -2).evaluate(&buf));
+        assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Gt, 200).evaluate(&buf));
+        assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Gte, 254).evaluate(&buf));
+        assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Ne, 0).evaluate(&buf));
+
+        // U16Le / I16Le / U16Be / I16Be
+        assert!(
+            RawScalarPredicate::new(1, RawScalarType::U16Le, ConditionOp::Eq, 0x1234)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(1, RawScalarType::I16Le, ConditionOp::Eq, 0x1234)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(3, RawScalarType::U16Be, ConditionOp::Eq, 0xFFF6)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(3, RawScalarType::I16Be, ConditionOp::Eq, -10).evaluate(&buf)
+        );
+
+        // U32Le / I32Le / U32Be / I32Be
+        assert!(
+            RawScalarPredicate::new(5, RawScalarType::U32Le, ConditionOp::Eq, 0x1234_5678)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(5, RawScalarType::I32Le, ConditionOp::Eq, 0x1234_5678)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(9, RawScalarType::U32Be, ConditionOp::Eq, 0xFFFF_FFFC)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(9, RawScalarType::I32Be, ConditionOp::Eq, -4).evaluate(&buf)
+        );
+
+        // BitSet / BitClear / MaskedEq (both with explicit mask and with value-as-mask)
+        assert!(
+            RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::BitSet, 0)
+                .with_mask(0x80)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::BitClear, 0)
+                .with_mask(0x01)
+                .evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::BitSet, 0x80).evaluate(&buf)
+        );
+        assert!(
+            RawScalarPredicate::new(1, RawScalarType::U16Le, ConditionOp::MaskedEq, 0x0234)
+                .with_mask(0x0FFF)
+                .evaluate(&buf)
+        );
+        assert!(
+            !RawScalarPredicate::new(1, RawScalarType::U16Le, ConditionOp::MaskedEq, 0x0235)
+                .with_mask(0x0FFF)
+                .evaluate(&buf)
+        );
+
+        // Out-of-bounds handling
+        let oob = RawScalarPredicate::new(12, RawScalarType::U16Le, ConditionOp::Eq, 0);
+        assert!(!oob.evaluate(&buf));
+        assert!(matches!(
+            oob.evaluate_checked(&buf),
+            Err(SchemaError::Core(formatkit_core::Error::Truncated { .. }))
+        ));
+
+        let huge_off = RawScalarPredicate::new(u64::MAX, RawScalarType::U8, ConditionOp::Eq, 0);
+        assert!(!huge_off.evaluate(&buf));
+        assert!(huge_off.evaluate_checked(&buf).is_err());
+    }
+
+    #[test]
+    fn field_condition_trees_compose_raw_and_sibling_predicates_in_decode_and_patch() {
+        // Image layout (10 bytes):
+        //   0..2: raw header magic/version (U16Le) -- NOT declared as a decoded field!
+        //   2:    raw flags byte -- NOT declared as a decoded field!
+        //   3:    decoded `mode` field (U8)
+        //   4:    conditional `bonus` field (U8), active when:
+        //         All([RawScalar(off=0, U16Le >= 2), Any([RawScalar(off=2, BitSet 0x04), Equals(mode == 9)]), Not(RawScalar(off=2, BitSet 0x80))])
+        //   5:    sum8 checksum over 0..5, guarded by GuardSpec::RawScalar(off=0, U16Le >= 2)
+        let bonus_cond = FieldCondition::all(vec![
+            FieldCondition::raw_scalar(RawScalarPredicate::new(
+                0,
+                RawScalarType::U16Le,
+                ConditionOp::Gte,
+                2,
+            )),
+            FieldCondition::any(vec![
+                FieldCondition::raw_scalar(
+                    RawScalarPredicate::new(2, RawScalarType::U8, ConditionOp::BitSet, 0)
+                        .with_mask(0x04),
+                ),
+                FieldCondition::Equals {
+                    field: "mode".into(),
+                    value: 9,
+                },
+            ]),
+            FieldCondition::not(FieldCondition::raw_scalar(
+                RawScalarPredicate::new(2, RawScalarType::U8, ConditionOp::BitSet, 0)
+                    .with_mask(0x80),
+            )),
+        ]);
+
+        let mut bonus_field = FieldSpec::new("bonus", 4, FieldType::U8);
+        bonus_field.condition = Some(bonus_cond.clone());
+
+        let mut schema = SchemaDoc::new(
+            "test.raw_predicates",
+            Endian::Little,
+            BodySpec::SparseFields {
+                fields: vec![FieldSpec::new("mode", 3, FieldType::U8), bonus_field],
+            },
+        );
+        schema.checksums.push(ChecksumSpec {
+            name: "v2_sum".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 5)],
+            stored_offset: 5,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: Some(GuardSpec::raw_scalar(RawScalarPredicate::new(
+                0,
+                RawScalarType::U16Le,
+                ConditionOp::Gte,
+                2,
+            ))),
+        });
+
+        // Case 1: version = 2, flags = 0x04 (bit 2 set, bit 7 clear), mode = 1, bonus = 77
+        let mut img = [2u8, 0, 0x04, 1, 77, 0];
+        img[5] = img[0..5].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+
+        let doc = decode(&schema, &img, &NoopHooks).unwrap();
+        let obj = doc.value.as_object().unwrap();
+        assert_eq!(obj.get("bonus"), Some(&Value::UInt(77)));
+        assert_eq!(doc.checksum_results.len(), 1);
+        assert!(doc.checksum_results[0].ok);
+
+        // Patch `bonus` -> allowed, and checksum is re-signed.
+        let patched = patch(
+            &schema,
+            &img,
+            &[FieldEdit::new("bonus", Value::UInt(99))],
+            &NoopHooks,
+        )
+        .unwrap();
+        assert_eq!(patched[4], 99);
+        assert!(verify(&schema, &patched, &NoopHooks).ok);
+
+        // Case 2: bit 0x80 set -> Not(...) fails -> `bonus` inactive on decode & rejected on patch.
+        let mut img_blocked = [2u8, 0, 0x84, 1, 77, 0];
+        img_blocked[5] = img_blocked[0..5].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        let doc2 = decode(&schema, &img_blocked, &NoopHooks).unwrap();
+        assert!(!doc2.value.as_object().unwrap().contains_key("bonus"));
+        assert!(patch(
+            &schema,
+            &img_blocked,
+            &[FieldEdit::new("bonus", Value::UInt(12))],
+            &NoopHooks,
+        )
+        .is_err());
+
+        // Case 3: version = 1 -> checksum guard false -> skipped even with bad stored byte 0xFF.
+        let img_v1 = [1u8, 0, 0x04, 9, 77, 0xFF];
+        let doc3 = decode(&schema, &img_v1, &NoopHooks).unwrap();
+        assert!(!doc3.value.as_object().unwrap().contains_key("bonus"));
+        assert!(doc3.checksum_results.is_empty());
+
+        // Direct evaluation helper and InactiveFieldMask::is_active_with_bytes.
+        let mut siblings = BTreeMap::new();
+        siblings.insert("mode".into(), Value::UInt(1));
+        assert!(evaluate_field_condition(&bonus_cond, &siblings, Some(&img)));
+        assert!(!evaluate_field_condition(&bonus_cond, &siblings, None));
+
+        let mask = InactiveFieldMask::new("bonus", ByteRange::new(4, 5)).with_condition(bonus_cond);
+        assert!(mask.is_active_with_bytes(&siblings, &img));
+        assert!(!mask.is_active_with_bytes(&siblings, &img_blocked));
+
+        // SlotValiditySpec guard using GuardSpec::RawScalar.
+        let mut slot_spec = SlotValiditySpec::new("slot0", ByteRange::new(0, 6));
+        slot_spec.guards.push(GuardSpec::raw_scalar(
+            RawScalarPredicate::new(0, RawScalarType::U16Le, ConditionOp::Eq, 2),
+        ));
+        slot_spec.checksum_rule = SlotChecksumRule::AllOf(Vec::new());
+        assert!(matches!(
+            evaluate_slot_validity(&img, &slot_spec, Endian::Little, &NoopHooks).unwrap(),
+            SlotState::Valid { .. }
+        ));
+        assert!(matches!(
+            evaluate_slot_validity(&img_v1, &slot_spec, Endian::Little, &NoopHooks).unwrap(),
+            SlotState::Invalid { .. }
+        ));
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn raw_scalar_predicate_and_condition_tree_serde_roundtrip() {
+        let cond = FieldCondition::all(vec![
+            FieldCondition::raw_scalar(
+                RawScalarPredicate::new(0x10, RawScalarType::U32Be, ConditionOp::MaskedEq, 0x00AA)
+                    .with_mask(0x00FF),
+            ),
+            FieldCondition::any(vec![
+                FieldCondition::not(FieldCondition::raw_scalar(RawScalarPredicate::new(
+                    0x20,
+                    RawScalarType::I16Le,
+                    ConditionOp::Lt,
+                    0,
+                ))),
+                FieldCondition::Equals {
+                    field: "override_flag".into(),
+                    value: 1,
+                },
+            ]),
+        ]);
+
+        let json = serde_json::to_string(&cond).unwrap();
+        let decoded: FieldCondition = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, cond);
+
+        let guard = GuardSpec::raw_scalar(RawScalarPredicate::new(
+            4,
+            RawScalarType::U16Le,
+            ConditionOp::Gte,
+            3,
+        ));
+        let g_json = serde_json::to_string(&guard).unwrap();
+        let g_decoded: GuardSpec = serde_json::from_str(&g_json).unwrap();
+        assert_eq!(g_decoded, guard);
+    }
 }

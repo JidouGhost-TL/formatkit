@@ -1,8 +1,10 @@
 //! Multi-range checksum computation, verification, and re-signing.
 
-use crate::ir::{ChecksumAlgorithm, ChecksumSpec};
+use crate::ir::{ByteRange, ChecksumAlgorithm, ChecksumSpec};
 use crate::prelude::*;
 use crate::{SchemaError, SchemaHooks};
+use alloc::collections::BinaryHeap;
+use core::cmp::Reverse;
 use formatkit_core::{
     Adler32, Crc16, Crc16Params, Crc32, Crc32Params, Crc8, Crc8Params, Endian, Fletcher16,
     Fletcher32, FoldedLe32, OnesComplement16,
@@ -20,6 +22,37 @@ pub struct ChecksumStatus {
     pub expected: Vec<u8>,
     /// Bytes computed over `covered_ranges`.
     pub actual: Vec<u8>,
+}
+
+/// Receipt describing the recomputation and repair of one [`ChecksumSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChecksumRepairReceipt {
+    /// Logical checksum name from [`ChecksumSpec::name`].
+    pub name: String,
+    /// Declaration index of this checksum in the input slice.
+    pub index: usize,
+    /// Byte offset where the checksum was written.
+    pub stored_offset: usize,
+    /// Bytes previously stored at `stored_offset`.
+    pub previous: Vec<u8>,
+    /// Recomputed bytes written to `stored_offset`.
+    pub computed: Vec<u8>,
+    /// Whether the stored bytes changed (`previous != computed`).
+    pub changed: bool,
+}
+
+/// Summary of a dependency-ordered or iterative checksum repair operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChecksumRepairReport {
+    /// Per-checksum repair receipts in execution order.
+    pub receipts: Vec<ChecksumRepairReceipt>,
+    /// Number of passes executed (`0` if no active checksums, `1` for an acyclic
+    /// DAG, or `1..=max_passes` for iterative convergence).
+    pub passes: usize,
+    /// Whether all active checksums converged to a fixed point.
+    pub converged: bool,
 }
 
 /// Return `Ok(true)` when `spec.condition` is absent or satisfied against `bytes`,
@@ -478,22 +511,554 @@ pub fn verify_checksum(
     })
 }
 
-/// Recompute and write all active `checksums` in order into `bytes`.
+fn ranges_overlap(a: ByteRange, b: ByteRange) -> bool {
+    a.start < a.end && b.start < b.end && a.start < b.end && b.start < a.end
+}
+
+fn stored_range(spec: &ChecksumSpec) -> Result<ByteRange, SchemaError> {
+    let end = spec
+        .stored_offset
+        .checked_add(spec.stored_width)
+        .ok_or_else(|| {
+            SchemaError::InvalidSchema(format!("checksum `{}` stored_offset overflow", spec.name))
+        })?;
+    Ok(ByteRange::new(spec.stored_offset, end))
+}
+
+/// Topologically order `checksums` so inner checksums are always computed and
+/// written before any outer checksum whose `covered_ranges` overlap their stored
+/// target range.
+///
+/// Dependencies are inferred automatically: if checksum `A`'s `covered_ranges`
+/// overlap checksum `B`'s `[stored_offset, stored_offset + stored_width)` (for
+/// `A != B`), then `B` must execute before `A`. Self-overlap is excluded because
+/// it is handled by [`ChecksumSpec::zero_stored_field`].
+///
+/// Uses Kahn's algorithm with deterministic tie-breaking by declaration index.
+/// Returns [`SchemaError::ChecksumCycle`] if two or more checksums form a cycle.
+///
+/// # Example
+///
+/// ```
+/// use formatkit_schema::{
+///     order_checksums_dag, ByteRange, ChecksumAlgorithm, ChecksumSpec,
+/// };
+///
+/// // Declared outer-first, inner-second:
+/// let outer = ChecksumSpec {
+///     name: "outer".into(),
+///     algorithm: ChecksumAlgorithm::Sum16,
+///     covered_ranges: vec![ByteRange::new(0, 6)], // covers inner's stored bytes at 4..6
+///     stored_offset: 6,
+///     stored_width: 2,
+///     endian: None,
+///     zero_stored_field: false,
+///     seed: None,
+///     xor_out: None,
+///     condition: None,
+/// };
+/// let inner = ChecksumSpec {
+///     name: "inner".into(),
+///     algorithm: ChecksumAlgorithm::Sum16,
+///     covered_ranges: vec![ByteRange::new(0, 4)],
+///     stored_offset: 4,
+///     stored_width: 2,
+///     endian: None,
+///     zero_stored_field: false,
+///     seed: None,
+///     xor_out: None,
+///     condition: None,
+/// };
+///
+/// // Inner (index 1) is ordered before outer (index 0).
+/// assert_eq!(order_checksums_dag(&[outer, inner]).unwrap(), vec![1, 0]);
+/// ```
+pub fn order_checksums_dag(checksums: &[ChecksumSpec]) -> Result<Vec<usize>, SchemaError> {
+    let n = checksums.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut targets = Vec::with_capacity(n);
+    for spec in checksums {
+        targets.push(stored_range(spec)?);
+    }
+
+    // Edge `j -> i` means checksum `j` writes into `i`'s covered range, so `j` must run before `i`.
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+
+    for (i, spec_i) in checksums.iter().enumerate() {
+        for (j, &target_j) in targets.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if spec_i
+                .covered_ranges
+                .iter()
+                .any(|&cov| ranges_overlap(cov, target_j))
+            {
+                dependents[j].push(i);
+                in_degree[i] += 1;
+            }
+        }
+    }
+
+    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(idx));
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(u)) = ready.pop() {
+        order.push(u);
+        for &v in &dependents[u] {
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+
+    if order.len() < n {
+        let names = checksums
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| in_degree[idx] > 0)
+            .map(|(_, spec)| spec.name.clone())
+            .collect();
+        return Err(SchemaError::ChecksumCycle { names });
+    }
+
+    Ok(order)
+}
+
+/// Recompute and write all active `checksums` into `bytes` in dependency DAG
+/// order, returning a [`ChecksumRepairReport`] with per-checksum receipts in
+/// execution order.
+///
+/// Checksums whose [`ChecksumSpec::condition`] does not hold are skipped before
+/// building the dependency DAG (so mutually exclusive conditional checksums do
+/// not create false cycles). Returns [`SchemaError::ChecksumCycle`] if active
+/// checksums form a cycle.
+pub fn repair_checksums_ordered(
+    checksums: &[ChecksumSpec],
+    bytes: &mut [u8],
+    default_endian: Endian,
+    hooks: &dyn SchemaHooks,
+) -> Result<ChecksumRepairReport, SchemaError> {
+    let mut active_indices = Vec::new();
+    let mut active_specs = Vec::new();
+    for (idx, spec) in checksums.iter().enumerate() {
+        if checksum_condition_holds(spec, bytes, default_endian)? {
+            active_indices.push(idx);
+            active_specs.push(spec.clone());
+        }
+    }
+
+    if active_specs.is_empty() {
+        return Ok(ChecksumRepairReport {
+            receipts: Vec::new(),
+            passes: 0,
+            converged: true,
+        });
+    }
+
+    let dag_order = order_checksums_dag(&active_specs)?;
+    let mut receipts = Vec::with_capacity(dag_order.len());
+    for local_idx in dag_order {
+        let orig_idx = active_indices[local_idx];
+        let spec = &checksums[orig_idx];
+        let computed = compute_checksum(spec, bytes, default_endian, hooks)?;
+        let stored_end = spec.stored_offset + spec.stored_width;
+        let previous = bytes[spec.stored_offset..stored_end].to_vec();
+        let changed = previous != computed;
+        if changed {
+            bytes[spec.stored_offset..stored_end].copy_from_slice(&computed);
+        }
+        receipts.push(ChecksumRepairReceipt {
+            name: spec.name.clone(),
+            index: orig_idx,
+            stored_offset: spec.stored_offset,
+            previous,
+            computed,
+            changed,
+        });
+    }
+
+    Ok(ChecksumRepairReport {
+        receipts,
+        passes: 1,
+        converged: true,
+    })
+}
+
+/// Recompute and write all active `checksums` into `bytes` using bounded
+/// iterative convergence up to `max_passes`.
+///
+/// When the active checksums form an acyclic dependency DAG, this executes in
+/// topological order and converges in a single pass (`passes == 1`,
+/// `converged == true`). When a cycle is present, it executes in declaration
+/// order for up to `max_passes` passes until a pass produces zero changes (or
+/// `max_passes` is reached, returning `converged == false`).
+pub fn repair_checksums_converge(
+    checksums: &[ChecksumSpec],
+    bytes: &mut [u8],
+    default_endian: Endian,
+    hooks: &dyn SchemaHooks,
+    max_passes: usize,
+) -> Result<ChecksumRepairReport, SchemaError> {
+    if max_passes == 0 {
+        return Err(SchemaError::InvalidSchema(
+            "repair_checksums_converge max_passes must be >= 1".into(),
+        ));
+    }
+
+    let mut active_indices = Vec::new();
+    let mut active_specs = Vec::new();
+    for (idx, spec) in checksums.iter().enumerate() {
+        if checksum_condition_holds(spec, bytes, default_endian)? {
+            active_indices.push(idx);
+            active_specs.push(spec.clone());
+        }
+    }
+
+    if active_specs.is_empty() {
+        return Ok(ChecksumRepairReport {
+            receipts: Vec::new(),
+            passes: 0,
+            converged: true,
+        });
+    }
+
+    let (exec_order, is_acyclic) = match order_checksums_dag(&active_specs) {
+        Ok(order) => (order, true),
+        Err(SchemaError::ChecksumCycle { .. }) => ((0..active_specs.len()).collect(), false),
+        Err(err) => return Err(err),
+    };
+
+    let mut receipts: Vec<ChecksumRepairReceipt> = Vec::with_capacity(exec_order.len());
+    let mut passes = 0usize;
+    let mut converged = false;
+
+    for pass in 0..max_passes {
+        passes = pass + 1;
+        let mut any_changed = false;
+        for (pos, &local_idx) in exec_order.iter().enumerate() {
+            let orig_idx = active_indices[local_idx];
+            let spec = &checksums[orig_idx];
+            let computed = compute_checksum(spec, bytes, default_endian, hooks)?;
+            let stored_end = spec.stored_offset + spec.stored_width;
+            let current = &bytes[spec.stored_offset..stored_end];
+            let step_changed = current != computed.as_slice();
+            if pass == 0 {
+                let previous = current.to_vec();
+                if step_changed {
+                    bytes[spec.stored_offset..stored_end].copy_from_slice(&computed);
+                }
+                receipts.push(ChecksumRepairReceipt {
+                    name: spec.name.clone(),
+                    index: orig_idx,
+                    stored_offset: spec.stored_offset,
+                    previous,
+                    computed,
+                    changed: step_changed,
+                });
+            } else {
+                if step_changed {
+                    bytes[spec.stored_offset..stored_end].copy_from_slice(&computed);
+                }
+                let receipt = &mut receipts[pos];
+                receipt.changed = receipt.previous != computed;
+                receipt.computed = computed;
+            }
+            if step_changed {
+                any_changed = true;
+            }
+        }
+        if is_acyclic || !any_changed {
+            converged = true;
+            break;
+        }
+    }
+
+    Ok(ChecksumRepairReport {
+        receipts,
+        passes,
+        converged,
+    })
+}
+
+/// Recompute and write all active `checksums` in dependency DAG order into `bytes`.
 ///
 /// Checksums whose [`ChecksumSpec::condition`] does not hold are skipped.
+/// Returns [`SchemaError::ChecksumCycle`] if active checksums form a cycle.
 pub fn resign_checksums(
     checksums: &[ChecksumSpec],
     bytes: &mut [u8],
     default_endian: Endian,
     hooks: &dyn SchemaHooks,
 ) -> Result<(), SchemaError> {
-    for spec in checksums {
-        if !checksum_condition_holds(spec, bytes, default_endian)? {
-            continue;
+    repair_checksums_ordered(checksums, bytes, default_endian, hooks).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        decode, patch, verify, BodySpec, FieldEdit, FieldSpec, FieldType, GuardSpec, NoopHooks,
+        SchemaDoc, Value,
+    };
+
+    fn make_sum16(name: &str, covered: Vec<ByteRange>, stored_offset: usize) -> ChecksumSpec {
+        ChecksumSpec {
+            name: name.into(),
+            algorithm: ChecksumAlgorithm::Sum16,
+            covered_ranges: covered,
+            stored_offset,
+            stored_width: 2,
+            endian: Some(Endian::Little),
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: None,
         }
-        let computed = compute_checksum(spec, bytes, default_endian, hooks)?;
-        bytes[spec.stored_offset..spec.stored_offset + spec.stored_width]
-            .copy_from_slice(&computed);
     }
-    Ok(())
+
+    #[test]
+    fn reverse_declared_nested_checksums_converge_in_one_pass() {
+        // Buffer layout (18 bytes):
+        //   0..8:   inner payload
+        //   8..10:  inner sum16(0..8)
+        //   10..16: outer extra payload
+        //   16..18: outer sum16(0..16) -- covers inner's stored checksum at 8..10!
+        let mut buf = [0u8; 18];
+        buf[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        buf[10..16].copy_from_slice(&[10, 20, 30, 40, 50, 60]);
+
+        // Declared in REVERSE order (outer first, inner second).
+        let outer = make_sum16("outer", vec![ByteRange::new(0, 16)], 16);
+        let inner = make_sum16("inner", vec![ByteRange::new(0, 8)], 8);
+        let specs = [outer.clone(), inner.clone()];
+
+        assert_eq!(order_checksums_dag(&specs).unwrap(), vec![1, 0]);
+
+        let report =
+            repair_checksums_ordered(&specs, &mut buf, Endian::Little, &NoopHooks).unwrap();
+        assert_eq!(report.passes, 1);
+        assert!(report.converged);
+        assert_eq!(report.receipts.len(), 2);
+        assert_eq!(report.receipts[0].name, "inner");
+        assert_eq!(report.receipts[0].index, 1);
+        assert_eq!(report.receipts[0].stored_offset, 8);
+        assert!(report.receipts[0].changed);
+        assert_eq!(report.receipts[1].name, "outer");
+        assert_eq!(report.receipts[1].index, 0);
+        assert_eq!(report.receipts[1].stored_offset, 16);
+        assert!(report.receipts[1].changed);
+
+        // Both checksums now verify cleanly.
+        assert!(
+            verify_checksum(&inner, &buf, Endian::Little, &NoopHooks)
+                .unwrap()
+                .ok
+        );
+        assert!(
+            verify_checksum(&outer, &buf, Endian::Little, &NoopHooks)
+                .unwrap()
+                .ok
+        );
+
+        // Also test through `patch()` + `decode()` + `verify()`.
+        let mut schema = SchemaDoc::new(
+            "test.nested_checksums",
+            Endian::Little,
+            BodySpec::SparseFields {
+                fields: vec![FieldSpec::new("val", 0, FieldType::U8)],
+            },
+        );
+        schema.checksums = specs.to_vec();
+
+        let patched = patch(
+            &schema,
+            &buf,
+            &[FieldEdit::new("val", Value::UInt(0x7F))],
+            &NoopHooks,
+        )
+        .unwrap();
+        let doc = decode(&schema, &patched, &NoopHooks).unwrap();
+        assert_eq!(
+            doc.value.as_object().unwrap().get("val"),
+            Some(&Value::UInt(0x7F))
+        );
+        assert!(doc.checksum_results.iter().all(|c| c.ok));
+        assert!(verify(&schema, &patched, &NoopHooks).ok);
+    }
+
+    #[test]
+    fn self_overlap_zero_stored_field_does_not_cause_cycle() {
+        let mut buf = [1u8; 12];
+        let mut outer = make_sum16("outer", vec![ByteRange::new(0, 12)], 10);
+        outer.zero_stored_field = true;
+        let inner = make_sum16("inner", vec![ByteRange::new(0, 4)], 4);
+
+        let specs = [outer.clone(), inner.clone()];
+        assert_eq!(order_checksums_dag(&specs).unwrap(), vec![1, 0]);
+
+        let report =
+            repair_checksums_ordered(&specs, &mut buf, Endian::Little, &NoopHooks).unwrap();
+        assert_eq!(report.passes, 1);
+        assert!(report.converged);
+        assert!(
+            verify_checksum(&inner, &buf, Endian::Little, &NoopHooks)
+                .unwrap()
+                .ok
+        );
+        assert!(
+            verify_checksum(&outer, &buf, Endian::Little, &NoopHooks)
+                .unwrap()
+                .ok
+        );
+    }
+
+    #[test]
+    fn diamond_dag_orders_deterministically_and_repairs_in_one_pass() {
+        // Layout (24 bytes):
+        //   0..4:   leaf payload
+        //   4..6:   leaf checksum (covers 0..4)
+        //   6..10:  left payload + leaf checksum (covers 4..10) -> stored at 10..12
+        //   12..16: right payload + leaf checksum (covers 4..6, 12..16) -> stored at 16..18
+        //   18..24: outer covers 10..12 and 16..18 -> stored at 20..22
+        let mut buf = [0u8; 24];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+
+        let outer = make_sum16(
+            "outer",
+            vec![ByteRange::new(10, 12), ByteRange::new(16, 18)],
+            20,
+        );
+        let left = make_sum16("left", vec![ByteRange::new(4, 10)], 10);
+        let right = make_sum16(
+            "right",
+            vec![ByteRange::new(4, 6), ByteRange::new(12, 16)],
+            16,
+        );
+        let leaf = make_sum16("leaf", vec![ByteRange::new(0, 4)], 4);
+
+        // Declared: [outer(0), left(1), right(2), leaf(3)]
+        let specs = [outer, left, right, leaf];
+        // Tie-break between left(1) and right(2) picks declaration order: 1 then 2.
+        assert_eq!(order_checksums_dag(&specs).unwrap(), vec![3, 1, 2, 0]);
+
+        let report =
+            repair_checksums_ordered(&specs, &mut buf, Endian::Little, &NoopHooks).unwrap();
+        assert_eq!(report.passes, 1);
+        assert!(report.converged);
+        let exec_names: Vec<&str> = report.receipts.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(exec_names, vec!["leaf", "left", "right", "outer"]);
+
+        for spec in &specs {
+            assert!(
+                verify_checksum(spec, &buf, Endian::Little, &NoopHooks)
+                    .unwrap()
+                    .ok
+            );
+        }
+    }
+
+    #[test]
+    fn cycle_detection_returns_structured_error_and_converge_bounds_passes() {
+        // a covers b's stored field (6..8), b covers a's stored field (2..4).
+        let a = make_sum16("alpha", vec![ByteRange::new(4, 8)], 2);
+        let b = make_sum16("beta", vec![ByteRange::new(0, 4)], 6);
+        let specs = [a.clone(), b.clone()];
+
+        let err = order_checksums_dag(&specs).unwrap_err();
+        assert_eq!(
+            err,
+            SchemaError::ChecksumCycle {
+                names: vec!["alpha".into(), "beta".into()],
+            }
+        );
+
+        let mut buf = [0x11u8; 8];
+        let err2 =
+            repair_checksums_ordered(&specs, &mut buf, Endian::Little, &NoopHooks).unwrap_err();
+        assert_eq!(err2, err);
+
+        // Bounded iterative convergence rejects max_passes == 0.
+        assert!(matches!(
+            repair_checksums_converge(&specs, &mut buf, Endian::Little, &NoopHooks, 0),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+
+        // On a non-converging cycle (with nonzero seeds/data that keep oscillating),
+        // repair_checksums_converge stops cleanly at max_passes.
+        let mut osc_a = a;
+        osc_a.seed = Some(1);
+        let mut osc_b = b;
+        osc_b.seed = Some(1);
+        let report = repair_checksums_converge(
+            &[osc_a, osc_b],
+            &mut buf,
+            Endian::Little,
+            &NoopHooks,
+            4,
+        )
+        .unwrap();
+        assert_eq!(report.passes, 4);
+        assert!(!report.converged);
+    }
+
+    #[test]
+    fn mutually_exclusive_conditional_checksums_do_not_form_false_cycle() {
+        let mut a = make_sum16("v1", vec![ByteRange::new(4, 8)], 2);
+        a.condition = Some(GuardSpec::Magic {
+            offset: 0,
+            bytes: vec![1],
+        });
+        let mut b = make_sum16("v2", vec![ByteRange::new(0, 4)], 6);
+        b.condition = Some(GuardSpec::Magic {
+            offset: 0,
+            bytes: vec![2],
+        });
+
+        let mut buf = [1u8, 0, 0, 0, 5, 6, 7, 8];
+        let report =
+            repair_checksums_ordered(&[a.clone(), b], &mut buf, Endian::Little, &NoopHooks)
+                .unwrap();
+        assert_eq!(report.passes, 1);
+        assert!(report.converged);
+        assert_eq!(report.receipts.len(), 1);
+        assert_eq!(report.receipts[0].name, "v1");
+        assert!(
+            verify_checksum(&a, &buf, Endian::Little, &NoopHooks)
+                .unwrap()
+                .ok
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn checksum_repair_report_serde_roundtrip() {
+        let report = ChecksumRepairReport {
+            receipts: vec![ChecksumRepairReceipt {
+                name: "inner".into(),
+                index: 1,
+                stored_offset: 8,
+                previous: vec![0, 0],
+                computed: vec![0x24, 0x00],
+                changed: true,
+            }],
+            passes: 1,
+            converged: true,
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let decoded: ChecksumRepairReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, report);
+    }
 }

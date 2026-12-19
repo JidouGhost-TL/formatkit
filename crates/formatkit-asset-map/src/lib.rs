@@ -16,6 +16,18 @@
 
 extern crate alloc;
 
+pub mod batch;
+pub mod collision;
+
+pub use batch::{
+    BatchReplacePolicy, BatchValidationError, PlacementPolicy, ReplaceBatchEntry, ReplaceBatchV1,
+    REPLACE_BATCH_SCHEMA_V1,
+};
+pub use collision::{
+    analyze_write_plan, check_write_collisions, plan_non_overlapping_writes, CollisionError,
+    CollisionPlan, OverlapPolicy, WriteCollision, WriteKind, WriteRegion,
+};
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;

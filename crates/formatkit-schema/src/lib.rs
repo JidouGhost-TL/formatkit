@@ -53,8 +53,11 @@ pub mod value;
 /// Structured schema verification reports.
 pub mod verify;
 
-pub use checksum::{compute_checksum, resign_checksums, verify_checksum, ChecksumStatus};
-pub use decode::{decode, DecodedDoc};
+pub use checksum::{
+    compute_checksum, order_checksums_dag, repair_checksums_converge, repair_checksums_ordered,
+    resign_checksums, verify_checksum, ChecksumRepairReceipt, ChecksumRepairReport, ChecksumStatus,
+};
+pub use decode::{decode, evaluate_field_condition, DecodedDoc};
 pub use ir::*;
 pub use patch::{patch, FieldEdit};
 pub use slot_validity::{
@@ -101,6 +104,12 @@ pub enum SchemaError {
         expected: Vec<u8>,
         /// Bytes computed from the covered ranges.
         actual: Vec<u8>,
+    },
+    /// Two or more checksums form a cyclic dependency that cannot be topologically ordered.
+    #[error("checksum dependency cycle involving: {}", names.join(", "))]
+    ChecksumCycle {
+        /// Names of checksums participating in or blocked by the cycle.
+        names: Vec<String>,
     },
     /// A named host hook or provider was required but not supplied.
     #[error("missing {kind} hook `{name}`")]

@@ -59,6 +59,10 @@ pub mod offset_graph;
 pub mod ranges;
 /// Fixed-stride record views with checked bounds.
 pub mod records;
+/// String-pool offset relocation and alias-preserving pointer-target rewrites.
+pub mod relocate;
+/// Exact stored-slot archive reconstruction planner.
+pub mod slot_repack;
 /// Shared declarative field, offset-base, pack-policy, and error types for layout specs.
 pub mod spec;
 /// Offset tables, boundary tables, size arrays, SoA tables, and aligned-size chains.
@@ -101,6 +105,15 @@ pub use ranges::{
     checked_align_up_u64, child_run, nondecreasing_successor_ranges, strict_successor_ranges,
 };
 pub use records::{FixedRecords, RuntimeFixedRecords};
+pub use relocate::{
+    plan_pointer_rewrites, plan_string_pool_relocation, PointerRef, PointerRewriteConfig,
+    PointerRewritePlan, PointerTarget, PointerUpdate, RelocatedEntry, RelocatedPool, SlotOverride,
+    StringPoolEntry, StringPoolRelocator, StringPoolUpdate,
+};
+pub use slot_repack::{
+    plan_slot_repack, PlannedSlot, SlotPlacementPolicy, SlotRepackConfig, SlotRepackPlan,
+    SlotUpdate, StoredSlot,
+};
 pub use spec::{
     decode_packed_bcd, encode_packed_bcd, FixedPointSpec, IntFieldSpec, IntWidth, LayoutError,
     OffsetBase, PackPolicy,

@@ -1185,9 +1185,9 @@
     {
       "crate": "formatkit-schema",
       "module": "checksum",
-      "path": "formatkit_schema::checksum::{compute_checksum, verify_checksum, resign_checksums, ChecksumStatus}",
-      "summary": "Multi-range checksum, pluggable hook checksum, and digest evaluator supporting conditional guards, zero_stored_field, seed/xor_out overrides, and ordered re-signing.",
-      "domain_aliases": ["multi-range checksum", "save checksum", "re-sign checksums", "zero stored field"],
+      "path": "formatkit_schema::checksum::{compute_checksum, verify_checksum, resign_checksums, order_checksums_dag, repair_checksums_ordered, repair_checksums_converge, ChecksumStatus, ChecksumRepairReceipt, ChecksumRepairReport}",
+      "summary": "Multi-range checksum, pluggable hook checksum, and digest evaluator supporting conditional/raw-scalar guards, zero_stored_field, seed/xor_out overrides, topological DAG ordering, bounded fixed-point convergence, and execution-ordered repair receipts.",
+      "domain_aliases": ["multi-range checksum", "save checksum", "re-sign checksums", "zero stored field", "checksum DAG", "nested checksums", "checksum repair receipt"],
       "use_when": "Verifying or re-signing declarative ChecksumSpec entries over multiple byte ranges.",
       "avoid_when": "Computing a single raw checksum primitive directly (use formatkit_core::checksum).",
       "feature_gate": "formatkit/schema"
@@ -1211,6 +1211,46 @@
       "use_when": "Reading, validating, or writing declarative formatkit.asset-map.v1 documents with carrier fingerprints, free-space regions, references, and schema/companion mappings.",
       "avoid_when": "Describing binary field layouts inside a single asset blob (use formatkit-schema).",
       "feature_gate": "formatkit/asset-map; optional formatkit-asset-map/serde and formatkit-asset-map/json"
+    },
+    {
+      "crate": "formatkit-asset-map",
+      "module": "collision",
+      "path": "formatkit_asset_map::collision::{analyze_write_plan, check_write_collisions, plan_non_overlapping_writes, WriteRegion, WriteKind, OverlapPolicy, WriteCollision, CollisionPlan, CollisionError}",
+      "summary": "O(n log n) sweep-line byte-range write collision analyzer and planner for combining code mods, asset replacements, table patches, and header patches against an optional image length.",
+      "domain_aliases": ["write collision", "code mod conflict", "patch overlap", "byte range planner"],
+      "use_when": "Validating that multiple independent byte-range writes (code mods, asset replacements, table patches) do not conflict before applying them to an image.",
+      "avoid_when": "Relocating or packing variable-size slots (use formatkit_layout::slot_repack).",
+      "feature_gate": "formatkit/asset-map; optional formatkit-asset-map/serde"
+    },
+    {
+      "crate": "formatkit-asset-map",
+      "module": "batch",
+      "path": "formatkit_asset_map::batch::{REPLACE_BATCH_SCHEMA_V1, ReplaceBatchV1, ReplaceBatchEntry, BatchReplacePolicy, PlacementPolicy, BatchValidationError}",
+      "summary": "Canonical formatkit.replace_batch.v1 declarative batch replacement manifest schema, validator, WriteRegion projector, and optional JSON serialization.",
+      "domain_aliases": ["replace batch", "formatkit.replace_batch.v1", "asset batch manifest"],
+      "use_when": "Exchanging and validating multi-entry asset replacement manifests across build tools and CLI workflows.",
+      "avoid_when": "Describing full carrier inventory maps (use FormatkitAssetMapV1).",
+      "feature_gate": "formatkit/asset-map; optional formatkit-asset-map/serde and formatkit-asset-map/json"
+    },
+    {
+      "crate": "formatkit-layout",
+      "module": "slot_repack",
+      "path": "formatkit_layout::slot_repack::{plan_slot_repack, StoredSlot, SlotUpdate, SlotPlacementPolicy, SlotRepackConfig, PlannedSlot, SlotRepackPlan}",
+      "summary": "Deterministic stored-slot archive reconstruction planner that preserves untouched/in-place offsets, pinned slots, alignment, and slack while relocating grown entries into freed gaps or aligned tails.",
+      "domain_aliases": ["slot repack", "archive reconstruction", "in-place archive repack", "stored slot planner"],
+      "use_when": "Planning archive repacks where untouched entries should keep their exact stored offsets/slack and only grown entries relocate.",
+      "avoid_when": "Rebuilding a fresh contiguous archive from scratch with no offset preservation (use pack_fixed_record_table).",
+      "feature_gate": "none"
+    },
+    {
+      "crate": "formatkit-layout",
+      "module": "relocate",
+      "path": "formatkit_layout::relocate::{StringPoolRelocator, StringPoolEntry, StringPoolUpdate, RelocatedEntry, RelocatedPool, plan_string_pool_relocation, PointerRef, PointerTarget, SlotOverride, PointerRewriteConfig, PointerUpdate, PointerRewritePlan, plan_pointer_rewrites}",
+      "summary": "Deterministic byte string-pool relocator (with optional deduplication and alignment) and alias-preserving pointer-target rewrite planner supporting per-slot alias splitting.",
+      "domain_aliases": ["string pool relocation", "strtab rebuild", "alias-preserving pointer rewrite", "pointer table relocation"],
+      "use_when": "Rebuilding relocated string pools or message/data pools referenced by pointer tables where shared (aliased) targets must remain shared unless explicitly split.",
+      "avoid_when": "Simply compacting an unreferenced list of NUL strings without pointer remapping (use formatkit_layout::text::StringPool).",
+      "feature_gate": "none"
     }
   ]
 }

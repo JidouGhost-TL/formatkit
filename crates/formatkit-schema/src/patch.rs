@@ -1,6 +1,6 @@
 //! Validated in-place and canvas-relayout patching with byte conservation checks.
 
-use crate::checksum::{checksum_condition_holds, resign_checksums};
+use crate::checksum::repair_checksums_ordered;
 use crate::decode::{
     active_record_count, apply_transforms_forward, apply_transforms_reverse, charge_decoded_budget,
     check_depth, check_field_constraints, check_guards, check_lut_invariants, checked_add,
@@ -104,8 +104,56 @@ fn eval_live_condition(
     let Some(cond) = condition else {
         return Ok(true);
     };
+    check_depth(depth)?;
     let sib_name = match cond {
         FieldCondition::Always => return Ok(true),
+        FieldCondition::RawScalar(pred) => return Ok(pred.evaluate(buf)),
+        FieldCondition::All { conditions } => {
+            for child in conditions {
+                if !eval_live_condition(
+                    Some(child),
+                    fields,
+                    extra_siblings,
+                    buf,
+                    base_offset,
+                    default_endian,
+                    hooks,
+                    depth + 1,
+                )? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        FieldCondition::Any { conditions } => {
+            for child in conditions {
+                if eval_live_condition(
+                    Some(child),
+                    fields,
+                    extra_siblings,
+                    buf,
+                    base_offset,
+                    default_endian,
+                    hooks,
+                    depth + 1,
+                )? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        FieldCondition::Not { condition } => {
+            return Ok(!eval_live_condition(
+                Some(condition),
+                fields,
+                extra_siblings,
+                buf,
+                base_offset,
+                default_endian,
+                hooks,
+                depth + 1,
+            )?);
+        }
         FieldCondition::Equals { field, .. }
         | FieldCondition::NotEquals { field, .. }
         | FieldCondition::BitSet { field, .. }
@@ -114,7 +162,6 @@ fn eval_live_condition(
         | FieldCondition::GreaterThan { field, .. }
         | FieldCondition::MaskedEquals { field, .. } => field.as_str(),
     };
-    check_depth(depth)?;
     let Some(sib_spec) = fields
         .iter()
         .chain(extra_siblings.iter())
@@ -171,6 +218,10 @@ fn eval_live_condition(
         FieldCondition::MaskedEquals { mask, value, .. } => {
             live_val.as_u64().is_some_and(|v| (v & *mask) == *value)
         }
+        FieldCondition::RawScalar(_)
+        | FieldCondition::All { .. }
+        | FieldCondition::Any { .. }
+        | FieldCondition::Not { .. } => unreachable!("handled above"),
     };
     Ok(ok)
 }
@@ -1981,17 +2032,11 @@ pub fn patch(
         }
     }
 
-    // Re-sign active checksums in declared order (skipping those whose condition does not hold).
-    for spec in &schema.checksums {
-        if !checksum_condition_holds(spec, &working, schema.endian)? {
-            continue;
-        }
-        resign_checksums(
-            core::slice::from_ref(spec),
-            &mut working,
-            schema.endian,
-            hooks,
-        )?;
+    // Re-sign active checksums in dependency DAG order (skipping those whose condition does not hold).
+    let repair_report =
+        repair_checksums_ordered(&schema.checksums, &mut working, schema.endian, hooks)?;
+    for receipt in &repair_report.receipts {
+        let spec = &schema.checksums[receipt.index];
         let end = checked_add(spec.stored_offset, spec.stored_width, "checksum stored end")?;
         authorized.push((spec.stored_offset, end));
     }

@@ -11,10 +11,11 @@ keywords = ["audio", "wav", "adpcm", "midi", "soundfont"]
 categories = ["multimedia::audio", "encoding", "parsing"]
 
 [features]
-default = ["std", "wav", "ima-adpcm", "smf", "sf2"]
+default = ["std", "wav", "ima-adpcm", "ms-adpcm", "smf", "sf2"]
 std = ["formatkit-core/std"]
 wav = []
 ima-adpcm = []
+ms-adpcm = []
 smf = []
 sf2 = []
 

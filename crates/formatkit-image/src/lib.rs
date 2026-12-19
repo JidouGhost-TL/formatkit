@@ -33,13 +33,13 @@ pub use dds::{
     DdsPatchLevel, DdsRect, DDS_ENCODER_ID,
 };
 
-/// Pure `no_std + alloc` GIF87a/89a decoder and GIF89a LZW encoder.
+/// Pure `no_std + alloc` GIF87a/89a decoder, raw GIF-LZW decoder, and GIF89a LZW encoder.
 #[cfg(feature = "gif")]
 pub mod gif;
 #[cfg(feature = "gif")]
 pub use gif::{
-    decode_gif, decode_gif_first_frame_rgba, encode_gif, GifDisposal, GifEncodeFrame, GifFrame,
-    GifImage, GifVersion,
+    decode_gif, decode_gif_first_frame_rgba, decode_gif_lzw_raw, encode_gif, GifDisposal,
+    GifEncodeFrame, GifFrame, GifImage, GifLzwConfig, GifVersion,
 };
 
 /// PCX image decoding and indexed/RGBA encoding.

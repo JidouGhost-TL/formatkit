@@ -7,6 +7,7 @@
 
 pub mod charmap;
 pub mod string_bank;
+pub mod wrap;
 
 pub use charmap::{
     format_hex_bytes, parse_hex_bytes, parse_hex_bytes_with_options, Charmap, CharmapControl,
@@ -17,8 +18,9 @@ pub use string_bank::{
     pack_aligned_string_bank, parse_aligned_string_bank, splice_terminated_records,
     split_terminated_records, AlignedStringBankSpec, SplicedRecordSpan, SplicedStringBank,
     StringBankEncoding, StringBankEntry, StringBankLayout, StringBankResult, StringBankTermination,
-    StringRecordPad, StringRecordPatch, StringSpliceMode, TerminatedRecord,
+    StringPool, StringRecordPad, StringRecordPatch, StringSpliceMode, TerminatedRecord,
 };
+pub use wrap::{wrap_text_to_width, GlyphAdvance, WrapOptions};
 
 use formatkit_core::{
     bytes_at, bytes_at_mut, fixed_field, nul_terminated, write_nul_or_full, write_nul_padded,

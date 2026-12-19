@@ -208,9 +208,12 @@ pub use checksum::{
     OnesComplement16,
 };
 
-/// Scanner for contiguous aligned 32-bit pointer tables.
+/// Scanner for contiguous and sparse aligned 32-bit pointer tables.
 pub mod pointer_table;
-pub use pointer_table::{scan_u32_pointer_tables, PointerTable};
+pub use pointer_table::{
+    scan_u32_pointer_tables, scan_u32_pointer_tables_with_options, PointerTable,
+    SparsePointerTableOptions,
+};
 
 /// Uniform padding classification and trailing-padding detection.
 pub mod padding;

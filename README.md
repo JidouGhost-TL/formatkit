@@ -44,18 +44,18 @@ packages can also be consumed directly without the umbrella.
 | Package | Responsibility |
 | --- | --- |
 | `formatkit` | Umbrella re-export crate (`default = ["std"]`; optional `shift-jis`, `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `lzma`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json`, `corpus` features) |
-| `formatkit-core` | Checked bytes/bits, sources, budgets, errors, images, PCM audio buffers, `checksum`, `bcd`, `math` (including `shannon_entropy`), `topology`, `pointer_table`, `padding`, and optional Shift-JIS text |
-| `formatkit-layout` | Configured fields, records, declarative `spec` (`IntFieldSpec`, `OffsetBase`, `PackPolicy`), `tables`, `chunks`, `marker_scan`, `iff`, `charmap`, `string_bank` (`split_terminated_records`/`splice_terminated_records`), ranges, resident edits, symmetric `pack_*` writers, and `offset_graph` exact rewrites |
-| `formatkit-catalog` | Open typed identities, detection catalogs and executable operation contracts |
+| `formatkit-core` | Checked bytes/bits, sources, budgets, errors, images, PCM audio buffers, `checksum` (CRC-8/16/32, Adler-32, Fletcher, weighted sums, Jenkins lookup2, LFSR), `bcd`, `math` (including `shannon_entropy`), `topology`, `pointer_table` (contiguous & sparse-null), `padding`, and optional Shift-JIS text |
+| `formatkit-layout` | Configured fields, records, declarative `spec` (`IntFieldSpec`, `OffsetBase`, `PackPolicy`), `tables`, `chunks`, `marker_scan`, `iff` (flat & recursive `FORM`/`LIST`/`CAT `/`PROP`/`RIFF` trees), `charmap`, `string_bank` (`StringPool`, `split_terminated_records`/`splice_terminated_records`), `wrap` (`wrap_text_to_width`), ranges, resident edits, symmetric `pack_*` writers, and `offset_graph` exact rewrites |
+| `formatkit-catalog` | Open typed identities, detection catalogs, `capabilities_manifest` (`formatkit.capabilities.v1` JSON/Markdown), and executable operation contracts |
 | `formatkit-runtime` | Explicit owner-module composition (`Strict`/`Legacy`), resident writers and operation dispatch |
 | `formatkit-archive` | Mounted browsing, extraction to caller sinks, injected traversal and `paired_stored_mount` |
-| `formatkit-pixel` | Generic packed pixels, `palette`, `planar`, `glyph`, `morton`, `atlas` (including `rotate_rgba`), `tilemap` (including `analyze_tile_usage`), channel masks and `dxt` (S3TC) |
-| `formatkit-codec` | Bounded compression (`okumura`, `flag_lzss`, `lh5`, `refpack`, `counted_lsb`, `lz`, `sliding_window`, `deflate`/`inflate`/`gzip`/`lzma`/`rnc`), tagged-header LZ77/Huffman/RLE/delta streams, `bit_unpack`, `delta`, `huffman`, and `rle` |
-| `formatkit-image` | Bounded image container codecs: `png` (stored or compressed), `gif`, `pcx`, `tga`, `ppm` (`P6` RGB8 writer), and optional `dds` |
-| `formatkit-audio` | Bounded audio and music codecs: `wav` (RIFF/WAVE with `fact` and `smpl` loops), `ima_adpcm`, `smf` (MIDI reader/writer), and `sf2` (SoundFont 2 writer/validator) |
+| `formatkit-pixel` | Generic packed pixels, `palette`, `planar`, `glyph` (including `render_glyph_grid_rgba`), `morton`, `atlas` (including `rotate_rgba`), `tilemap` (including `analyze_tile_usage` and Tiled `.tmx`/`.tsx` helpers), channel masks and `dxt` (S3TC) |
+| `formatkit-codec` | Bounded compression (`okumura`, `flag_lzss` with `LzToken`/`visit_flag_lzss`, `lh5`, `refpack` decode & encode, `counted_lsb`, `lz`, `sliding_window` with `LazyMatchConfig`, `deflate`/`inflate`/`gzip`/`lzma`, `rnc` raw/framed decode & encode), tagged-header LZ77 (`visit_tagged_lz77`)/Huffman/RLE/delta streams, `bit_unpack`, `delta`, `huffman`, and `rle` |
+| `formatkit-image` | Bounded image container codecs: `png` (stored or compressed), `gif` (including raw `decode_gif_lzw_raw`), `pcx`, `tga`, `ppm` (`P6` RGB8 writer), and optional `dds` |
+| `formatkit-audio` | Bounded audio and music codecs: `wav` (RIFF/WAVE with `fact` and `smpl` loops), `ima_adpcm`, `ms_adpcm`, `smf` (MIDI reader/writer), and `sf2` (SoundFont 2 writer/validator) |
 | `formatkit-gltf` | Dependency-free glTF 2.0 (`.glb` and split `.gltf` + `.bin`) builder, strict GLB reader/writer, and 3D transform helpers |
 | `formatkit-patch` | `diff` (`changed_ranges`), `ips`, `bps` (including `BpsApplyOptions`/`BpsDiffSpan`/`BpsSpliceOptions`), `ups` (including `UpsApplyOptions`), and `vli` parsing, serialization, creation and policy-controlled application |
-| `formatkit-schema` | Declarative binary schema IR (`formatkit.schema/1`), decode, verify, patch, `diff_edits`, and CSV/JSON interchange |
+| `formatkit-schema` | Declarative binary schema IR (`formatkit.schema/1`, extended `FieldCondition`), `slot_validity` (`SlotValiditySpec`, `CopyGroupPolicy`), decode, verify, patch, `diff_edits`, and CSV/JSON interchange |
 | `formatkit-asset-map` | Canonical `formatkit.asset-map.v1` declarative asset-map schema, structural validator, and optional JSON serialization |
 | `formatkit-corpus` | Explicit-root discovery without a built-in sample set |
 | `formatkit-corpus-test` | JSON specs, golden digests, codec pairs and sealed packages |

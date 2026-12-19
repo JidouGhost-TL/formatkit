@@ -217,6 +217,175 @@ fn read_sub_blocks(src: &[u8], pos: &mut usize) -> Result<Vec<u8>> {
     }
 }
 
+/// Configuration for [`decode_gif_lzw_raw`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GifLzwConfig {
+    /// Minimum LZW code size in bits (must be in `2..=8`).
+    pub min_code_size: u8,
+    /// Maximum decoded output bytes permitted before returning
+    /// [`Error::ResourceLimit`].
+    pub max_output: usize,
+    /// When `true`, hitting end of input before an EOI code returns the bytes
+    /// decoded so far instead of [`Error::Truncated`] (default `false`).
+    pub allow_partial_eof: bool,
+}
+
+impl GifLzwConfig {
+    /// Construct a [`GifLzwConfig`] with `min_code_size`, `max_output`, and
+    /// `allow_partial_eof: false`.
+    #[must_use]
+    pub const fn new(min_code_size: u8, max_output: usize) -> Self {
+        Self {
+            min_code_size,
+            max_output,
+            allow_partial_eof: false,
+        }
+    }
+
+    /// Set [`Self::allow_partial_eof`].
+    #[must_use]
+    pub const fn with_allow_partial_eof(mut self, allow: bool) -> Self {
+        self.allow_partial_eof = allow;
+        self
+    }
+}
+
+/// Decode a raw LSB-first GIF-LZW bitstream (without GIF sub-block framing)
+/// using [`GifLzwConfig`].
+///
+/// Validates `config.min_code_size` in `2..=8` before allocating dictionary
+/// tables, enforces the 12-bit (4096-code) ceiling, and rejects outputs
+/// exceeding `config.max_output` via [`Error::ResourceLimit`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_image::{decode_gif_lzw_raw, GifLzwConfig};
+///
+/// // min_code_size = 2 -> clear=4, eoi=5, initial width=3 bits (widens to 4 bits before EOI).
+/// // Codes: 4 (clear), 0, 1, 2, 5 (eoi) -> LSB-packed bytes [0x44, 0x54].
+/// let raw = [0x44u8, 0x54u8];
+/// let decoded = decode_gif_lzw_raw(&raw, &GifLzwConfig::new(2, 16)).unwrap();
+/// assert_eq!(decoded, [0, 1, 2]);
+/// ```
+pub fn decode_gif_lzw_raw(data: &[u8], config: &GifLzwConfig) -> Result<Vec<u8>> {
+    if !(2..=8).contains(&config.min_code_size) {
+        return Err(Error::InvalidField {
+            what: "GIF LZW min_code_size",
+            value: u64::from(config.min_code_size),
+        });
+    }
+    let min_code_size = config.min_code_size;
+    let clear_code = 1u16 << min_code_size;
+    let eoi_code = clear_code + 1;
+    let mut code_size = u32::from(min_code_size) + 1;
+    let mut next_code = eoi_code + 1;
+
+    let mut prefix = vec![0u16; 4096];
+    let mut suffix = vec![0u8; 4096];
+    for (i, slot) in suffix.iter_mut().enumerate().take(usize::from(clear_code)) {
+        *slot = i as u8;
+    }
+
+    let mut out = Vec::with_capacity(config.max_output.min(64 * 1024));
+    let mut stack = Vec::with_capacity(256);
+
+    let mut bit_buf = 0u32;
+    let mut bit_count = 0u32;
+    let mut byte_idx = 0usize;
+    let mut prev_code: Option<u16> = None;
+    let mut first_byte = 0u8;
+    let mut saw_eoi = false;
+
+    loop {
+        while bit_count < code_size {
+            let Some(&b) = data.get(byte_idx) else {
+                break;
+            };
+            byte_idx += 1;
+            bit_buf |= u32::from(b) << bit_count;
+            bit_count += 8;
+        }
+        if bit_count < code_size {
+            break;
+        }
+        let code = (bit_buf & ((1u32 << code_size) - 1)) as u16;
+        bit_buf >>= code_size;
+        bit_count -= code_size;
+
+        if code == clear_code {
+            code_size = u32::from(min_code_size) + 1;
+            next_code = eoi_code + 1;
+            prev_code = None;
+            continue;
+        }
+        if code == eoi_code {
+            saw_eoi = true;
+            break;
+        }
+
+        let in_code = code;
+        stack.clear();
+        let mut cur = if code < next_code {
+            code
+        } else if code == next_code {
+            let Some(prev) = prev_code else {
+                return Err(Error::Malformed("GIF LZW KwKwK without prior code".into()));
+            };
+            stack.push(first_byte);
+            prev
+        } else {
+            return Err(Error::Malformed("GIF LZW code out of range".into()));
+        };
+
+        let mut steps = 0usize;
+        while cur >= clear_code {
+            steps += 1;
+            if steps > 4096 {
+                return Err(Error::Malformed("GIF LZW dictionary cycle".into()));
+            }
+            stack.push(suffix[usize::from(cur)]);
+            cur = prefix[usize::from(cur)];
+        }
+        first_byte = suffix[usize::from(cur)];
+        stack.push(first_byte);
+
+        let new_len = out.len().saturating_add(stack.len());
+        if new_len > config.max_output {
+            return Err(Error::ResourceLimit {
+                resource: "GIF LZW output",
+                requested: new_len as u64,
+                limit: config.max_output as u64,
+            });
+        }
+        while let Some(px) = stack.pop() {
+            out.push(px);
+        }
+
+        if let Some(prev) = prev_code {
+            if next_code < 4096 {
+                prefix[usize::from(next_code)] = prev;
+                suffix[usize::from(next_code)] = first_byte;
+                next_code += 1;
+                if next_code == (1u16 << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+        }
+        prev_code = Some(in_code);
+    }
+
+    if !saw_eoi && !config.allow_partial_eof {
+        return Err(Error::Truncated {
+            offset: byte_idx,
+            needed: 1,
+            available: 0,
+        });
+    }
+    Ok(out)
+}
+
 fn decode_gif_lzw(data: &[u8], min_code_size: u8, expected_pixels: usize) -> Result<Vec<u8>> {
     if !(2..=8).contains(&min_code_size) {
         return Err(Error::InvalidField {
@@ -1015,5 +1184,51 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn decode_gif_lzw_raw_validates_bounds_and_partial_eof() {
+        // Invalid min_code_size rejected before allocation.
+        for bad in [0u8, 1, 9, 255] {
+            assert!(matches!(
+                decode_gif_lzw_raw(&[], &GifLzwConfig::new(bad, 16)),
+                Err(Error::InvalidField {
+                    what: "GIF LZW min_code_size",
+                    ..
+                })
+            ));
+        }
+
+        // Valid stream: min_code_size = 2 (clear=4, eoi=5): codes 4, 0, 1, 2, 5 (4-bit EOI).
+        let raw = [0x44u8, 0x54u8];
+        assert_eq!(
+            decode_gif_lzw_raw(&raw, &GifLzwConfig::new(2, 16)).unwrap(),
+            vec![0, 1, 2]
+        );
+
+        // Exceeding max_output returns ResourceLimit.
+        assert!(matches!(
+            decode_gif_lzw_raw(&raw, &GifLzwConfig::new(2, 2)),
+            Err(Error::ResourceLimit {
+                resource: "GIF LZW output",
+                requested: 3,
+                limit: 2,
+            })
+        ));
+
+        // Truncated before EOI: rejected when allow_partial_eof = false, accepted when true.
+        let truncated = [0x44u8]; // 4 (clear), 0, and 2 bits left
+        assert!(matches!(
+            decode_gif_lzw_raw(&truncated, &GifLzwConfig::new(2, 16)),
+            Err(Error::Truncated { .. })
+        ));
+        assert_eq!(
+            decode_gif_lzw_raw(
+                &truncated,
+                &GifLzwConfig::new(2, 16).with_allow_partial_eof(true)
+            )
+            .unwrap(),
+            vec![0]
+        );
     }
 }

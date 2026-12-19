@@ -96,11 +96,11 @@ pub use dxt::{
     DxtFormat,
 };
 
-/// Packed 1bpp, 2bpp, and 4bpp bitmap glyph unpacking and packing.
+/// Packed 1bpp, 2bpp, and 4bpp bitmap glyph unpacking, packing, and grid rendering.
 pub mod glyph;
 pub use glyph::{
-    pack_glyph_1bpp, pack_glyph_2bpp, pack_glyph_4bpp, unpack_glyph_1bpp, unpack_glyph_2bpp,
-    unpack_glyph_4bpp,
+    pack_glyph_1bpp, pack_glyph_2bpp, pack_glyph_4bpp, render_glyph_grid_rgba, unpack_glyph_1bpp,
+    unpack_glyph_2bpp, unpack_glyph_4bpp, GlyphBitmap, GlyphGridOptions, TextAlign,
 };
 
 /// Morton (Z-order) coordinate interleaving and 2D texture swizzle/unswizzle.
@@ -130,13 +130,14 @@ pub use planar::{
     unpack_planar_tile_8x8_into, PlanarPlanes, PlanarRowLayout,
 };
 
-/// Text tilemap entries, 32×32 screen-block entry order, and 8×8 indexed tile blitting.
+/// Text tilemap entries, 32×32 screen-block entry order, 8×8 indexed tile blitting, and Tiled TMX/TSX helpers.
 #[doc(alias = "screen block")]
 #[doc(alias = "bg map")]
 pub mod tilemap;
 pub use tilemap::{
     analyze_tile_usage, blit_indexed_tile_8x8, decode_text_tilemap_le, encode_text_tilemap_le,
-    IndexedTileBlit, ScreenBlockLayout, TextTilemapEntry, TileUsage,
+    format_tmx, format_tsx, parse_tmx_csv, IndexedTileBlit, ScreenBlockLayout, TextTilemapEntry,
+    TileUsage, TiledCell, TILED_FLIP_D, TILED_FLIP_H, TILED_FLIP_V,
 };
 
 /// Pixel ordering within a byte for 4-bit packed palette indices.

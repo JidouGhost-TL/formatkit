@@ -12,6 +12,15 @@ use formatkit_core::{Endian, Error, Result, SourceRange};
 /// Four-byte magic identifying a standard big-endian IFF-85 `FORM` container.
 pub const IFF_FORM_MAGIC: [u8; 4] = *b"FORM";
 
+/// Four-byte magic identifying a standard IFF/RIFF `LIST` group container.
+pub const IFF_LIST_MAGIC: [u8; 4] = *b"LIST";
+
+/// Four-byte magic identifying a standard IFF-85 `CAT ` concatenation group container.
+pub const IFF_CAT_MAGIC: [u8; 4] = *b"CAT ";
+
+/// Four-byte magic identifying a standard IFF-85 `PROP` property group container.
+pub const IFF_PROP_MAGIC: [u8; 4] = *b"PROP";
+
 /// Four-byte magic identifying a standard little-endian `RIFF` container.
 pub const RIFF_MAGIC: [u8; 4] = *b"RIFF";
 
@@ -666,6 +675,459 @@ pub fn pack_riff_list(list_type: [u8; 4], chunks: &[([u8; 4], &[u8])]) -> Result
     pack_container(*b"LIST", list_type, chunks, Endian::Little, false)
 }
 
+/// Options controlling bounded recursive IFF/RIFF group traversal in
+/// [`parse_iff_tree`] and [`parse_riff_tree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IffTreeOptions {
+    /// Maximum nesting depth allowed (root container is depth `0`; direct
+    /// children are depth `1`; default `16`).
+    pub max_depth: usize,
+    /// Maximum total nodes (including the root container) allowed before
+    /// returning [`Error::ResourceLimit`] (default `4096`).
+    pub max_nodes: usize,
+    /// How outer and child chunk size fields are interpreted (default
+    /// [`RiffSizeMode::Exclusive`]).
+    pub size_mode: RiffSizeMode,
+    /// When `true`, clamp a final truncated chunk or group body to the
+    /// enclosing boundary instead of returning [`Error::Truncated`] (default
+    /// `false`).
+    pub allow_truncated_final_chunk: bool,
+}
+
+impl Default for IffTreeOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IffTreeOptions {
+    /// Construct default [`IffTreeOptions`] (`max_depth: 16`, `max_nodes: 4096`,
+    /// `size_mode: RiffSizeMode::Exclusive`, `allow_truncated_final_chunk: false`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            max_depth: 16,
+            max_nodes: 4096,
+            size_mode: RiffSizeMode::Exclusive,
+            allow_truncated_final_chunk: false,
+        }
+    }
+
+    /// Set [`Self::max_depth`].
+    #[must_use]
+    pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Set [`Self::max_nodes`].
+    #[must_use]
+    pub const fn with_max_nodes(mut self, max_nodes: usize) -> Self {
+        self.max_nodes = max_nodes;
+        self
+    }
+
+    /// Set [`Self::size_mode`].
+    #[must_use]
+    pub const fn with_size_mode(mut self, size_mode: RiffSizeMode) -> Self {
+        self.size_mode = size_mode;
+        self
+    }
+
+    /// Set [`Self::allow_truncated_final_chunk`].
+    #[must_use]
+    pub const fn with_allow_truncated_final_chunk(mut self, allow: bool) -> Self {
+        self.allow_truncated_final_chunk = allow;
+        self
+    }
+}
+
+/// One node in a recursively parsed IFF or RIFF container tree.
+///
+/// Group containers (`FORM`, `LIST`, `CAT `, `PROP`, and `RIFF` in RIFF trees)
+/// populate [`Self::group_type`] and [`Self::children`]; leaf chunks leave
+/// [`Self::group_type`] as `None` and [`Self::children`] empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IffTreeNode {
+    /// Four-byte chunk or group identifier.
+    pub id: [u8; 4],
+    /// Four-byte group type (`formType` / `listType` / `catType` / `propType`)
+    /// for group containers, or `None` for leaf chunks.
+    pub group_type: Option<[u8; 4]>,
+    /// Byte offset of the 8-byte `(id, size)` header in the input buffer.
+    pub header_offset: usize,
+    /// Byte offset of the payload in the input buffer (for group containers,
+    /// this points to the 4-byte `group_type` and children begin at
+    /// `payload_offset + 4`).
+    pub payload_offset: usize,
+    /// Payload length in bytes (excluding any odd-length pad byte).
+    pub payload_len: usize,
+    /// Child nodes for group containers; empty for leaf chunks.
+    pub children: Vec<IffTreeNode>,
+}
+
+impl IffTreeNode {
+    /// Project this node's payload extent as a [`SourceRange`].
+    #[must_use]
+    pub const fn span(&self) -> SourceRange {
+        SourceRange::new(self.payload_offset as u64, self.payload_len as u64)
+    }
+
+    /// Project this node's 8-byte `(id, size)` header as a [`SourceRange`].
+    #[must_use]
+    pub const fn header_span(&self) -> SourceRange {
+        SourceRange::new(self.header_offset as u64, 8)
+    }
+
+    /// Return `true` when this node is a group container (`FORM`, `LIST`,
+    /// `CAT `, `PROP`, or `RIFF`).
+    #[must_use]
+    pub const fn is_group(&self) -> bool {
+        self.group_type.is_some()
+    }
+
+    /// Read the odd-length alignment pad byte immediately following this
+    /// node's payload in `input`, or `None` when `self.payload_len` is even
+    /// or no byte exists at `self.payload_offset + self.payload_len`.
+    #[must_use]
+    pub fn pad_byte_in(&self, input: &[u8]) -> Option<u8> {
+        if (self.payload_len & 1) == 0 {
+            return None;
+        }
+        self.payload_offset
+            .checked_add(self.payload_len)
+            .and_then(|idx| input.get(idx).copied())
+    }
+}
+
+#[inline]
+const fn is_iff_group_id(id: [u8; 4]) -> bool {
+    matches!(&id, b"FORM" | b"LIST" | b"CAT " | b"PROP")
+}
+
+#[inline]
+const fn is_riff_group_id(id: [u8; 4]) -> bool {
+    matches!(&id, b"RIFF" | b"LIST" | b"FORM" | b"CAT " | b"PROP")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_tree_node(
+    bytes: &[u8],
+    offset: usize,
+    bound_end: usize,
+    endian: Endian,
+    is_group: fn([u8; 4]) -> bool,
+    size_inclusive: bool,
+    child_inclusive: bool,
+    allow_truncated_final_chunk: bool,
+    depth: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    node_count: &mut usize,
+) -> Result<(IffTreeNode, usize)> {
+    if depth > max_depth {
+        return Err(Error::ResourceLimit {
+            resource: "IFF/RIFF tree depth",
+            requested: depth as u64,
+            limit: max_depth as u64,
+        });
+    }
+    let next_count = node_count.saturating_add(1);
+    if next_count > max_nodes {
+        return Err(Error::ResourceLimit {
+            resource: "IFF/RIFF tree nodes",
+            requested: next_count as u64,
+            limit: max_nodes as u64,
+        });
+    }
+    *node_count = next_count;
+
+    if bound_end - offset < 8 {
+        return Err(Error::Truncated {
+            offset,
+            needed: 8,
+            available: bound_end - offset,
+        });
+    }
+
+    let id = read_four(bytes, offset);
+    let raw_size = decode_u32(read_four(bytes, offset + 4), endian);
+    let payload_offset = offset + 8;
+
+    let declared_payload_len = if size_inclusive {
+        if raw_size < 8 {
+            return Err(Error::InvalidField {
+                what: "IFF/RIFF chunk length",
+                value: u64::from(raw_size),
+            });
+        }
+        (raw_size - 8) as usize
+    } else {
+        raw_size as usize
+    };
+
+    let raw_payload_end =
+        payload_offset
+            .checked_add(declared_payload_len)
+            .ok_or(Error::InvalidField {
+                what: "IFF/RIFF chunk length",
+                value: declared_payload_len as u64,
+            })?;
+
+    let (payload_len, payload_end) = if raw_payload_end > bound_end {
+        if allow_truncated_final_chunk {
+            (bound_end - payload_offset, bound_end)
+        } else {
+            return Err(Error::Truncated {
+                offset: payload_offset,
+                needed: declared_payload_len,
+                available: bound_end - payload_offset,
+            });
+        }
+    } else {
+        (declared_payload_len, raw_payload_end)
+    };
+
+    let has_pad = (payload_len & 1) == 1 && payload_end < bound_end;
+    let next_pos = if has_pad {
+        payload_end + 1
+    } else {
+        payload_end
+    };
+
+    if !is_group(id) {
+        return Ok((
+            IffTreeNode {
+                id,
+                group_type: None,
+                header_offset: offset,
+                payload_offset,
+                payload_len,
+                children: Vec::new(),
+            },
+            next_pos,
+        ));
+    }
+
+    if payload_len < 4 {
+        return Err(Error::InvalidField {
+            what: "IFF/RIFF group body_len",
+            value: payload_len as u64,
+        });
+    }
+
+    let group_type = read_four(bytes, payload_offset);
+    let mut children = Vec::new();
+    let mut pos = payload_offset + 4;
+
+    while pos < payload_end {
+        if payload_end - pos < 8 {
+            if allow_truncated_final_chunk {
+                break;
+            }
+            return Err(Error::Truncated {
+                offset: pos,
+                needed: 8,
+                available: payload_end - pos,
+            });
+        }
+        let (child, child_next) = parse_tree_node(
+            bytes,
+            pos,
+            payload_end,
+            endian,
+            is_group,
+            child_inclusive,
+            child_inclusive,
+            allow_truncated_final_chunk,
+            depth + 1,
+            max_depth,
+            max_nodes,
+            node_count,
+        )?;
+        children.push(child);
+        pos = child_next;
+    }
+
+    Ok((
+        IffTreeNode {
+            id,
+            group_type: Some(group_type),
+            header_offset: offset,
+            payload_offset,
+            payload_len,
+            children,
+        },
+        next_pos,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_tree_explicit(
+    bytes: &[u8],
+    endian: Endian,
+    expected_root_magic: [u8; 4],
+    is_root_valid: fn([u8; 4]) -> bool,
+    is_group: fn([u8; 4]) -> bool,
+    outer_inclusive: bool,
+    child_inclusive: bool,
+    options: IffTreeOptions,
+) -> Result<IffTreeNode> {
+    if bytes.len() < 12 {
+        return Err(Error::Truncated {
+            offset: 0,
+            needed: 12,
+            available: bytes.len(),
+        });
+    }
+    let found_magic = read_four(bytes, 0);
+    if !is_root_valid(found_magic) {
+        return Err(Error::BadMagic {
+            offset: 0,
+            expected: u32::from_be_bytes(expected_root_magic),
+            found: u32::from_be_bytes(found_magic),
+        });
+    }
+    let mut node_count = 0usize;
+    let (root, _) = parse_tree_node(
+        bytes,
+        0,
+        bytes.len(),
+        endian,
+        is_group,
+        outer_inclusive,
+        child_inclusive,
+        options.allow_truncated_final_chunk,
+        0,
+        options.max_depth,
+        options.max_nodes,
+        &mut node_count,
+    )?;
+    Ok(root)
+}
+
+fn parse_tree_with_endian(
+    bytes: &[u8],
+    endian: Endian,
+    expected_root_magic: [u8; 4],
+    is_root_valid: fn([u8; 4]) -> bool,
+    is_group: fn([u8; 4]) -> bool,
+    options: IffTreeOptions,
+) -> Result<IffTreeNode> {
+    match options.size_mode {
+        RiffSizeMode::Exclusive => parse_tree_explicit(
+            bytes,
+            endian,
+            expected_root_magic,
+            is_root_valid,
+            is_group,
+            false,
+            false,
+            options,
+        ),
+        RiffSizeMode::Inclusive => parse_tree_explicit(
+            bytes,
+            endian,
+            expected_root_magic,
+            is_root_valid,
+            is_group,
+            true,
+            true,
+            options,
+        ),
+        RiffSizeMode::Auto => {
+            match parse_tree_explicit(
+                bytes,
+                endian,
+                expected_root_magic,
+                is_root_valid,
+                is_group,
+                false,
+                false,
+                options,
+            ) {
+                Ok(tree) => Ok(tree),
+                Err(exclusive_err) => {
+                    if let Ok(tree) = parse_tree_explicit(
+                        bytes,
+                        endian,
+                        expected_root_magic,
+                        is_root_valid,
+                        is_group,
+                        true,
+                        false,
+                        options,
+                    ) {
+                        return Ok(tree);
+                    }
+                    if let Ok(tree) = parse_tree_explicit(
+                        bytes,
+                        endian,
+                        expected_root_magic,
+                        is_root_valid,
+                        is_group,
+                        true,
+                        true,
+                        options,
+                    ) {
+                        return Ok(tree);
+                    }
+                    Err(exclusive_err)
+                }
+            }
+        }
+    }
+}
+
+/// Recursively parse a big-endian IFF-85 container tree (`FORM`, `LIST`, `CAT `,
+/// and `PROP` group containers) with bounded depth and node counts.
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_layout::{
+///     pack_iff_form, pack_iff_list, parse_iff_tree, IffTreeOptions,
+/// };
+///
+/// let inner = pack_iff_form(*b"ITEM", &[(*b"DATA", b"hello")]).unwrap();
+/// let root = pack_iff_list(*b"PACK", &[(*b"FORM", &inner[8..])]).unwrap();
+/// let tree = parse_iff_tree(&root, IffTreeOptions::new()).unwrap();
+/// assert_eq!(tree.id, *b"LIST");
+/// assert_eq!(tree.group_type, Some(*b"PACK"));
+/// assert_eq!(tree.children.len(), 1);
+/// assert_eq!(tree.children[0].group_type, Some(*b"ITEM"));
+/// assert_eq!(tree.children[0].children[0].id, *b"DATA");
+/// ```
+pub fn parse_iff_tree(bytes: &[u8], options: IffTreeOptions) -> Result<IffTreeNode> {
+    parse_tree_with_endian(
+        bytes,
+        Endian::Big,
+        IFF_FORM_MAGIC,
+        is_iff_group_id,
+        is_iff_group_id,
+        options,
+    )
+}
+
+/// Recursively parse a little-endian RIFF container tree (`RIFF`, `LIST`,
+/// `FORM`, `CAT `, and `PROP` group containers) with bounded depth and node
+/// counts.
+pub fn parse_riff_tree(bytes: &[u8], options: IffTreeOptions) -> Result<IffTreeNode> {
+    #[inline]
+    const fn is_riff_root(id: [u8; 4]) -> bool {
+        matches!(&id, b"RIFF" | b"LIST" | b"CAT " | b"PROP")
+    }
+    parse_tree_with_endian(
+        bytes,
+        Endian::Little,
+        RIFF_MAGIC,
+        is_riff_root,
+        is_riff_group_id,
+        options,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,5 +1488,112 @@ mod tests {
             edited_parsed.chunks[1].pad_byte_in(&edited_riff),
             Some(0x00)
         );
+    }
+
+    #[test]
+    fn parse_iff_tree_walks_nested_groups_and_preserves_coordinates() {
+        let prop_body = pack_container(
+            *b"PROP",
+            *b"META",
+            &[(*b"KEY ", b"abc")],
+            Endian::Big,
+            false,
+        )
+        .unwrap();
+        let form_body = pack_iff_form(*b"ITEM", &[(*b"DATA", b"1234")]).unwrap();
+        let list_body = pack_iff_list(
+            *b"GRUP",
+            &[(*b"PROP", &prop_body[8..]), (*b"FORM", &form_body[8..])],
+        )
+        .unwrap();
+        let cat = pack_container(
+            *b"CAT ",
+            *b"ROOT",
+            &[(*b"LIST", &list_body[8..])],
+            Endian::Big,
+            false,
+        )
+        .unwrap();
+
+        let tree = parse_iff_tree(&cat, IffTreeOptions::new()).unwrap();
+        assert_eq!(tree.id, IFF_CAT_MAGIC);
+        assert_eq!(tree.group_type, Some(*b"ROOT"));
+        assert_eq!(tree.header_offset, 0);
+        assert_eq!(tree.payload_offset, 8);
+        assert!(tree.is_group());
+        assert_eq!(tree.children.len(), 1);
+
+        let list = &tree.children[0];
+        assert_eq!(list.id, IFF_LIST_MAGIC);
+        assert_eq!(list.group_type, Some(*b"GRUP"));
+        assert_eq!(list.children.len(), 2);
+
+        let prop = &list.children[0];
+        assert_eq!(prop.id, IFF_PROP_MAGIC);
+        assert_eq!(prop.group_type, Some(*b"META"));
+        assert_eq!(prop.children.len(), 1);
+        let key_leaf = &prop.children[0];
+        assert_eq!(key_leaf.id, *b"KEY ");
+        assert!(!key_leaf.is_group());
+        assert_eq!(
+            &cat[key_leaf.payload_offset..key_leaf.payload_offset + key_leaf.payload_len],
+            b"abc"
+        );
+        assert_eq!(key_leaf.pad_byte_in(&cat), Some(0x00));
+
+        let form = &list.children[1];
+        assert_eq!(form.id, IFF_FORM_MAGIC);
+        assert_eq!(form.group_type, Some(*b"ITEM"));
+        let data_leaf = &form.children[0];
+        assert_eq!(
+            &cat[data_leaf.payload_offset..data_leaf.payload_offset + data_leaf.payload_len],
+            b"1234"
+        );
+        assert_eq!(
+            data_leaf.span(),
+            SourceRange::new(data_leaf.payload_offset as u64, 4)
+        );
+    }
+
+    #[test]
+    fn parse_riff_tree_walks_nested_lists_and_enforces_depth_and_node_caps() {
+        let list = pack_riff_list(*b"INFO", &[(*b"INAM", b"demo"), (*b"ICMT", b"ok")]).unwrap();
+        let riff =
+            pack_riff_form(*b"WAVE", &[(*b"LIST", &list[8..]), (*b"data", b"abcd")]).unwrap();
+
+        let tree = parse_riff_tree(&riff, IffTreeOptions::new()).unwrap();
+        assert_eq!(tree.id, RIFF_MAGIC);
+        assert_eq!(tree.group_type, Some(*b"WAVE"));
+        assert_eq!(tree.children.len(), 2);
+        assert_eq!(tree.children[0].id, IFF_LIST_MAGIC);
+        assert_eq!(tree.children[0].group_type, Some(*b"INFO"));
+        assert_eq!(tree.children[0].children.len(), 2);
+        assert_eq!(tree.children[1].id, *b"data");
+
+        // Depth cap: root (0) -> LIST (1) -> INAM (2) fails when max_depth = 1.
+        assert!(matches!(
+            parse_riff_tree(&riff, IffTreeOptions::new().with_max_depth(1)),
+            Err(Error::ResourceLimit {
+                resource: "IFF/RIFF tree depth",
+                requested: 2,
+                limit: 1,
+            })
+        ));
+
+        // Node cap: total nodes is 5 (RIFF, LIST, INAM, ICMT, data); cap at 4 fails.
+        assert!(matches!(
+            parse_riff_tree(&riff, IffTreeOptions::new().with_max_nodes(4)),
+            Err(Error::ResourceLimit {
+                resource: "IFF/RIFF tree nodes",
+                requested: 5,
+                limit: 4,
+            })
+        ));
+
+        // Cross-endian magic rejection.
+        assert!(matches!(
+            parse_iff_tree(&riff, IffTreeOptions::new()),
+            Err(Error::BadMagic { offset: 0, .. })
+        ));
     }
 }

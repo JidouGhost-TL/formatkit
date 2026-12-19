@@ -374,6 +374,312 @@ pub fn analyze_tile_usage(indices: &[u32]) -> TileUsage {
     }
 }
 
+/// Tiled TMX horizontal flip flag (bit 31 of a 32-bit global tile ID).
+pub const TILED_FLIP_H: u32 = 0x8000_0000;
+
+/// Tiled TMX vertical flip flag (bit 30 of a 32-bit global tile ID).
+pub const TILED_FLIP_V: u32 = 0x4000_0000;
+
+/// Tiled TMX diagonal (anti-diagonal) flip flag (bit 29 of a 32-bit global
+/// tile ID).
+pub const TILED_FLIP_D: u32 = 0x2000_0000;
+
+const TILED_GID_MASK: u32 = !(TILED_FLIP_H | TILED_FLIP_V | TILED_FLIP_D);
+
+/// One decoded tile cell from a Tiled `.tmx` CSV layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TiledCell {
+    /// Zero-based local tile index relative to the tileset's `firstgid`, or
+    /// `None` for an empty cell (raw GID `0`).
+    pub tile_id: Option<u32>,
+    /// Mirror horizontally ([`TILED_FLIP_H`]).
+    pub flip_h: bool,
+    /// Mirror vertically ([`TILED_FLIP_V`]).
+    pub flip_v: bool,
+    /// Mirror diagonally ([`TILED_FLIP_D`]).
+    pub flip_d: bool,
+}
+
+impl TiledCell {
+    /// Construct an empty cell (`tile_id: None`, no flips).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            tile_id: None,
+            flip_h: false,
+            flip_v: false,
+            flip_d: false,
+        }
+    }
+
+    /// Construct a non-empty cell with `tile_id` and no flip flags.
+    #[must_use]
+    pub const fn new(tile_id: u32) -> Self {
+        Self {
+            tile_id: Some(tile_id),
+            flip_h: false,
+            flip_v: false,
+            flip_d: false,
+        }
+    }
+
+    /// Decode a raw 32-bit Tiled global tile ID using `firstgid` (`>= 1`).
+    pub const fn from_raw_gid(raw: u32, firstgid: u32) -> Result<Self, PackError> {
+        if firstgid == 0 {
+            return Err(PackError::InvalidLayout {
+                reason: "Tiled firstgid must be >= 1",
+            });
+        }
+        let gid = raw & TILED_GID_MASK;
+        if gid == 0 {
+            return Ok(Self::empty());
+        }
+        if gid < firstgid {
+            return Err(PackError::InvalidLayout {
+                reason: "Tiled GID is smaller than firstgid",
+            });
+        }
+        Ok(Self {
+            tile_id: Some(gid - firstgid),
+            flip_h: (raw & TILED_FLIP_H) != 0,
+            flip_v: (raw & TILED_FLIP_V) != 0,
+            flip_d: (raw & TILED_FLIP_D) != 0,
+        })
+    }
+
+    /// Encode this cell as a raw 32-bit Tiled global tile ID using `firstgid`
+    /// (`>= 1`).
+    pub const fn to_raw_gid(self, firstgid: u32) -> Result<u32, PackError> {
+        if firstgid == 0 {
+            return Err(PackError::InvalidLayout {
+                reason: "Tiled firstgid must be >= 1",
+            });
+        }
+        let Some(tile_id) = self.tile_id else {
+            return Ok(0);
+        };
+        let Some(gid) = firstgid.checked_add(tile_id) else {
+            return Err(PackError::InvalidLayout {
+                reason: "Tiled GID overflow",
+            });
+        };
+        if (gid & !TILED_GID_MASK) != 0 {
+            return Err(PackError::InvalidLayout {
+                reason: "Tiled GID collides with flip flag bits",
+            });
+        }
+        let mut raw = gid;
+        if self.flip_h {
+            raw |= TILED_FLIP_H;
+        }
+        if self.flip_v {
+            raw |= TILED_FLIP_V;
+        }
+        if self.flip_d {
+            raw |= TILED_FLIP_D;
+        }
+        Ok(raw)
+    }
+}
+
+/// Parse a Tiled `.tmx` `<data encoding="csv">` payload into `width * height`
+/// [`TiledCell`] entries relative to `firstgid` (`>= 1`).
+///
+/// Tolerates ASCII whitespace and newlines around comma-separated integers and
+/// an optional trailing comma at the end of the CSV payload.
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_pixel::{
+///     format_tmx, parse_tmx_csv, TiledCell, TILED_FLIP_H,
+/// };
+///
+/// let csv = format!("0, {},\n2, 3\n", 1 | TILED_FLIP_H);
+/// let cells = parse_tmx_csv(&csv, 2, 2, 1).unwrap();
+/// assert_eq!(cells[0], TiledCell::empty());
+/// assert_eq!(cells[1].tile_id, Some(0));
+/// assert!(cells[1].flip_h);
+/// assert_eq!(cells[2].tile_id, Some(1));
+///
+/// let tmx = format_tmx(2, 2, 8, 8, "tiles.tsx", 1, "Layer 1", &cells).unwrap();
+/// assert!(tmx.contains("<data encoding=\"csv\">"));
+/// ```
+pub fn parse_tmx_csv(
+    csv: &str,
+    width: u32,
+    height: u32,
+    firstgid: u32,
+) -> Result<Vec<TiledCell>, PackError> {
+    if width == 0 || height == 0 {
+        return Err(PackError::InvalidLayout {
+            reason: "TMX dimensions must be non-zero",
+        });
+    }
+    if firstgid == 0 {
+        return Err(PackError::InvalidLayout {
+            reason: "Tiled firstgid must be >= 1",
+        });
+    }
+    let expected =
+        (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(PackError::InvalidLayout {
+                reason: "TMX cell count overflows usize",
+            })?;
+
+    let trimmed = csv.trim();
+    let trimmed = trimmed.strip_suffix(',').unwrap_or(trimmed);
+    let mut cells = Vec::with_capacity(expected.min(64 * 1024));
+
+    if !trimmed.is_empty() {
+        for token in trimmed.split(',') {
+            let tok = token.trim();
+            if tok.is_empty() {
+                return Err(PackError::InvalidLayout {
+                    reason: "empty token in TMX CSV data",
+                });
+            }
+            let raw: u32 = tok.parse().map_err(|_| PackError::InvalidLayout {
+                reason: "invalid integer in TMX CSV data",
+            })?;
+            cells.push(TiledCell::from_raw_gid(raw, firstgid)?);
+            if cells.len() > expected {
+                return Err(PackError::LengthMismatch {
+                    expected,
+                    actual: cells.len(),
+                });
+            }
+        }
+    }
+
+    if cells.len() != expected {
+        return Err(PackError::LengthMismatch {
+            expected,
+            actual: cells.len(),
+        });
+    }
+    Ok(cells)
+}
+
+fn push_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Format a Tiled `.tsx` external tileset XML document.
+#[allow(clippy::too_many_arguments)]
+pub fn format_tsx(
+    name: &str,
+    tile_width: u32,
+    tile_height: u32,
+    tile_count: u32,
+    columns: u32,
+    image_source: &str,
+    image_width: u32,
+    image_height: u32,
+) -> Result<String, PackError> {
+    if tile_width == 0 || tile_height == 0 || columns == 0 || image_width == 0 || image_height == 0
+    {
+        return Err(PackError::InvalidLayout {
+            reason: "TSX tile, column, and image dimensions must be non-zero",
+        });
+    }
+    let mut out = String::with_capacity(256);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<tileset version=\"1.10\" name=\"");
+    push_xml_escaped(&mut out, name);
+    out.push_str(&format!(
+        "\" tilewidth=\"{tile_width}\" tileheight=\"{tile_height}\" tilecount=\"{tile_count}\" columns=\"{columns}\">\n"
+    ));
+    out.push_str(" <image source=\"");
+    push_xml_escaped(&mut out, image_source);
+    out.push_str(&format!(
+        "\" width=\"{image_width}\" height=\"{image_height}\"/>\n"
+    ));
+    out.push_str("</tileset>\n");
+    Ok(out)
+}
+
+/// Format a single-layer orthogonal Tiled `.tmx` map XML document with CSV
+/// tile data.
+#[allow(clippy::too_many_arguments)]
+pub fn format_tmx(
+    width: u32,
+    height: u32,
+    tile_width: u32,
+    tile_height: u32,
+    tileset_source: &str,
+    firstgid: u32,
+    layer_name: &str,
+    cells: &[TiledCell],
+) -> Result<String, PackError> {
+    if width == 0 || height == 0 || tile_width == 0 || tile_height == 0 {
+        return Err(PackError::InvalidLayout {
+            reason: "TMX map and tile dimensions must be non-zero",
+        });
+    }
+    if firstgid == 0 {
+        return Err(PackError::InvalidLayout {
+            reason: "Tiled firstgid must be >= 1",
+        });
+    }
+    let expected =
+        (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(PackError::InvalidLayout {
+                reason: "TMX cell count overflows usize",
+            })?;
+    if cells.len() != expected {
+        return Err(PackError::LengthMismatch {
+            expected,
+            actual: cells.len(),
+        });
+    }
+
+    let mut out = String::with_capacity(256 + expected.saturating_mul(4));
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!(
+        "<map version=\"1.10\" orientation=\"orthogonal\" renderorder=\"right-down\" width=\"{width}\" height=\"{height}\" tilewidth=\"{tile_width}\" tileheight=\"{tile_height}\" infinite=\"0\">\n"
+    ));
+    out.push_str(&format!(" <tileset firstgid=\"{firstgid}\" source=\""));
+    push_xml_escaped(&mut out, tileset_source);
+    out.push_str("\"/>\n");
+    out.push_str(" <layer id=\"1\" name=\"");
+    push_xml_escaped(&mut out, layer_name);
+    out.push_str(&format!("\" width=\"{width}\" height=\"{height}\">\n"));
+    out.push_str("  <data encoding=\"csv\">\n");
+
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        for x in 0..w {
+            let raw = cells[y * w + x].to_raw_gid(firstgid)?;
+            if x > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{raw}"));
+        }
+        if y + 1 < h {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+
+    out.push_str("  </data>\n");
+    out.push_str(" </layer>\n");
+    out.push_str("</map>\n");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +835,48 @@ mod tests {
         assert_eq!(usage.unique_tiles, vec![0, 9]);
         assert_eq!(usage.shared_tiles, vec![2, 5]);
         assert_eq!(usage.max_index, Some(9));
+    }
+
+    #[test]
+    fn tiled_tmx_and_tsx_round_trip_and_validate() {
+        let cells = vec![
+            TiledCell::empty(),
+            TiledCell {
+                tile_id: Some(0),
+                flip_h: true,
+                flip_v: false,
+                flip_d: false,
+            },
+            TiledCell {
+                tile_id: Some(5),
+                flip_h: false,
+                flip_v: true,
+                flip_d: true,
+            },
+            TiledCell::new(12),
+        ];
+
+        let tsx = format_tsx("demo&<tiles>", 8, 8, 64, 8, "atlas\"1\".png", 64, 64).unwrap();
+        assert!(tsx.contains("name=\"demo&amp;&lt;tiles&gt;\""));
+        assert!(tsx.contains("source=\"atlas&quot;1&quot;.png\""));
+
+        let tmx = format_tmx(2, 2, 8, 8, "tiles.tsx", 1, "Main", &cells).unwrap();
+        let start =
+            tmx.find("<data encoding=\"csv\">\n").unwrap() + "<data encoding=\"csv\">\n".len();
+        let end = tmx.find("  </data>").unwrap();
+        let parsed = parse_tmx_csv(&tmx[start..end], 2, 2, 1).unwrap();
+        assert_eq!(parsed, cells);
+
+        // Rejects wrong cell count, invalid GID < firstgid, and zero dimensions.
+        assert!(matches!(
+            parse_tmx_csv("1,2,3", 2, 2, 1),
+            Err(PackError::LengthMismatch {
+                expected: 4,
+                actual: 3
+            })
+        ));
+        assert!(parse_tmx_csv("1,2,3,4", 2, 2, 2).is_err());
+        assert!(format_tsx("bad", 0, 8, 1, 1, "a.png", 8, 8).is_err());
+        assert!(format_tmx(2, 2, 8, 8, "a.tsx", 1, "L", &cells[..3]).is_err());
     }
 }

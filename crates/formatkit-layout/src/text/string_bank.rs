@@ -10,7 +10,7 @@ use crate::prelude::*;
 use alloc::collections::BTreeMap;
 use core::ops::Range;
 
-use formatkit_core::checked_align_up_multiple;
+use formatkit_core::{checked_align_up_multiple, Error as CoreError, Result as CoreResult};
 
 use crate::spec::{try_push, LayoutError, PackPolicy};
 
@@ -946,6 +946,137 @@ pub fn splice_terminated_records(
     Ok(SplicedStringBank { bytes: out, spans })
 }
 
+/// Deduplicating NUL-terminated string-blob builder.
+///
+/// Each unique non-NUL byte sequence passed to [`Self::intern`] is appended
+/// once with a trailing `0x00` terminator, and its starting byte offset (`u32`)
+/// is returned and reused on subsequent calls with identical bytes.
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_layout::StringPool;
+///
+/// let mut pool = StringPool::new();
+/// let a = pool.intern(b"alpha").unwrap();
+/// let b = pool.intern(b"beta").unwrap();
+/// let a2 = pool.intern(b"alpha").unwrap();
+/// assert_eq!(a, 0);
+/// assert_eq!(b, 6);
+/// assert_eq!(a2, a);
+/// assert_eq!(pool.len(), 2);
+/// assert_eq!(pool.into_bytes(), b"alpha\0beta\0");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringPool {
+    buf: Vec<u8>,
+    offsets: BTreeMap<Vec<u8>, u32>,
+    max_bytes: usize,
+}
+
+impl Default for StringPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StringPool {
+    /// Construct an empty [`StringPool`] bounded only by `u32::MAX` bytes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_bytes(u32::MAX as usize)
+    }
+
+    /// Construct an empty [`StringPool`] that rejects insertions growing the
+    /// serialized blob beyond `max_bytes` (clamped at `u32::MAX`).
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            offsets: BTreeMap::new(),
+            max_bytes: max_bytes.min(u32::MAX as usize),
+        }
+    }
+
+    /// Intern `bytes` as a NUL-terminated string, returning its `u32` byte
+    /// offset within the pool.
+    ///
+    /// Rejects inputs containing embedded `0x00` bytes and insertions that
+    /// would exceed [`Self::with_max_bytes`] or `u32::MAX`.
+    pub fn intern(&mut self, bytes: &[u8]) -> CoreResult<u32> {
+        if bytes.contains(&0) {
+            return Err(CoreError::Malformed(
+                "string pool entry contains embedded NUL byte".into(),
+            ));
+        }
+        if let Some(&offset) = self.offsets.get(bytes) {
+            return Ok(offset);
+        }
+
+        let offset = u32::try_from(self.buf.len()).map_err(|_| CoreError::ResourceLimit {
+            resource: "string pool offset",
+            requested: self.buf.len() as u64,
+            limit: u64::from(u32::MAX),
+        })?;
+
+        let new_len = self
+            .buf
+            .len()
+            .checked_add(bytes.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(CoreError::ResourceLimit {
+                resource: "string pool bytes",
+                requested: u64::MAX,
+                limit: self.max_bytes as u64,
+            })?;
+
+        if new_len > self.max_bytes {
+            return Err(CoreError::ResourceLimit {
+                resource: "string pool bytes",
+                requested: new_len as u64,
+                limit: self.max_bytes as u64,
+            });
+        }
+
+        self.buf.reserve(bytes.len() + 1);
+        self.buf.extend_from_slice(bytes);
+        self.buf.push(0);
+        self.offsets.insert(bytes.to_vec(), offset);
+        Ok(offset)
+    }
+
+    /// Return the number of unique strings currently interned in the pool.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    /// Return `true` when no strings have been interned.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.offsets.is_empty()
+    }
+
+    /// Return the current serialized byte length of the pool (including NUL
+    /// terminators).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Borrow the serialized NUL-terminated string blob.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Consume the pool and return the serialized NUL-terminated string blob.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,5 +1620,46 @@ mod tests {
         let reparsed3 = split_terminated_records(&ok_no_fuse.bytes, &[0x00, 0x01, 0x02]).unwrap();
         assert_eq!(reparsed3[0].raw_bytes, b"ab\x00\x01");
         assert_eq!(reparsed3[1].raw_bytes, b"XY");
+    }
+
+    #[test]
+    fn string_pool_deduplicates_rejects_embedded_nul_and_enforces_max_bytes() {
+        let mut pool = StringPool::with_max_bytes(12);
+        assert!(pool.is_empty());
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.byte_len(), 0);
+
+        let off_a = pool.intern(b"alpha").unwrap();
+        let off_empty = pool.intern(b"").unwrap();
+        let off_a_dup = pool.intern(b"alpha").unwrap();
+        let off_b = pool.intern(b"beta").unwrap();
+
+        assert_eq!(off_a, 0);
+        assert_eq!(off_empty, 6);
+        assert_eq!(off_a_dup, 0);
+        assert_eq!(off_b, 7);
+        assert_eq!(pool.len(), 3);
+        assert!(!pool.is_empty());
+        assert_eq!(pool.byte_len(), 12);
+        assert_eq!(pool.as_bytes(), b"alpha\0\0beta\0");
+
+        // Duplicate still succeeds even at the byte cap.
+        assert_eq!(pool.intern(b"beta").unwrap(), 7);
+
+        // New string exceeding max_bytes is rejected without mutating the pool.
+        assert!(matches!(
+            pool.intern(b"x"),
+            Err(CoreError::ResourceLimit {
+                resource: "string pool bytes",
+                requested: 14,
+                limit: 12,
+            })
+        ));
+        assert_eq!(pool.len(), 3);
+
+        // Embedded NUL is rejected.
+        assert!(matches!(pool.intern(b"a\0b"), Err(CoreError::Malformed(_))));
+
+        assert_eq!(pool.into_bytes(), b"alpha\0\0beta\0");
     }
 }

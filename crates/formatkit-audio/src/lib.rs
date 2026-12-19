@@ -4,6 +4,7 @@
 //! Each audio domain is independently feature-gated:
 //! - `wav`: RIFF/WAVE headers, `smpl` loop chunks, and linear-PCM container parsing/encoding
 //! - `ima-adpcm`: IMA ADPCM 4-bit decode, nearest encode, and exact re-encode
+//! - `ms-adpcm`: Microsoft ADPCM mono/stereo 4-bit block decoder
 //! - `smf`: Standard MIDI File 1.0 bounded reader and writer
 //! - `sf2`: SoundFont 2.04 (`RIFF`/`sfbk`) writer and bounded validator
 //!
@@ -44,6 +45,14 @@ pub use ima_adpcm::{
     decode_ima_adpcm_block, decode_ima_adpcm_codes, encode_ima_adpcm_block, encode_ima_adpcm_codes,
     encode_ima_adpcm_codes_exact, encode_ima_adpcm_codes_nearest, ImaAdpcmHeader, ImaAdpcmState,
     ImaHeaderSample, ImaNibbleOrder, IMA_INDEX_TABLE, IMA_MAX_STEP_INDEX, IMA_STEP_TABLE,
+};
+
+/// Microsoft ADPCM 4-bit mono and stereo block decoding.
+#[cfg(feature = "ms-adpcm")]
+pub mod ms_adpcm;
+#[cfg(feature = "ms-adpcm")]
+pub use ms_adpcm::{
+    decode_ms_adpcm_block, MsAdpcmCoeff, MS_ADPCM_ADAPTATION_TABLE, MS_ADPCM_STANDARD_COEFFS,
 };
 
 /// Standard MIDI File (SMF 1.0) bounded reader and writer.

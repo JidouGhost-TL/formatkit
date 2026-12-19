@@ -84,8 +84,10 @@ pub use free_space::{
 pub use iff::{
     pack_iff_form, pack_iff_form_with_options, pack_iff_list, pack_riff_form,
     pack_riff_form_with_options, pack_riff_form_with_size_mode, pack_riff_list, parse_iff_form,
-    parse_iff_form_with_options, parse_riff_form, parse_riff_form_with_options, IffChunk, IffForm,
-    IffPackChunk, IffPackOptions, RiffParseOptions, RiffSizeMode, IFF_FORM_MAGIC, RIFF_MAGIC,
+    parse_iff_form_with_options, parse_iff_tree, parse_riff_form, parse_riff_form_with_options,
+    parse_riff_tree, IffChunk, IffForm, IffPackChunk, IffPackOptions, IffTreeNode, IffTreeOptions,
+    RiffParseOptions, RiffSizeMode, IFF_CAT_MAGIC, IFF_FORM_MAGIC, IFF_LIST_MAGIC, IFF_PROP_MAGIC,
+    RIFF_MAGIC,
 };
 pub use marker_scan::{
     iter_marker_scan_stream, pack_marker_scan_stream, parse_marker_scan_stream, MarkerScanIter,
@@ -116,11 +118,13 @@ pub use tables::{
     ValidatedPositiveSizes, ValidatedTerminalOffsets,
 };
 pub use text::string_bank;
+pub use text::wrap;
 pub use text::{
     format_hex_bytes, pack_aligned_string_bank, parse_aligned_string_bank, parse_hex_bytes,
     parse_hex_bytes_with_options, splice_terminated_records, split_terminated_records,
-    AlignedStringBankSpec, Charmap, CharmapControl, CharmapDecoded, CharmapEntry, CharmapLimits,
-    CharmapToken, FixedByteStringField, HexParseOptions, SplicedRecordSpan, SplicedStringBank,
-    StringBankEncoding, StringBankEntry, StringBankLayout, StringBankResult, StringBankTermination,
-    StringRecordPad, StringRecordPatch, StringSpliceMode, TerminatedRecord, DEFAULT_MAX_HEX_BYTES,
+    wrap_text_to_width, AlignedStringBankSpec, Charmap, CharmapControl, CharmapDecoded,
+    CharmapEntry, CharmapLimits, CharmapToken, FixedByteStringField, GlyphAdvance, HexParseOptions,
+    SplicedRecordSpan, SplicedStringBank, StringBankEncoding, StringBankEntry, StringBankLayout,
+    StringBankResult, StringBankTermination, StringPool, StringRecordPad, StringRecordPatch,
+    StringSpliceMode, TerminatedRecord, WrapOptions, DEFAULT_MAX_HEX_BYTES,
 };

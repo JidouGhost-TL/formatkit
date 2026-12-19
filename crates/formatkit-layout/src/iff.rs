@@ -24,6 +24,10 @@ pub struct IffChunk {
     pub payload_offset: usize,
     /// Declared payload length in bytes (excluding any odd-length pad byte).
     pub payload_len: usize,
+    /// Original alignment pad byte observed immediately after an odd-length
+    /// payload within the container boundary, or `None` when the payload length
+    /// is even or an unpadded final odd chunk ends at the container boundary.
+    pub pad_byte: Option<u8>,
 }
 
 impl IffChunk {
@@ -227,6 +231,7 @@ fn parse_form_explicit(
                     id,
                     payload_offset,
                     payload_len: clamped_len,
+                    pad_byte: None,
                 });
                 break;
             }
@@ -237,13 +242,20 @@ fn parse_form_explicit(
             });
         }
 
+        let pad_byte = if (chunk_len & 1) == 1 && payload_end < form_end {
+            Some(bytes[payload_end])
+        } else {
+            None
+        };
+
         chunks.push(IffChunk {
             id,
             payload_offset,
             payload_len: chunk_len,
+            pad_byte,
         });
 
-        pos = if (chunk_len & 1) == 1 && payload_end < form_end {
+        pos = if pad_byte.is_some() {
             payload_end + 1
         } else {
             payload_end
@@ -384,15 +396,107 @@ fn encode_u32(value: u32, endian: Endian) -> [u8; 4] {
     }
 }
 
-fn pack_container(
+/// One chunk input for [`pack_iff_form_with_options`] and
+/// [`pack_riff_form_with_options`], carrying an optional original odd-length
+/// alignment pad byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IffPackChunk<'a> {
+    /// Four-byte chunk identifier.
+    pub id: [u8; 4],
+    /// Chunk payload bytes.
+    pub payload: &'a [u8],
+    /// Optional original pad byte preserved when `payload.len()` is odd and
+    /// [`IffPackOptions::preserve_pad_bytes`] is `true`.
+    pub pad_byte: Option<u8>,
+}
+
+impl<'a> IffPackChunk<'a> {
+    /// Construct a chunk with no explicit pad byte (uses the pack options'
+    /// default pad byte when odd-length).
+    #[must_use]
+    pub const fn new(id: [u8; 4], payload: &'a [u8]) -> Self {
+        Self {
+            id,
+            payload,
+            pad_byte: None,
+        }
+    }
+
+    /// Set [`Self::pad_byte`].
+    #[must_use]
+    pub const fn with_pad_byte(mut self, pad_byte: Option<u8>) -> Self {
+        self.pad_byte = pad_byte;
+        self
+    }
+}
+
+/// Options controlling [`pack_iff_form_with_options`] and
+/// [`pack_riff_form_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IffPackOptions {
+    /// Outer and child size-field convention (default [`RiffSizeMode::Exclusive`]).
+    pub size_mode: RiffSizeMode,
+    /// When `true`, odd-length chunks emit their [`IffPackChunk::pad_byte`] if
+    /// present, falling back to [`Self::default_pad_byte`]. When `false`
+    /// (default), all odd-length chunks emit [`Self::default_pad_byte`] (`0x00`).
+    pub preserve_pad_bytes: bool,
+    /// Pad byte emitted for odd-length chunks when no original pad byte is
+    /// preserved (default `0x00`).
+    pub default_pad_byte: u8,
+}
+
+impl Default for IffPackOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IffPackOptions {
+    /// Construct canonical [`IffPackOptions`] (`RiffSizeMode::Exclusive`,
+    /// `preserve_pad_bytes: false`, `default_pad_byte: 0x00`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            size_mode: RiffSizeMode::Exclusive,
+            preserve_pad_bytes: false,
+            default_pad_byte: 0x00,
+        }
+    }
+
+    /// Set [`Self::size_mode`].
+    #[must_use]
+    pub const fn with_size_mode(mut self, size_mode: RiffSizeMode) -> Self {
+        self.size_mode = size_mode;
+        self
+    }
+
+    /// Set [`Self::preserve_pad_bytes`].
+    #[must_use]
+    pub const fn with_preserve_pad_bytes(mut self, preserve: bool) -> Self {
+        self.preserve_pad_bytes = preserve;
+        self
+    }
+
+    /// Set [`Self::default_pad_byte`].
+    #[must_use]
+    pub const fn with_default_pad_byte(mut self, pad_byte: u8) -> Self {
+        self.default_pad_byte = pad_byte;
+        self
+    }
+}
+
+fn pack_container_chunks(
     magic: [u8; 4],
     form_type: [u8; 4],
-    chunks: &[([u8; 4], &[u8])],
+    chunks: &[IffPackChunk<'_>],
     endian: Endian,
-    inclusive: bool,
+    options: IffPackOptions,
 ) -> Result<Vec<u8>> {
+    let inclusive = matches!(options.size_mode, RiffSizeMode::Inclusive);
     let mut body_len = 4usize;
-    for &(_, payload) in chunks {
+    for chunk in chunks {
+        let payload = chunk.payload;
         let declared = if inclusive {
             payload.len().checked_add(8).ok_or(Error::InvalidField {
                 what: "IFF/RIFF chunk length",
@@ -442,20 +546,45 @@ fn pack_container(
     out.extend_from_slice(&magic);
     out.extend_from_slice(&encode_u32(outer_u32, endian));
     out.extend_from_slice(&form_type);
-    for &(id, payload) in chunks {
+    for chunk in chunks {
+        let payload = chunk.payload;
         let declared = if inclusive {
             (payload.len() + 8) as u32
         } else {
             payload.len() as u32
         };
-        out.extend_from_slice(&id);
+        out.extend_from_slice(&chunk.id);
         out.extend_from_slice(&encode_u32(declared, endian));
         out.extend_from_slice(payload);
         if (payload.len() & 1) == 1 {
-            out.push(0);
+            let pad = if options.preserve_pad_bytes {
+                chunk.pad_byte.unwrap_or(options.default_pad_byte)
+            } else {
+                options.default_pad_byte
+            };
+            out.push(pad);
         }
     }
     Ok(out)
+}
+
+fn pack_container(
+    magic: [u8; 4],
+    form_type: [u8; 4],
+    chunks: &[([u8; 4], &[u8])],
+    endian: Endian,
+    inclusive: bool,
+) -> Result<Vec<u8>> {
+    let pack_chunks: Vec<IffPackChunk<'_>> = chunks
+        .iter()
+        .map(|&(id, payload)| IffPackChunk::new(id, payload))
+        .collect();
+    let options = IffPackOptions::new().with_size_mode(if inclusive {
+        RiffSizeMode::Inclusive
+    } else {
+        RiffSizeMode::Exclusive
+    });
+    pack_container_chunks(magic, form_type, &pack_chunks, endian, options)
 }
 
 /// Pack a big-endian IFF-85 `"FORM"` container from flat `(id, payload)` chunks.
@@ -463,6 +592,40 @@ fn pack_container(
 /// Odd-length chunk payloads are followed by a `0x00` even-alignment pad byte.
 pub fn pack_iff_form(form_type: [u8; 4], chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>> {
     pack_container(IFF_FORM_MAGIC, form_type, chunks, Endian::Big, false)
+}
+
+/// Pack a big-endian IFF-85 `"FORM"` container with explicit [`IffPackOptions`],
+/// optionally preserving original odd-length chunk pad bytes.
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_layout::{
+///     IffPackChunk, IffPackOptions, pack_iff_form_with_options, parse_iff_form,
+/// };
+///
+/// let chunk = IffPackChunk::new(*b"ODD ", b"abc").with_pad_byte(Some(0xFF));
+/// let opts = IffPackOptions::new().with_preserve_pad_bytes(true);
+/// let packed = pack_iff_form_with_options(*b"TEST", &[chunk], opts).unwrap();
+/// let parsed = parse_iff_form(&packed).unwrap();
+/// assert_eq!(parsed.chunks[0].pad_byte, Some(0xFF));
+/// ```
+pub fn pack_iff_form_with_options(
+    form_type: [u8; 4],
+    chunks: &[IffPackChunk<'_>],
+    options: IffPackOptions,
+) -> Result<Vec<u8>> {
+    pack_container_chunks(IFF_FORM_MAGIC, form_type, chunks, Endian::Big, options)
+}
+
+/// Pack a little-endian `"RIFF"` container with explicit [`IffPackOptions`],
+/// optionally preserving original odd-length chunk pad bytes.
+pub fn pack_riff_form_with_options(
+    form_type: [u8; 4],
+    chunks: &[IffPackChunk<'_>],
+    options: IffPackOptions,
+) -> Result<Vec<u8>> {
+    pack_container_chunks(RIFF_MAGIC, form_type, chunks, Endian::Little, options)
 }
 
 /// Pack a big-endian IFF-85 `"LIST"` container from flat `(id, payload)` chunks.
@@ -543,6 +706,7 @@ mod tests {
                 id: *b"HDR ",
                 payload_offset: 20,
                 payload_len: 4,
+                pad_byte: None,
             }
         );
         assert_eq!(
@@ -551,6 +715,7 @@ mod tests {
                 id: *b"ODD ",
                 payload_offset: 32,
                 payload_len: 3,
+                pad_byte: Some(0),
             }
         );
         // 32 + 3 + 1 pad = 36 header -> 44 payload
@@ -560,6 +725,7 @@ mod tests {
                 id: *b"TAIL",
                 payload_offset: 44,
                 payload_len: 2,
+                pad_byte: None,
             }
         );
     }
@@ -645,6 +811,7 @@ mod tests {
                 id: *b"ODD ",
                 payload_offset: 20,
                 payload_len: 3,
+                pad_byte: Some(0),
             }
         );
         assert_eq!(
@@ -653,6 +820,7 @@ mod tests {
                 id: *b"data",
                 payload_offset: 32,
                 payload_len: 4,
+                pad_byte: None,
             }
         );
         assert!(matches!(
@@ -800,5 +968,53 @@ mod tests {
         assert_eq!(&riff_list[..4], b"LIST");
         assert_eq!(&riff_list[8..12], b"INFO");
         assert_eq!(u32::from_le_bytes(riff_list[4..8].try_into().unwrap()), 16);
+    }
+
+    #[test]
+    fn preserves_nonzero_odd_pad_bytes_and_handles_parity_changes() {
+        // Build a big-endian IFF FORM with an odd chunk padded with 0xA5 and an even chunk.
+        let mut raw_iff = Vec::new();
+        raw_iff.extend_from_slice(&IFF_FORM_MAGIC);
+        raw_iff.extend_from_slice(&28u32.to_be_bytes()); // 4 (type) + 8+3+1 + 8+4 = 28
+        raw_iff.extend_from_slice(b"TEST");
+        raw_iff.extend_from_slice(b"ODD ");
+        raw_iff.extend_from_slice(&3u32.to_be_bytes());
+        raw_iff.extend_from_slice(b"abc");
+        raw_iff.push(0xA5);
+        raw_iff.extend_from_slice(b"EVEN");
+        raw_iff.extend_from_slice(&4u32.to_be_bytes());
+        raw_iff.extend_from_slice(b"wxyz");
+
+        let parsed = parse_iff_form(&raw_iff).unwrap();
+        assert_eq!(parsed.chunks[0].pad_byte, Some(0xA5));
+        assert_eq!(parsed.chunks[1].pad_byte, None);
+
+        // Repacking with preserve_pad_bytes = true reproduces the exact bytes.
+        let preserve_opts = IffPackOptions::new().with_preserve_pad_bytes(true);
+        let chunks = [
+            IffPackChunk::new(parsed.chunks[0].id, b"abc").with_pad_byte(parsed.chunks[0].pad_byte),
+            IffPackChunk::new(parsed.chunks[1].id, b"wxyz")
+                .with_pad_byte(parsed.chunks[1].pad_byte),
+        ];
+        let repacked = pack_iff_form_with_options(*b"TEST", &chunks, preserve_opts).unwrap();
+        assert_eq!(repacked, raw_iff);
+
+        // Default IffPackOptions emits canonical 0x00 pad even if chunk carries Some(0xA5).
+        let canonical =
+            pack_iff_form_with_options(*b"TEST", &chunks, IffPackOptions::default()).unwrap();
+        let canonical_parsed = parse_iff_form(&canonical).unwrap();
+        assert_eq!(canonical_parsed.chunks[0].pad_byte, Some(0x00));
+
+        // Parity-changing edits:
+        // - Odd chunk edited to even length drops the pad byte.
+        // - Even chunk edited to odd length gets default 0x00 pad (no original pad).
+        let edited = [
+            IffPackChunk::new(*b"ODD ", b"abcd").with_pad_byte(parsed.chunks[0].pad_byte),
+            IffPackChunk::new(*b"EVEN", b"wxy").with_pad_byte(parsed.chunks[1].pad_byte),
+        ];
+        let edited_riff = pack_riff_form_with_options(*b"WAVE", &edited, preserve_opts).unwrap();
+        let edited_parsed = parse_riff_form(&edited_riff).unwrap();
+        assert_eq!(edited_parsed.chunks[0].pad_byte, None);
+        assert_eq!(edited_parsed.chunks[1].pad_byte, Some(0x00));
     }
 }

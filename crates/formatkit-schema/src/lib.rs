@@ -57,8 +57,8 @@ pub use ir::*;
 pub use patch::{patch, FieldEdit};
 #[cfg(feature = "csv")]
 pub use value::{
-    csv_to_edits, format_csv_cell, lut_to_csv, object_to_csv, parse_csv_rows, records_to_csv,
-    value_to_csv_cell,
+    csv_to_edits, format_csv_cell, lut_to_csv, object_csv_to_edits, object_csv_to_edits_for_schema,
+    object_to_csv, parse_csv_rows, records_to_csv, value_to_csv_cell,
 };
 pub use value::{diff_value_edits, Value};
 pub use verify::{verify, VerificationIssue, VerificationReport};

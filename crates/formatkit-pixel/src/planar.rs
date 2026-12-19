@@ -151,6 +151,26 @@ pub struct PlanarRowLayout {
 
 impl PlanarRowLayout {
     /// Construct and validate a [`PlanarRowLayout`] with explicit strides.
+    ///
+    /// Rejects layouts whose `(plane, row)` byte spans
+    /// `[plane * plane_stride + row * row_stride .. + width / 8)` overlap or
+    /// overflow.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use formatkit_pixel::{
+    ///     BitOrder, IndexPolicy, PlanarRowLayout, pack_planar_rows_into, unpack_planar_rows_into,
+    /// };
+    ///
+    /// let layout = PlanarRowLayout::separate_planes(8, 2, 2, BitOrder::MsbFirst).unwrap();
+    /// let pixels = [0, 1, 2, 3, 3, 2, 1, 0, 1, 1, 2, 2, 3, 3, 0, 0];
+    /// let mut packed = vec![0u8; layout.min_planar_bytes().unwrap()];
+    /// pack_planar_rows_into(&pixels, layout, IndexPolicy::Reject, &mut packed).unwrap();
+    /// let mut unpacked = vec![0u8; pixels.len()];
+    /// unpack_planar_rows_into(&packed, layout, &mut unpacked).unwrap();
+    /// assert_eq!(unpacked, pixels);
+    /// ```
     pub fn new(
         width: usize,
         height: usize,
@@ -169,7 +189,47 @@ impl PlanarRowLayout {
         };
         let _ = layout.min_planar_bytes()?;
         let _ = layout.pixel_count()?;
+        layout.validate_non_overlapping()?;
         Ok(layout)
+    }
+
+    /// Validate that all `(plane, row)` byte spans
+    /// `[plane * plane_stride + row * row_stride .. + width / 8)` are pairwise
+    /// disjoint.
+    pub fn validate_non_overlapping(self) -> Result<(), PackError> {
+        let _ = self.min_planar_bytes()?;
+        if self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
+        let row_bytes = self.width / 8;
+        if self.height > 1 && self.row_stride < row_bytes {
+            return Err(PackError::InvalidLayout {
+                reason: "planar row_stride must be at least width / 8 when height > 1",
+            });
+        }
+        if self.planes > 1 && self.plane_stride < row_bytes {
+            return Err(PackError::InvalidLayout {
+                reason: "planar plane_stride must be at least width / 8 when planes > 1",
+            });
+        }
+        if self.planes > 1 && self.height > 1 {
+            let rs = self.row_stride as u128;
+            let ps = self.plane_stride as u128;
+            let rb = row_bytes as u128;
+            let max_k = (self.height - 1) as u128;
+            for dp in 1..u128::from(self.planes) {
+                let x = dp * ps;
+                let q = x / rs;
+                let k_lo = q.clamp(1, max_k);
+                let k_hi = q.saturating_add(1).clamp(1, max_k);
+                if x.abs_diff(k_lo * rs) < rb || x.abs_diff(k_hi * rs) < rb {
+                    return Err(PackError::InvalidLayout {
+                        reason: "planar row and plane spans overlap",
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Construct a separate-plane layout where each full bitplane is stored
@@ -336,8 +396,8 @@ pub fn unpack_planar_rows_into(
 ///
 /// `indices.len()` must equal `layout.width * layout.height`, and `out.len()`
 /// must be at least `layout.min_planar_bytes()`. Stride padding bytes in `out`
-/// are left untouched; when `policy == IndexPolicy::Reject` fails, `out` is not
-/// modified.
+/// are left untouched. All layout, length, and `IndexPolicy::Reject` checks run
+/// before `out` is modified.
 pub fn pack_planar_rows_into(
     indices: &[u8],
     layout: PlanarRowLayout,
@@ -346,17 +406,8 @@ pub fn pack_planar_rows_into(
 ) -> Result<(), PackError> {
     let min_bytes = layout.min_planar_bytes()?;
     let pixel_count = layout.pixel_count()?;
+    layout.validate_non_overlapping()?;
     let row_bytes = layout.width / 8;
-    if layout.width > 0 && layout.height > 1 && layout.row_stride < row_bytes {
-        return Err(PackError::InvalidLayout {
-            reason: "planar row_stride must be at least width / 8 when height > 1",
-        });
-    }
-    if layout.width > 0 && layout.height > 0 && layout.planes > 1 && layout.plane_stride == 0 {
-        return Err(PackError::InvalidLayout {
-            reason: "planar plane_stride must be nonzero when planes > 1",
-        });
-    }
     if indices.len() != pixel_count {
         return Err(PackError::LengthMismatch {
             expected: pixel_count,
@@ -585,5 +636,51 @@ mod tests {
                 actual: 31
             })
         ));
+    }
+
+    #[test]
+    fn planar_rows_rejects_overlapping_layouts_without_mutating_output() {
+        // Cross-plane row collision: (plane 0, row 1) and (plane 1, row 0) both at offset 1.
+        assert!(matches!(
+            PlanarRowLayout::new(8, 2, 2, 1, 1, BitOrder::MsbFirst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Overlapping rows within a single plane (row_bytes = 2, row_stride = 1).
+        assert!(matches!(
+            PlanarRowLayout::new(16, 2, 1, 1, 0, BitOrder::MsbFirst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Overlapping planes within a single row (row_bytes = 2, plane_stride = 1).
+        assert!(matches!(
+            PlanarRowLayout::new(16, 1, 2, 0, 1, BitOrder::MsbFirst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Subtle cross-plane collision: 4 planes of 2 bytes with row_stride = 7
+        // causes (plane 3, row 0) [6..8) to overlap (plane 0, row 1) [7..9).
+        assert!(matches!(
+            PlanarRowLayout::new(16, 5, 4, 7, 2, BitOrder::MsbFirst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Valid padded plane-major and row-interleaved layouts succeed.
+        let padded_plane_major = PlanarRowLayout::new(16, 3, 4, 3, 12, BitOrder::MsbFirst).unwrap();
+        assert_eq!(padded_plane_major.min_planar_bytes().unwrap(), 44);
+        let padded_interleaved = PlanarRowLayout::new(16, 3, 4, 12, 3, BitOrder::MsbFirst).unwrap();
+        assert_eq!(padded_interleaved.min_planar_bytes().unwrap(), 35);
+
+        // Mutating a constructed layout to overlap must still be rejected by
+        // pack_planar_rows_into before touching the destination buffer.
+        let mut mutated = PlanarRowLayout::separate_planes(8, 2, 2, BitOrder::MsbFirst).unwrap();
+        mutated.plane_stride = 1;
+        let pixels = [1u8; 16];
+        let mut dst = [0xA5u8; 4];
+        assert!(matches!(
+            pack_planar_rows_into(&pixels, mutated, IndexPolicy::Reject, &mut dst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+        assert_eq!(dst, [0xA5u8; 4]);
     }
 }

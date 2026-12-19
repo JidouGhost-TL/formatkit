@@ -35,7 +35,10 @@ pub mod ups;
 #[doc(alias = "leb128")]
 pub mod vli;
 
-pub use diff::{changed_ranges, changed_ranges_excluding, DiffExtent};
+pub use diff::{
+    changed_ranges, changed_ranges_excluding, changed_ranges_into,
+    for_each_changed_range_excluding, DiffExtent,
+};
 
 /// Supported binary patch formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

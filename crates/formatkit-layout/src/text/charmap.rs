@@ -405,8 +405,9 @@ pub struct HexParseOptions {
     /// Permit empty input (or separator-only input when `allow_separators` is
     /// `true`), returning an empty `Vec` (default `false`).
     pub allow_empty: bool,
-    /// Permit ASCII whitespace, commas (`,`), and underscores (`_`) as
-    /// separators (default `true`).
+    /// Permit ASCII whitespace and commas (`,`) as token separators, and
+    /// underscores (`_`) as intra-token digit-grouping characters (default
+    /// `true`).
     pub allow_separators: bool,
 }
 
@@ -477,9 +478,19 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
 /// Parse an arbitrary-length hexadecimal byte string according to `options`.
 ///
 /// Unlike [`parse_hex_bytes`], which enforces the 1..=16-byte charmap code
-/// contract, this helper supports large payloads up to `options.max_bytes`,
-/// optional `0x`/`0X` prefixes, and optional separators (ASCII whitespace,
-/// commas, and underscores).
+/// contract, this helper supports large payloads bounded strictly by
+/// `options.max_bytes` (checked incrementally so output never exceeds
+/// `options.max_bytes`), optional `0x`/`0X` prefixes, ASCII whitespace and
+/// comma token separators, and `_` intra-token digit grouping.
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_layout::{HexParseOptions, parse_hex_bytes_with_options};
+///
+/// let bytes = parse_hex_bytes_with_options("0xDE, 0xAD_BE, EF", &HexParseOptions::new(16)).unwrap();
+/// assert_eq!(bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+/// ```
 pub fn parse_hex_bytes_with_options(input: &str, options: &HexParseOptions) -> Result<Vec<u8>> {
     if !input.is_ascii() {
         return Err(Error::Malformed("hex byte string must be ASCII".into()));

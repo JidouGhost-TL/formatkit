@@ -7,11 +7,13 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{Error, MsbBitCursor, Result};
+use formatkit_core::{Error, MsbBitCursor, Result, WorkBudget, WorkResource};
 
 use crate::flag_lzss::OvershootPolicy;
 use crate::huffman::CanonicalHuffmanTable;
 use crate::sliding_window::{self, MatchError};
+
+const CANCEL_CHECK_INTERVAL: usize = 256;
 
 const DICBIT: usize = 13;
 const WINDOW_SIZE: usize = 1 << DICBIT; // 8192
@@ -255,13 +257,80 @@ fn decode_distance(cursor: &mut MsbBitCursor<'_>, p_tree: &Lh5Tree) -> Result<us
 ///
 /// Fails with [`Error::ResourceLimit`] before allocating if
 /// `decoded_len > config.max_output`.
+///
+/// ## Stream & Strictness Contract
+/// - **Exact-length prefix termination**: decoding stops as soon as
+///   `decoded_len` output bytes have been produced, even if the current LH5
+///   block has remaining tokens. [`Lh5Decoded::consumed`] reports the exact
+///   number of input bytes touched by the MSB bitstream cursor up to that
+///   stopping point (unread trailing tokens or outer-container trailer bytes
+///   are not consumed).
+/// - **Canonical Huffman completeness**: block trees are built via
+///   [`CanonicalHuffmanTable::from_code_lengths`], which permits incomplete
+///   canonical trees for compatibility with traditional `-lh5-` encoders.
+///   Encountering an unassigned bit prefix during decoding still returns
+///   [`Error::Malformed`].
+/// - **Prehistory & overshoot**: configured explicitly via
+///   [`Lh5Config::prehistory`] and [`Lh5Config::overshoot`].
+///
+/// For aggregate [`WorkBudget`] accounting and periodic cancellation checks,
+/// use [`decode_lh5_with_budget`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_codec::{Lh5Config, decode_lh5};
+///
+/// // Single-block LH5 stream with block_size=3, single-symbol C-tree ('A'=65),
+/// // single-symbol P-tree (0), emitting 3 bytes ("AAA").
+/// // Bits: block_size(16)=3 | T: n(5)=0,sym(5)=0 | C: n(9)=0,sym(9)=65 | P: n(4)=0,sym(4)=0
+/// let stream = [0x00, 0x03, 0x00, 0x00, 0x04, 0x10, 0x00];
+/// let decoded = decode_lh5(&stream, 3, &Lh5Config::default()).unwrap();
+/// assert_eq!(decoded.bytes, b"AAA");
+/// assert_eq!(decoded.consumed, 7);
+/// ```
 pub fn decode_lh5(input: &[u8], decoded_len: usize, config: &Lh5Config) -> Result<Lh5Decoded> {
+    decode_lh5_impl(input, decoded_len, config, None)
+}
+
+/// Decode a bounded raw LH5 bitstream under an aggregate [`WorkBudget`].
+///
+/// Charges [`WorkResource::MaterializedBytes`] for `decoded_len`, holds a
+/// temporary resident-byte reservation during decoding, checks
+/// [`WorkBudget::check_cancelled`] at every block boundary and periodically
+/// within blocks, and charges [`WorkResource::LogicalReadBytes`] for the
+/// consumed source extent.
+///
+/// Callers retaining `Lh5Decoded::bytes` in long-lived structures should
+/// acquire their own [`formatkit_core::RetainedResidentPermit`] if required by
+/// their residency policy. Do not call this inside a
+/// [`formatkit_core::materialize_transformed_member`] codec closure that
+/// already owns the materialized-byte charge; use [`decode_lh5`] there.
+pub fn decode_lh5_with_budget(
+    input: &[u8],
+    decoded_len: usize,
+    config: &Lh5Config,
+    budget: &mut WorkBudget,
+) -> Result<Lh5Decoded> {
+    decode_lh5_impl(input, decoded_len, config, Some(budget))
+}
+
+fn decode_lh5_impl(
+    input: &[u8],
+    decoded_len: usize,
+    config: &Lh5Config,
+    mut budget: Option<&mut WorkBudget>,
+) -> Result<Lh5Decoded> {
     if decoded_len > config.max_output {
         return Err(Error::ResourceLimit {
             resource: "LH5 output bytes",
             requested: decoded_len as u64,
             limit: config.max_output as u64,
         });
+    }
+
+    if let Some(b) = budget.as_deref_mut() {
+        b.check_cancelled()?;
     }
 
     if decoded_len == 0 {
@@ -271,6 +340,13 @@ pub fn decode_lh5(input: &[u8], decoded_len: usize, config: &Lh5Config) -> Resul
         });
     }
 
+    let _resident_guard = if let Some(b) = budget.as_deref_mut() {
+        b.charge(WorkResource::MaterializedBytes, decoded_len as u64)?;
+        Some(b.retain_resident(decoded_len as u64)?)
+    } else {
+        None
+    };
+
     let mut out = Vec::new();
     let prealloc = decoded_len.min(MAX_PREALLOC_BYTES);
     out.try_reserve(prealloc)
@@ -279,6 +355,10 @@ pub fn decode_lh5(input: &[u8], decoded_len: usize, config: &Lh5Config) -> Resul
     let mut cursor = MsbBitCursor::new(input);
 
     while out.len() < decoded_len {
+        if let Some(b) = budget.as_deref_mut() {
+            b.check_cancelled()?;
+        }
+
         let block_size = read_bits(&mut cursor, 16)? as usize;
         if block_size == 0 {
             return Err(Error::Malformed("LH5 block size must be nonzero".into()));
@@ -288,9 +368,14 @@ pub fn decode_lh5(input: &[u8], decoded_len: usize, config: &Lh5Config) -> Resul
         let c_tree = read_c_len(&mut cursor, &t_tree)?;
         let p_tree = read_pt_len(&mut cursor, NP, PBIT, None)?;
 
-        for _ in 0..block_size {
+        for token_idx in 0..block_size {
             if out.len() >= decoded_len {
                 break;
+            }
+            if token_idx > 0 && token_idx.is_multiple_of(CANCEL_CHECK_INTERVAL) {
+                if let Some(b) = budget.as_deref_mut() {
+                    b.check_cancelled()?;
+                }
             }
             let sym = c_tree.decode(&mut cursor)?;
             if sym < 256 {
@@ -330,9 +415,14 @@ pub fn decode_lh5(input: &[u8], decoded_len: usize, config: &Lh5Config) -> Resul
         }
     }
 
+    let consumed = cursor.byte_extent();
+    if let Some(b) = budget {
+        b.charge(WorkResource::LogicalReadBytes, consumed as u64)?;
+    }
+
     Ok(Lh5Decoded {
         bytes: out,
-        consumed: cursor.byte_extent(),
+        consumed,
     })
 }
 
@@ -605,6 +695,167 @@ mod tests {
         assert!(matches!(
             decode_lh5(&[0x00], 1, &Lh5Config::new(64)),
             Err(Error::Truncated { .. })
+        ));
+    }
+
+    /// Independently pack an explicit MSB-first bit string (`'0'` / `'1'`,
+    /// ignoring whitespace and `'_'`) into bytes without using any encoder
+    /// helpers from this crate.
+    fn pack_msb_bits(bits: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = 0u8;
+        let mut count = 0u8;
+        for ch in bits.chars() {
+            let bit = match ch {
+                '0' => 0u8,
+                '1' => 1u8,
+                ' ' | '_' | '\n' | '\r' | '\t' => continue,
+                other => panic!("unexpected bit char: {other}"),
+            };
+            cur = (cur << 1) | bit;
+            count += 1;
+            if count == 8 {
+                out.push(cur);
+                cur = 0;
+                count = 0;
+            }
+        }
+        if count > 0 {
+            out.push(cur << (8 - count));
+        }
+        out
+    }
+
+    #[test]
+    fn hand_constructed_golden_vector_nonuniform_skips_zero_runs_and_trailing_bytes() {
+        // Independently assembled bit-by-bit from the LHA -lh5- grammar:
+        // - block_size = 7 (16 bits)
+        // - T-tree (NT=19, TBIT=5, i_special=3):
+        //     n = 7 (00111)
+        //     len[0] = 2 (010) -> code 00  (C zero-run: 1 zero)
+        //     len[1] = 2 (010) -> code 01  (C zero-run: 4-bit + 3 zeros)
+        //     len[2] = 3 (011) -> code 100 (C zero-run: 9-bit + 20 zeros)
+        //     i_special=3 skip = 1 (01)    -> len[3] = 0
+        //     len[4] = 3 (011) -> code 101 (C-len = 2)
+        //     len[5] = 3 (011) -> code 110 (C-len = 3)
+        //     len[6] = 3 (011) -> code 111 (C-len = 4)
+        // - C-tree (NC=510, CBIT=9):
+        //     n = 258 (100000010)
+        //     0..65 (65 zeros): T-sym 2 (100) + 9-bit 45 (000101101)
+        //     65 'A': T-sym 4 (101) -> len 2 -> code 00
+        //     66 'B': T-sym 4 (101) -> len 2 -> code 01
+        //     67 'C': T-sym 5 (110) -> len 3 -> code 100
+        //     68 'D': T-sym 5 (110) -> len 3 -> code 101
+        //     69..256 (187 zeros):
+        //       T-sym 2 (100) + 9-bit 160 (010100000) -> 180 zeros (i=249)
+        //       T-sym 1 (01)  + 4-bit 3   (0011)      -> 6 zeros   (i=255)
+        //       T-sym 0 (00)                          -> 1 zero    (i=256)
+        //     256 (len=3): T-sym 5 (110) -> len 3 -> code 110
+        //     257 (len=4): T-sym 5 (110) -> len 3 -> code 111
+        // - P-tree (NP=14, PBIT=4, no i_special):
+        //     n = 4 (0100)
+        //     len[0] = 1 (001) -> code 0  (p=0 -> dist 1)
+        //     len[1] = 0 (000)
+        //     len[2] = 2 (010) -> code 10 (p=2 + 1 extra bit -> dist 3..4)
+        //     len[3] = 2 (010) -> code 11 (p=3 + 2 extra bits -> dist 5..8)
+        // - 7 tokens producing 14 bytes "ABCDABCDDDDABC":
+        //     'A' (00), 'B' (01), 'C' (100), 'D' (101),
+        //     match(len=4, dist=4): C=111, P=10, extra=1
+        //     match(len=3, dist=1): C=110, P=0
+        //     match(len=3, dist=7): C=110, P=11, extra=10
+        let bits = concat!(
+            "00000000_00000111 ",                // block_size = 7
+            "00111 010 010 011 01 011 011 011 ", // T-tree with nonzero i_special skip=1
+            "100000010 ",                        // C-tree n = 258
+            "100 000101101 ",                    // 65 zeros (form 2)
+            "101 101 110 110 ",                  // A, B, C, D
+            "100 010100000 01 0011 00 ",         // 180 + 6 + 1 = 187 zeros (forms 2, 1, 0)
+            "110 110 ",                          // len=3, len=4
+            "0100 001 000 010 010 ",             // P-tree
+            "00 01 100 101 ",                    // A, B, C, D
+            "111 10 1 ",                         // match len=4, dist=4 -> ABCD
+            "110 0 ",                            // match len=3, dist=1 -> DDD
+            "110 11 10"                          // match len=3, dist=7 -> ABC
+        );
+        let mut stream = pack_msb_bits(bits);
+        let exact_len = stream.len();
+        stream.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let decoded = decode_lh5(&stream, 14, &Lh5Config::new(64)).unwrap();
+        assert_eq!(decoded.bytes, b"ABCDABCDDDDABC");
+        assert_eq!(decoded.consumed, exact_len);
+    }
+
+    #[test]
+    fn hand_constructed_multiblock_and_midblock_early_termination() {
+        // Block 1: block_size=4, single C='X' (88 = 001011000), single P=0 -> "XXXX"
+        // Block 2: block_size=2, single C=256 (len=3, 100000000), single P=0 (dist=1) -> "XXX" (stops after 1st token for decoded_len=7)
+        let bits = concat!(
+            // Block 1
+            "00000000_00000100 ",   // block_size = 4
+            "00000 00000 ",         // T single 0
+            "000000000 001011000 ", // C single 'X' (88)
+            "0000 0000 ",           // P single 0
+            // Block 2
+            "00000000_00000010 ",   // block_size = 2
+            "00000 00000 ",         // T single 0
+            "000000000 100000000 ", // C single 256 (match len 3)
+            "0000 0000"             // P single 0 (dist 1)
+        );
+        let mut stream = pack_msb_bits(bits);
+        let exact_len = stream.len();
+        stream.extend_from_slice(&[0xAA, 0xBB]);
+
+        // Both blocks decode cleanly; block 2 terminates early after 1 of 2 tokens.
+        let decoded = decode_lh5(&stream, 7, &Lh5Config::new(64)).unwrap();
+        assert_eq!(decoded.bytes, b"XXXXXXX");
+        assert_eq!(decoded.consumed, exact_len);
+
+        // Requesting only 2 bytes stops mid-block-1 without touching block 2.
+        let prefix = decode_lh5(&stream, 2, &Lh5Config::new(64)).unwrap();
+        assert_eq!(prefix.bytes, b"XX");
+        assert!(prefix.consumed < exact_len);
+    }
+
+    #[test]
+    fn decode_lh5_with_budget_charges_and_respects_cancellation() {
+        use formatkit_core::{CancellationToken, WorkLimits};
+
+        let stream = encode_block(&[
+            Token::Lit(b'A'),
+            Token::Lit(b'B'),
+            Token::Match {
+                distance: 2,
+                length: 6,
+            },
+        ]);
+
+        // Normal budgeted decode charges MaterializedBytes and LogicalReadBytes.
+        let mut budget = WorkBudget::new(WorkLimits::unlimited());
+        let decoded = decode_lh5_with_budget(&stream, 8, &Lh5Config::new(64), &mut budget).unwrap();
+        assert_eq!(decoded.bytes, b"ABABABAB");
+        assert_eq!(budget.spent(WorkResource::MaterializedBytes), 8);
+        assert_eq!(
+            budget.spent(WorkResource::LogicalReadBytes),
+            decoded.consumed as u64
+        );
+        assert_eq!(budget.usage().resident_bytes(), 0);
+
+        // MaterializedBytes limit enforced.
+        let mut tight =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::MaterializedBytes, 4));
+        assert!(matches!(
+            decode_lh5_with_budget(&stream, 8, &Lh5Config::new(64), &mut tight),
+            Err(Error::ResourceLimit { .. })
+        ));
+
+        // Cancellation enforced.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut cancelled = WorkBudget::new(WorkLimits::unlimited()).with_cancellation(cancel);
+        assert!(matches!(
+            decode_lh5_with_budget(&stream, 8, &Lh5Config::new(64), &mut cancelled),
+            Err(Error::Cancelled)
         ));
     }
 }

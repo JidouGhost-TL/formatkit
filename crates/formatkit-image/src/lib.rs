@@ -1,8 +1,9 @@
-//! Reusable bounded image container codecs: PNG, GIF, PCX, TGA, and DDS.
+//! Reusable bounded image container codecs: PNG, GIF, PCX, TGA, DDS, and PPM (`P6`).
 //!
-//! Each container format is individually gated behind a Cargo feature (`png`,
-//! `gif`, `pcx`, `tga`, `dds`), and compressed PNG output is gated behind
-//! `deflate` (stored PNG works without `miniz_oxide`).
+//! Container codecs with heavier dependencies are gated behind Cargo features
+//! (`png`, `gif`, `pcx`, `tga`, `dds`), compressed PNG output is gated behind
+//! `deflate` (stored PNG works without `miniz_oxide`), and the zero-dependency
+//! Netpbm `P6` writer ([`ppm`]) is always available in `no_std + alloc`.
 //!
 //! All decoders require an explicit pixel/output ceiling (`max_pixels: u64` or
 //! `max_output_bytes: usize`) and all encoders enforce `max_bytes: usize`.
@@ -52,6 +53,10 @@ pub use pcx::{decode_pcx_rgba, encode_pcx_indexed, encode_pcx_rgba};
 pub mod png;
 #[cfg(feature = "png")]
 pub use png::{decode_png_rgba, encode_png_rgba, PngCompression, PngEncodeOptions, PngFilter};
+
+/// Bounded Netpbm binary RGB8 (`P6`) image encoder.
+pub mod ppm;
+pub use ppm::{encode_ppm_p6_rgb, encode_ppm_p6_rgba};
 
 /// TGA (Truevision TARGA) image decoding and indexed/RGBA encoding.
 #[cfg(feature = "tga")]

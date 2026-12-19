@@ -28,8 +28,14 @@ const TRAILER_LEN: usize = 12;
 /// Policy controlling verification and bounds in [`UpsPatch::parse_with_options`]
 /// and [`UpsPatch::apply_with_options`].
 ///
-/// Structural, arithmetic, and buffer-bounds validation remain mandatory even
-/// when optional checksum or source-size checks are disabled.
+/// ## Phase-Specific Application
+/// - [`UpsPatch::parse_with_options`] consults [`Self::verify_patch_crc`].
+///   Structural, magic, VLI, and chunk-terminator checks remain mandatory, and
+///   parsed allocations are bounded by the input patch length.
+/// - [`UpsPatch::apply_with_options`] consults [`Self::verify_source_crc`],
+///   [`Self::verify_target_crc`], [`Self::verify_source_size`], and
+///   [`Self::max_output_bytes`] (enforced before allocating the target buffer).
+///   It does not retroactively re-verify the raw patch CRC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UpsApplyOptions {

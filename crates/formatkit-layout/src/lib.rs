@@ -82,9 +82,10 @@ pub use free_space::{
     find_free_space, find_free_space_candidates, find_free_space_prefer_ff, FreeSpaceQuery,
 };
 pub use iff::{
-    pack_iff_form, pack_iff_list, pack_riff_form, pack_riff_form_with_size_mode, pack_riff_list,
-    parse_iff_form, parse_iff_form_with_options, parse_riff_form, parse_riff_form_with_options,
-    IffChunk, IffForm, RiffParseOptions, RiffSizeMode, IFF_FORM_MAGIC, RIFF_MAGIC,
+    pack_iff_form, pack_iff_form_with_options, pack_iff_list, pack_riff_form,
+    pack_riff_form_with_options, pack_riff_form_with_size_mode, pack_riff_list, parse_iff_form,
+    parse_iff_form_with_options, parse_riff_form, parse_riff_form_with_options, IffChunk, IffForm,
+    IffPackChunk, IffPackOptions, RiffParseOptions, RiffSizeMode, IFF_FORM_MAGIC, RIFF_MAGIC,
 };
 pub use marker_scan::{
     iter_marker_scan_stream, pack_marker_scan_stream, parse_marker_scan_stream, MarkerScanIter,

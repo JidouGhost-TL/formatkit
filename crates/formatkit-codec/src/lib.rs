@@ -115,7 +115,7 @@ pub use huffman::{
 #[doc(alias = "lha")]
 #[doc(alias = "lzh")]
 pub mod lh5;
-pub use lh5::{decode_lh5, Lh5Config, Lh5Decoded, Lh5Prehistory};
+pub use lh5::{decode_lh5, decode_lh5_with_budget, Lh5Config, Lh5Decoded, Lh5Prehistory};
 /// Orthogonal stack-backed LZ sinks, bounded decode drivers, and plane interleave helpers.
 #[doc(alias = "lzss")]
 #[doc(alias = "lz77")]
@@ -127,6 +127,10 @@ pub use lz::{
 /// Pure `no_std + alloc` LZO1X decompression and LZO1X-1 compression.
 pub mod lzo1x;
 pub use lzo1x::{decode_lzo1x, encode_lzo1x_1};
+/// Bounded raw RefPack (QFS / LZ77) command-stream decompression.
+#[doc(alias = "qfs")]
+pub mod refpack;
+pub use refpack::{decode_refpack, decode_refpack_with_budget, RefpackConfig, RefpackDecoded};
 /// Configurable high-bit and double-byte run-length encoding (RLE) and decoding, plus tagged-header framing.
 pub mod rle;
 pub use rle::{
@@ -137,7 +141,8 @@ pub use rle::{
 /// Bounded sliding-window match copying, longest-match search, and ring buffer.
 pub mod sliding_window;
 pub use sliding_window::{
-    append_match, find_longest_match, HashIndexMode, HashMatcher, MatchError, RingBuffer,
+    append_match, find_longest_match, find_longest_match_with_tie_break, HashIndexMode,
+    HashMatcher, MatchError, MatchTieBreak, RingBuffer,
 };
 /// Tag byte + 24-bit little-endian size stream headers (with 32-bit extended form).
 pub mod tagged_header;

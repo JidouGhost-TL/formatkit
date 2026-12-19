@@ -43,6 +43,10 @@ pub fn changed_ranges(before: &[u8], after: &[u8], extent: DiffExtent) -> Vec<Ra
 /// `before`/`after`. Any changed span that straddles an ignored range is split
 /// around the ignored offsets.
 ///
+/// For streaming or caller-owned collection without allocating an intermediate
+/// `Vec<Range<usize>>`, use [`for_each_changed_range_excluding`] or
+/// [`changed_ranges_into`].
+///
 /// # Examples
 /// ```
 /// use formatkit_patch::{changed_ranges_excluding, DiffExtent};
@@ -61,12 +65,46 @@ pub fn changed_ranges_excluding(
     extent: DiffExtent,
     ignored: &[Range<usize>],
 ) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    changed_ranges_into(before, after, extent, ignored, &mut spans);
+    spans
+}
+
+/// Append all contiguous half-open byte ranges where `before` and `after`
+/// differ across `extent` (excluding `ignored`) into caller-supplied `out`.
+///
+/// `out` is not cleared before appending, allowing reuse across calls.
+pub fn changed_ranges_into(
+    before: &[u8],
+    after: &[u8],
+    extent: DiffExtent,
+    ignored: &[Range<usize>],
+    out: &mut Vec<Range<usize>>,
+) {
+    for_each_changed_range_excluding(before, after, extent, ignored, |r| out.push(r));
+}
+
+/// Stream each contiguous half-open byte range where `before` and `after`
+/// differ across `extent` (excluding `ignored`) to `visit` in ascending offset
+/// order without materializing a `Vec<Range<usize>>` of output spans.
+///
+/// Allocates only a temporary normalized copy of `ignored` when `ignored` is
+/// non-empty (zero allocations when `ignored` is empty).
+pub fn for_each_changed_range_excluding<F>(
+    before: &[u8],
+    after: &[u8],
+    extent: DiffExtent,
+    ignored: &[Range<usize>],
+    mut visit: F,
+) where
+    F: FnMut(Range<usize>),
+{
     let limit = match extent {
         DiffExtent::Target => after.len(),
         DiffExtent::SourceOrTarget => before.len().max(after.len()),
     };
     if limit == 0 {
-        return Vec::new();
+        return;
     }
 
     let common = before.len().min(after.len());
@@ -98,7 +136,6 @@ pub fn changed_ranges_excluding(
         merged
     };
 
-    let mut spans = Vec::new();
     let mut i = 0usize;
     let mut ign_idx = 0usize;
 
@@ -130,11 +167,9 @@ pub fn changed_ranges_excluding(
             while i < segment_end && (i >= common || before[i] != after[i]) {
                 i += 1;
             }
-            spans.push(start..i);
+            visit(start..i);
         }
     }
-
-    spans
 }
 
 #[cfg(test)]

@@ -35,8 +35,14 @@ const TRAILER_LEN: usize = 12;
 /// Policy controlling verification and bounds in [`BpsPatch::parse_with_options`]
 /// and [`BpsPatch::apply_with_options`].
 ///
-/// Structural, arithmetic, and buffer-bounds validation remain mandatory even
-/// when optional checksum or source-size checks are disabled.
+/// ## Phase-Specific Application
+/// - [`BpsPatch::parse_with_options`] consults [`Self::verify_patch_crc`].
+///   Structural, magic, VLI, action-length, and trailing-byte checks remain
+///   mandatory, and parsed allocations are bounded by the input patch length.
+/// - [`BpsPatch::apply_with_options`] consults [`Self::verify_source_crc`],
+///   [`Self::verify_target_crc`], [`Self::verify_source_size`], and
+///   [`Self::max_output_bytes`] (enforced before allocating the target buffer).
+///   It does not retroactively re-verify the raw patch CRC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BpsApplyOptions {
@@ -808,14 +814,21 @@ fn compute_diff_spans(
     applied: &[u8],
     ignored: &[core::ops::Range<usize>],
 ) -> Vec<BpsDiffSpan> {
-    crate::diff::changed_ranges_excluding(base, applied, crate::diff::DiffExtent::Target, ignored)
-        .into_iter()
-        .map(|range| BpsDiffSpan {
-            start: range.start,
-            end: range.end,
-            bytes: applied[range].to_vec(),
-        })
-        .collect()
+    let mut spans = Vec::new();
+    crate::diff::for_each_changed_range_excluding(
+        base,
+        applied,
+        crate::diff::DiffExtent::Target,
+        ignored,
+        |range| {
+            spans.push(BpsDiffSpan {
+                start: range.start,
+                end: range.end,
+                bytes: applied[range].to_vec(),
+            });
+        },
+    );
+    spans
 }
 
 #[cfg(test)]

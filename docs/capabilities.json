@@ -335,20 +335,20 @@
     {
       "crate": "formatkit-layout",
       "module": "iff",
-      "path": "formatkit_layout::iff::{parse_iff_form, parse_iff_form_with_options, parse_riff_form, parse_riff_form_with_options, IffForm, IffChunk, RiffSizeMode, RiffParseOptions, IFF_FORM_MAGIC, RIFF_MAGIC}",
-      "summary": "Checked parsers for big-endian IFF FORM and little-endian RIFF chunk containers with even-byte pad handling, Exclusive/Inclusive/Auto size modes, and optional truncated final chunk clamping.",
-      "domain_aliases": ["IFF", "RIFF", "FORM", "FourCC", "chunk container"],
-      "use_when": "Parsing IFF or RIFF container structures (including header-inclusive size variants or bounded-window slices).",
+      "path": "formatkit_layout::iff::{parse_iff_form, parse_iff_form_with_options, parse_riff_form, parse_riff_form_with_options, pack_iff_form, pack_iff_form_with_options, pack_iff_list, pack_riff_form, pack_riff_form_with_options, pack_riff_form_with_size_mode, pack_riff_list, IffForm, IffChunk, IffPackChunk, IffPackOptions, RiffSizeMode, RiffParseOptions, IFF_FORM_MAGIC, RIFF_MAGIC}",
+      "summary": "Checked parsers and packers for big-endian IFF FORM/LIST and little-endian RIFF/LIST chunk containers with Exclusive/Inclusive/Auto size modes, optional truncated final chunk clamping, and optional original odd-length pad-byte preservation.",
+      "domain_aliases": ["IFF", "RIFF", "FORM", "FourCC", "chunk container", "odd pad byte"],
+      "use_when": "Parsing or repacking IFF or RIFF container structures (including header-inclusive size variants, bounded-window slices, or exact odd-length pad-byte preservation).",
       "avoid_when": "Chunk framing does not follow IFF/RIFF 4-byte tag + 4-byte size + pad rules (use chunks).",
       "feature_gate": null
     },
     {
       "crate": "formatkit-layout",
       "module": "text::charmap",
-      "path": "formatkit_layout::text::{Charmap, CharmapLimits, CharmapEntry, CharmapControl, CharmapToken, CharmapDecoded, FixedByteStringField, parse_hex_bytes, format_hex_bytes}",
-      "summary": "Parser and bidirectional codec for .tbl character-mapping tables with multi-byte entries, control codes, and bounded limits.",
-      "domain_aliases": [".tbl", "charmap", "table file", "custom text encoding", "script decoder", "dialogue table"],
-      "use_when": "Decoding or encoding custom binary text encodings defined by .tbl character maps.",
+      "path": "formatkit_layout::text::{Charmap, CharmapLimits, CharmapEntry, CharmapControl, CharmapToken, CharmapDecoded, FixedByteStringField, parse_hex_bytes, parse_hex_bytes_with_options, HexParseOptions, format_hex_bytes}",
+      "summary": "Parser and bidirectional codec for .tbl character-mapping tables with multi-byte entries, control codes, bounded limits, and a configurable bounded hex-byte parser supporting 0x prefixes and separators.",
+      "domain_aliases": [".tbl", "charmap", "table file", "custom text encoding", "script decoder", "dialogue table", "hex parser"],
+      "use_when": "Decoding or encoding custom binary text encodings defined by .tbl character maps, or parsing bounded arbitrary-length hex byte strings.",
       "avoid_when": "Text is standard Shift-JIS/CP932/JIS X 0201 (use formatkit_core::text) or UTF-8.",
       "feature_gate": null
     },
@@ -485,11 +485,11 @@
     {
       "crate": "formatkit-pixel",
       "module": "planar",
-      "path": "formatkit_pixel::planar::{unpack_planar_tile_8x8_into, pack_planar_tile_8x8_into}",
-      "summary": "Interleaved-row planar 8x8 tile packing and unpacking for 1, 2, and 4 bitplanes.",
-      "domain_aliases": ["bitplane", "planar tile", "8x8 tile", "CHR tile", "2bpp planar", "4bpp planar"],
-      "use_when": "Decoding or encoding 8x8 bitplane-interleaved tiles (1, 2, or 4 planes).",
-      "avoid_when": "Tiles are chunky/packed pixels or non-8x8 dimensions.",
+      "path": "formatkit_pixel::planar::{unpack_planar_tile_8x8_into, pack_planar_tile_8x8_into, PlanarRowLayout, unpack_planar_rows_into, pack_planar_rows_into}",
+      "summary": "Interleaved-row planar 8x8 tile packing/unpacking (1, 2, or 4 bitplanes) and general rectangular 1..=8-plane bitplane row packing/unpacking with validated non-overlapping row/plane strides.",
+      "domain_aliases": ["bitplane", "planar tile", "planar rows", "8x8 tile", "CHR tile", "2bpp planar", "4bpp planar", "separate planes"],
+      "use_when": "Decoding or encoding 8x8 bitplane tiles or rectangular 1..=8-plane separate-plane, interleaved-row, or padded-stride planar surfaces.",
+      "avoid_when": "Pixels are chunky/packed or widths are not multiples of 8.",
       "feature_gate": "formatkit/pixel"
     },
     {
@@ -555,11 +555,31 @@
     {
       "crate": "formatkit-codec",
       "module": "flag_lzss",
-      "path": "formatkit_codec::flag_lzss::{decode_flag_lzss, decode_flag_lzss_actions, decode_flag_lzss_ring_to_end, FlagAction, FlagLzssConfig, FlagWidth, FlagBitOrder, FlagPolarity, OvershootPolicy, FlagLzssMatch, FlagLzssOutcome}",
-      "summary": "Parameterized bounded flag-byte/flag-word LZSS stream executors for linear history and fixed-size ring buffers with caller-supplied match, literal-run, and end-of-stream actions.",
-      "domain_aliases": ["LZSS", "flag LZSS", "LZ77", "sliding window", "ring buffer", "flag word"],
-      "use_when": "Decoding flag-word LZSS streams with configurable flag width, bit order, polarity, overshoot policy, multi-action tokens (matches, literal runs, EOS), or fixed-size ring buffers.",
+      "path": "formatkit_codec::flag_lzss::{decode_flag_lzss, decode_flag_lzss_actions, decode_flag_lzss_ring_to_end, encode_flag_lzss, decode_yaz0_match_token, encode_yaz0_match_token, FlagAction, FlagLzssConfig, FlagLzssEncodeConfig, FlagWidth, BitOrder, FlagPolarity, OvershootPolicy, FlagLzssMatch, FlagLzssOutcome}",
+      "summary": "Parameterized bounded flag-byte/flag-word LZSS stream executors and encoder for linear history and fixed-size ring buffers with caller-supplied match, literal-run, and end-of-stream actions, plus Yaz0 match token helpers.",
+      "domain_aliases": ["LZSS", "flag LZSS", "LZ77", "sliding window", "ring buffer", "flag word", "Yaz0 token"],
+      "use_when": "Decoding or encoding flag-word LZSS streams with configurable flag width, bit order, polarity, overshoot policy, multi-action tokens (matches, literal runs, EOS), or Yaz0 2/3-byte match tokens.",
       "avoid_when": "Stream uses non-flag-word bit-packed tokens without fixed-width flag words (use sliding_window).",
+      "feature_gate": "formatkit/codec"
+    },
+    {
+      "crate": "formatkit-codec",
+      "module": "lh5",
+      "path": "formatkit_codec::lh5::{decode_lh5, decode_lh5_with_budget, Lh5Config, Lh5Decoded, Lh5Prehistory}",
+      "summary": "Bounded raw LH5 (LHA -lh5-) bitstream decoder with configurable prehistory/overshoot policies, exact consumed byte extent, and WorkBudget/cancellation integration.",
+      "domain_aliases": ["LH5", "LHA", "LZH", "Huffman LZSS"],
+      "use_when": "Decoding raw LHA -lh5- bitstreams where archive headers, filenames, and CRC-16 validation stay with the caller.",
+      "avoid_when": "Stream uses another LHA method (-lh0-, -lh6-, -lh7-) or requires container header parsing.",
+      "feature_gate": "formatkit/codec"
+    },
+    {
+      "crate": "formatkit-codec",
+      "module": "refpack",
+      "path": "formatkit_codec::refpack::{decode_refpack, decode_refpack_with_budget, RefpackConfig, RefpackDecoded}",
+      "summary": "Bounded standard raw RefPack (QFS) command-stream decoder with strict invalid-history rejection, exact consumed byte extent, and WorkBudget/cancellation integration.",
+      "domain_aliases": ["RefPack", "QFS", "LZ77", "command stream"],
+      "use_when": "Decoding standard raw RefPack command streams where envelope headers and framing stay with the caller.",
+      "avoid_when": "Stream uses a nonstandard split-field RefPack dialect or requires container header detection.",
       "feature_gate": "formatkit/codec"
     },
     {
@@ -575,11 +595,11 @@
     {
       "crate": "formatkit-codec",
       "module": "sliding_window",
-      "path": "formatkit_codec::sliding_window::{append_match, find_longest_match, HashMatcher, RingBuffer, MatchError}",
-      "summary": "Checked overlapping back-reference copy, longest-match search, hash-chain match finder, and explicit ring-buffer primitives.",
-      "domain_aliases": ["sliding window", "ring buffer", "LZ77", "LZSS", "back-reference copy", "overlapping copy"],
-      "use_when": "Building a custom LZ codec that needs checked overlapping copies, match search, or a ring buffer.",
-      "avoid_when": "okumura, flag_lzss, or counted_lsb already matches the stream's control loop.",
+      "path": "formatkit_codec::sliding_window::{append_match, find_longest_match, find_longest_match_with_tie_break, MatchTieBreak, HashIndexMode, HashMatcher, RingBuffer, MatchError}",
+      "summary": "Checked overlapping back-reference copy, configurable nearest/farthest longest-match search, hash-chain match finder, and explicit ring-buffer primitives.",
+      "domain_aliases": ["sliding window", "ring buffer", "LZ77", "LZSS", "back-reference copy", "overlapping copy", "match tie-break"],
+      "use_when": "Building a custom LZ codec that needs checked overlapping copies, nearest or farthest longest-match search, or a ring buffer.",
+      "avoid_when": "okumura, flag_lzss, lh5, refpack, or counted_lsb already matches the stream's control loop.",
       "feature_gate": "formatkit/codec"
     },
     {
@@ -823,6 +843,26 @@
       "feature_gate": "formatkit/dds"
     },
     {
+      "crate": "formatkit-image",
+      "module": "ppm",
+      "path": "formatkit_image::ppm::{encode_ppm_p6_rgb, encode_ppm_p6_rgba}",
+      "summary": "Bounded Netpbm binary RGB8 (P6) image writer with checked dimensions, exact input length validation, and pre-allocation output ceiling.",
+      "domain_aliases": ["PPM", "P6", "Netpbm", "RGB8 image export"],
+      "use_when": "Writing deterministic uncompressed binary RGB8 P6 PPM previews or frame dumps from RGB8 or RGBA8 buffers.",
+      "avoid_when": "Lossless compression, alpha preservation, or PPM/PNM decoding is required (use png or tga).",
+      "feature_gate": "formatkit/image"
+    },
+    {
+      "crate": "formatkit-patch",
+      "module": "diff",
+      "path": "formatkit_patch::diff::{changed_ranges, changed_ranges_excluding, changed_ranges_into, for_each_changed_range_excluding, DiffExtent}",
+      "summary": "Contiguous changed-byte-span computation between two slices across Target or SourceOrTarget extents with optional ignored ranges and zero-intermediate streaming callback.",
+      "domain_aliases": ["binary diff", "changed ranges", "diff spans", "patch regions"],
+      "use_when": "Finding contiguous modified byte ranges between original and modified buffers while optionally excluding checksum or header ranges.",
+      "avoid_when": "A full binary patch serialization format is needed (use ips, bps, or ups).",
+      "feature_gate": "formatkit/patch"
+    },
+    {
       "crate": "formatkit-patch",
       "module": "ips",
       "path": "formatkit_patch::ips::{Patch, Record, RecordData, ApplyOptions, OverlapPolicy, GrowthPolicy, Validation, create}",
@@ -835,20 +875,20 @@
     {
       "crate": "formatkit-patch",
       "module": "bps",
-      "path": "formatkit_patch::bps::{BpsPatch, BpsAction, BPS_MAGIC, BpsDiffSpan, BpsSpliceOptions, BpsSpliceReport}",
-      "summary": "BPS (Beat Patching System) binary patch parsing, CRC-32 verification, creation, application, diff-span extraction, and conflict-checked 3-way splicing.",
+      "path": "formatkit_patch::bps::{BpsPatch, BpsAction, BpsApplyOptions, BPS_MAGIC, BpsDiffSpan, BpsSpliceOptions, BpsSpliceReport}",
+      "summary": "BPS (Beat Patching System) binary patch parsing, configurable CRC-32/size/output-bound verification via BpsApplyOptions, creation, application, diff-span extraction, and conflict-checked 3-way splicing.",
       "domain_aliases": ["BPS", "Beat patch", "delta patch", "binary patch", "BPS splice"],
-      "use_when": "Applying or creating size-changing delta patches with source, target, and patch CRC-32 integrity checks.",
+      "use_when": "Applying or creating size-changing delta patches with configurable source, target, and patch CRC-32 integrity checks.",
       "avoid_when": "Target workflow requires IPS or XOR-based UPS patches.",
       "feature_gate": "formatkit/patch"
     },
     {
       "crate": "formatkit-patch",
       "module": "ups",
-      "path": "formatkit_patch::ups::{UpsPatch, UpsChunk, UPS_MAGIC}",
-      "summary": "UPS XOR-based binary patch parsing, CRC-32 verification, creation, and reversible application.",
+      "path": "formatkit_patch::ups::{UpsPatch, UpsChunk, UpsApplyOptions, UPS_MAGIC}",
+      "summary": "UPS XOR-based binary patch parsing, configurable CRC-32/size/output-bound verification via UpsApplyOptions, creation, and forward application.",
       "domain_aliases": ["UPS", "XOR patch", "binary patch"],
-      "use_when": "Applying or creating XOR-chunk UPS patches with source/target/patch CRC-32 verification.",
+      "use_when": "Applying or creating XOR-chunk UPS patches with configurable source/target/patch CRC-32 verification.",
       "avoid_when": "Delta-copy compression is needed for shifted data (use bps).",
       "feature_gate": "formatkit/patch"
     },
@@ -1115,9 +1155,9 @@
     {
       "crate": "formatkit-schema",
       "module": "value",
-      "path": "formatkit_schema::value::{Value, diff_value_edits, records_to_csv, lut_to_csv, csv_to_edits}",
-      "summary": "Neutral decoded value tree with decoupled TextEntry raw-byte framing, schema-aware diff_value_edits, optional JSON conversion, and zero-dependency RFC-4180 CSV export/import.",
-      "domain_aliases": ["value tree", "schema JSON", "schema CSV", "RFC-4180 CSV", "diff edits"],
+      "path": "formatkit_schema::value::{Value, diff_value_edits, records_to_csv, lut_to_csv, object_to_csv, csv_to_edits, object_csv_to_edits, object_csv_to_edits_for_schema, parse_csv_rows, format_csv_cell, value_to_csv_cell}",
+      "summary": "Neutral decoded value tree with decoupled TextEntry raw-byte framing, schema-aware diff_value_edits, optional JSON conversion, and zero-dependency CSV export/import (including flattened object CSV and schema-typed re-import).",
+      "domain_aliases": ["value tree", "schema JSON", "schema CSV", "RFC-4180 CSV", "object CSV", "diff edits"],
       "use_when": "Interchanging decoded schema documents with JSON editors, spreadsheets, or host UIs, or computing minimal FieldEdit diffs.",
       "avoid_when": "Working directly with strongly typed Rust structs.",
       "feature_gate": "formatkit/schema; optional formatkit-schema/json and formatkit-schema/csv"

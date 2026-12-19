@@ -76,6 +76,18 @@ pub fn append_match(
     Ok(())
 }
 
+/// Tie-breaking policy when multiple sliding-window candidates achieve the
+/// same longest match length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchTieBreak {
+    /// Prefer the smallest back-reference distance (most recent match, default).
+    #[default]
+    Nearest,
+    /// Prefer the largest back-reference distance within the active window
+    /// (oldest match).
+    Farthest,
+}
+
 /// Find the longest sliding-window match ending before `pos` for `data[pos..]`.
 ///
 /// Scans distances from `min_dist` up to `max_dist.min(pos)` and returns
@@ -94,6 +106,44 @@ pub fn find_longest_match(
     max_dist: usize,
     min_len: usize,
     max_len: usize,
+) -> Option<(usize, usize)> {
+    find_longest_match_with_tie_break(
+        data,
+        pos,
+        min_dist,
+        max_dist,
+        min_len,
+        max_len,
+        MatchTieBreak::Nearest,
+    )
+}
+
+/// Find the longest sliding-window match ending before `pos` for `data[pos..]`
+/// using an explicit [`MatchTieBreak`] policy.
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_codec::{MatchTieBreak, find_longest_match_with_tie_break};
+///
+/// let data = b"ABCD_ABCD_ABCD";
+/// assert_eq!(
+///     find_longest_match_with_tie_break(data, 10, 1, 16, 3, 4, MatchTieBreak::Nearest),
+///     Some((5, 4)),
+/// );
+/// assert_eq!(
+///     find_longest_match_with_tie_break(data, 10, 1, 16, 3, 4, MatchTieBreak::Farthest),
+///     Some((10, 4)),
+/// );
+/// ```
+pub fn find_longest_match_with_tie_break(
+    data: &[u8],
+    pos: usize,
+    min_dist: usize,
+    max_dist: usize,
+    min_len: usize,
+    max_len: usize,
+    tie_break: MatchTieBreak,
 ) -> Option<(usize, usize)> {
     if pos >= data.len()
         || min_dist == 0
@@ -116,7 +166,7 @@ pub fn find_longest_match(
     let mut best_dist = 0usize;
     let mut best_len = 0usize;
 
-    for dist in min_dist..=upper_dist {
+    let mut eval = |dist: usize| -> bool {
         let start = pos - dist;
         let mut len = 0usize;
         while len < limit && data[start + len] == data[pos + len] {
@@ -126,7 +176,25 @@ pub fn find_longest_match(
             best_dist = dist;
             best_len = len;
             if best_len == limit {
-                break;
+                return true;
+            }
+        }
+        false
+    };
+
+    match tie_break {
+        MatchTieBreak::Nearest => {
+            for dist in min_dist..=upper_dist {
+                if eval(dist) {
+                    break;
+                }
+            }
+        }
+        MatchTieBreak::Farthest => {
+            for dist in (min_dist..=upper_dist).rev() {
+                if eval(dist) {
+                    break;
+                }
             }
         }
     }
@@ -208,22 +276,25 @@ pub struct HashMatcher {
     max_dist: usize,
     inserted_up_to: usize,
     mode: HashIndexMode,
+    tie_break: MatchTieBreak,
 }
 
 impl HashMatcher {
-    /// Create a match finder using [`HashIndexMode::Byte3`] supporting
-    /// back-reference distances up to `max_dist`.
+    /// Create a match finder using [`HashIndexMode::Byte3`] and
+    /// [`MatchTieBreak::Nearest`] supporting back-reference distances up to
+    /// `max_dist`.
     ///
     /// For distances exceeding the internal hash-window ceiling (`1 << 20`),
-    /// queries fall back cleanly to [`find_longest_match`] without overflowing
-    /// or over-allocating.
+    /// queries fall back cleanly to [`find_longest_match_with_tie_break`]
+    /// without overflowing or over-allocating.
     #[must_use]
     pub fn new(max_dist: usize) -> Self {
         Self::with_mode(max_dist, HashIndexMode::Byte3)
     }
 
-    /// Create a match finder with an explicit [`HashIndexMode`] supporting
-    /// back-reference distances up to `max_dist`.
+    /// Create a match finder with an explicit [`HashIndexMode`] and
+    /// [`MatchTieBreak::Nearest`] supporting back-reference distances up to
+    /// `max_dist`.
     #[must_use]
     pub fn with_mode(max_dist: usize, mode: HashIndexMode) -> Self {
         let clamped = max_dist.max(1);
@@ -240,6 +311,7 @@ impl HashMatcher {
                 max_dist,
                 inserted_up_to: 0,
                 mode,
+                tie_break: MatchTieBreak::Nearest,
             },
             None => Self {
                 head: Vec::new(),
@@ -248,8 +320,27 @@ impl HashMatcher {
                 max_dist,
                 inserted_up_to: 0,
                 mode,
+                tie_break: MatchTieBreak::Nearest,
             },
         }
+    }
+
+    /// Configure the [`MatchTieBreak`] policy (builder style).
+    #[must_use]
+    pub const fn with_tie_break(mut self, tie_break: MatchTieBreak) -> Self {
+        self.tie_break = tie_break;
+        self
+    }
+
+    /// Return the configured [`MatchTieBreak`] policy.
+    #[must_use]
+    pub const fn tie_break(&self) -> MatchTieBreak {
+        self.tie_break
+    }
+
+    /// Update the [`MatchTieBreak`] policy in place.
+    pub fn set_tie_break(&mut self, tie_break: MatchTieBreak) {
+        self.tie_break = tie_break;
     }
 
     /// Return the configured [`HashIndexMode`].
@@ -356,7 +447,7 @@ impl HashMatcher {
         if !use_hash {
             let mut best_dist = 0usize;
             let mut best_len = 0usize;
-            for dist in min_dist..=upper_dist {
+            let mut eval = |dist: usize| -> bool {
                 let cand = pos - dist;
                 let mut len = 0usize;
                 while len < limit && data[cand + len] == data[pos + len] {
@@ -366,7 +457,24 @@ impl HashMatcher {
                     best_dist = dist;
                     best_len = len;
                     if best_len == limit {
-                        break;
+                        return true;
+                    }
+                }
+                false
+            };
+            match self.tie_break {
+                MatchTieBreak::Nearest => {
+                    for dist in min_dist..=upper_dist {
+                        if eval(dist) {
+                            break;
+                        }
+                    }
+                }
+                MatchTieBreak::Farthest => {
+                    for dist in (min_dist..=upper_dist).rev() {
+                        if eval(dist) {
+                            break;
+                        }
                     }
                 }
             }
@@ -389,10 +497,15 @@ impl HashMatcher {
                 break;
             }
             let dist = pos - cand;
-            if dist >= min_dist
-                && (best_len < min_len || data[cand + best_len] == data[pos + best_len])
-                && &data[cand..cand + key_len] == key_slice
-            {
+            let quick_ok = match self.tie_break {
+                MatchTieBreak::Nearest => {
+                    best_len < min_len || data[cand + best_len] == data[pos + best_len]
+                }
+                MatchTieBreak::Farthest => {
+                    best_len < min_len || data[cand + best_len - 1] == data[pos + best_len - 1]
+                }
+            };
+            if dist >= min_dist && quick_ok && &data[cand..cand + key_len] == key_slice {
                 let mut len = key_len;
                 while len + 8 <= limit
                     && data[cand + len..cand + len + 8] == data[pos + len..pos + len + 8]
@@ -402,10 +515,14 @@ impl HashMatcher {
                 while len < limit && data[cand + len] == data[pos + len] {
                     len += 1;
                 }
-                if len >= min_len && len > best_len && accept(dist, len) {
+                let is_better = match self.tie_break {
+                    MatchTieBreak::Nearest => len > best_len,
+                    MatchTieBreak::Farthest => len >= best_len,
+                };
+                if len >= min_len && is_better && accept(dist, len) {
                     best_dist = dist;
                     best_len = len;
-                    if best_len == limit {
+                    if self.tie_break == MatchTieBreak::Nearest && best_len == limit {
                         break;
                     }
                 }
@@ -788,5 +905,51 @@ mod tests {
             ring2.push(b);
         }
         assert_eq!(ring2.find_longest_match(b"XY", 2, 4), Some((0, 2)));
+    }
+
+    #[test]
+    fn tie_break_nearest_vs_farthest_exact_distances_overlap_and_window_expiry() {
+        let data = b"ABCD_ABCD_ABCD";
+        // Two equal-length (4-byte) matches at dist=5 and dist=10.
+        assert_eq!(
+            find_longest_match_with_tie_break(data, 10, 1, 16, 3, 4, MatchTieBreak::Nearest),
+            Some((5, 4))
+        );
+        assert_eq!(
+            find_longest_match_with_tie_break(data, 10, 1, 16, 3, 4, MatchTieBreak::Farthest),
+            Some((10, 4))
+        );
+
+        let mut near = HashMatcher::new(16);
+        assert_eq!(near.tie_break(), MatchTieBreak::Nearest);
+        assert_eq!(near.find_longest_match(data, 10, 1, 3, 4), Some((5, 4)));
+
+        let mut far = HashMatcher::new(16).with_tie_break(MatchTieBreak::Farthest);
+        assert_eq!(far.tie_break(), MatchTieBreak::Farthest);
+        assert_eq!(far.find_longest_match(data, 10, 1, 3, 4), Some((10, 4)));
+
+        // Window expiration: max_dist = 8 excludes dist=10, so Farthest selects dist=5.
+        assert_eq!(
+            find_longest_match_with_tie_break(data, 10, 1, 8, 3, 4, MatchTieBreak::Farthest),
+            Some((5, 4))
+        );
+        let mut far_short = HashMatcher::new(8).with_tie_break(MatchTieBreak::Farthest);
+        assert_eq!(
+            far_short.find_longest_match(data, 10, 1, 3, 4),
+            Some((5, 4))
+        );
+
+        // Overlapping RLE-style matches: "AAAAAAA" at pos=4, max_len=3.
+        let rle = b"AAAAAAA";
+        assert_eq!(
+            find_longest_match_with_tie_break(rle, 4, 1, 4, 3, 3, MatchTieBreak::Nearest),
+            Some((1, 3))
+        );
+        assert_eq!(
+            find_longest_match_with_tie_break(rle, 4, 1, 4, 3, 3, MatchTieBreak::Farthest),
+            Some((4, 3))
+        );
+        let mut far_rle = HashMatcher::new(4).with_tie_break(MatchTieBreak::Farthest);
+        assert_eq!(far_rle.find_longest_match(rle, 4, 1, 3, 3), Some((4, 3)));
     }
 }

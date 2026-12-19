@@ -50,11 +50,11 @@ packages can also be consumed directly without the umbrella.
 | `formatkit-runtime` | Explicit owner-module composition (`Strict`/`Legacy`), resident writers and operation dispatch |
 | `formatkit-archive` | Mounted browsing, extraction to caller sinks, injected traversal and `paired_stored_mount` |
 | `formatkit-pixel` | Generic packed pixels, `palette`, `planar`, `glyph`, `morton`, `atlas` (including `rotate_rgba`), `tilemap` (including `analyze_tile_usage`), channel masks and `dxt` (S3TC) |
-| `formatkit-codec` | Bounded compression (`okumura`, `flag_lzss`, `counted_lsb`, `lz`, `sliding_window`, `deflate`/`inflate`/`gzip`/`lzma`/`rnc`), tagged-header LZ77/Huffman/RLE/delta streams, `bit_unpack`, `delta`, `huffman`, and `rle` |
-| `formatkit-image` | Bounded image container codecs: `png` (stored or compressed), `gif`, `pcx`, `tga`, and optional `dds` |
+| `formatkit-codec` | Bounded compression (`okumura`, `flag_lzss`, `lh5`, `refpack`, `counted_lsb`, `lz`, `sliding_window`, `deflate`/`inflate`/`gzip`/`lzma`/`rnc`), tagged-header LZ77/Huffman/RLE/delta streams, `bit_unpack`, `delta`, `huffman`, and `rle` |
+| `formatkit-image` | Bounded image container codecs: `png` (stored or compressed), `gif`, `pcx`, `tga`, `ppm` (`P6` RGB8 writer), and optional `dds` |
 | `formatkit-audio` | Bounded audio and music codecs: `wav` (RIFF/WAVE with `fact` and `smpl` loops), `ima_adpcm`, `smf` (MIDI reader/writer), and `sf2` (SoundFont 2 writer/validator) |
 | `formatkit-gltf` | Dependency-free glTF 2.0 (`.glb` and split `.gltf` + `.bin`) builder, strict GLB reader/writer, and 3D transform helpers |
-| `formatkit-patch` | `ips`, `bps` (including `BpsDiffSpan`/`BpsSpliceOptions`), `ups`, and `vli` parsing, serialization, creation and policy-controlled application |
+| `formatkit-patch` | `diff` (`changed_ranges`), `ips`, `bps` (including `BpsApplyOptions`/`BpsDiffSpan`/`BpsSpliceOptions`), `ups` (including `UpsApplyOptions`), and `vli` parsing, serialization, creation and policy-controlled application |
 | `formatkit-schema` | Declarative binary schema IR (`formatkit.schema/1`), decode, verify, patch, `diff_edits`, and CSV/JSON interchange |
 | `formatkit-asset-map` | Canonical `formatkit.asset-map.v1` declarative asset-map schema, structural validator, and optional JSON serialization |
 | `formatkit-corpus` | Explicit-root discovery without a built-in sample set |

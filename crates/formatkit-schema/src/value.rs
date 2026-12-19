@@ -1625,19 +1625,36 @@ pub fn lut_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
 }
 
 #[cfg(feature = "csv")]
-fn flatten_object_csv_rows(prefix: &str, value: &Value, out: &mut String) {
+fn validate_object_csv_key(key: &str) -> Result<(), SchemaError> {
+    if key.is_empty() || key.contains('.') || key.contains('[') || key.contains(']') {
+        return Err(SchemaError::Csv(format!(
+            "object key `{key}` cannot be represented unambiguously as a patch path"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "csv")]
+fn flatten_object_csv_rows(
+    prefix: &str,
+    value: &Value,
+    out: &mut String,
+) -> Result<(), SchemaError> {
     match value {
-        Value::Object(map) if !map.is_empty() => {
+        Value::Object(map) => {
             for (k, v) in map {
+                validate_object_csv_key(k)?;
                 let next = join_path(prefix, k);
-                flatten_object_csv_rows(&next, v, out);
+                flatten_object_csv_rows(&next, v, out)?;
             }
+            Ok(())
         }
-        Value::Array(items) if !items.is_empty() => {
+        Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 let next = format!("{prefix}[{i}]");
-                flatten_object_csv_rows(&next, item, out);
+                flatten_object_csv_rows(&next, item, out)?;
             }
+            Ok(())
         }
         other => {
             escape_csv_cell(prefix, out);
@@ -1645,6 +1662,7 @@ fn flatten_object_csv_rows(prefix: &str, value: &Value, out: &mut String) {
             let cell = value_to_csv_cell(other);
             escape_csv_cell(&cell, out);
             out.push('\n');
+            Ok(())
         }
     }
 }
@@ -1654,6 +1672,14 @@ fn flatten_object_csv_rows(prefix: &str, value: &Value, out: &mut String) {
 /// Nested [`Value::Object`] and [`Value::Array`] values are flattened into
 /// dot/index field paths (for example `header.version` or `slots[0].id`) in
 /// deterministic sorted key / index order.
+///
+/// - Object keys must be non-empty and must not contain `.`, `[`, or `]` so
+///   that exported paths remain unambiguous under the schema patch grammar.
+/// - Empty [`Value::Object`] and empty [`Value::Array`] containers emit no CSV
+///   rows because they contain no leaf values.
+///
+/// To convert the CSV back into [`FieldEdit`]s, use [`object_csv_to_edits_for_schema`]
+/// (recommended for lossless typed round-tripping) or [`object_csv_to_edits`].
 #[cfg(feature = "csv")]
 pub fn object_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
     let root = doc
@@ -1662,16 +1688,19 @@ pub fn object_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
         .ok_or_else(|| SchemaError::Csv("document root is not an object".into()))?;
     let mut out = String::from("path,value\n");
     for (k, v) in root {
-        flatten_object_csv_rows(k, v, &mut out);
+        validate_object_csv_key(k)?;
+        flatten_object_csv_rows(k, v, &mut out)?;
     }
     Ok(out)
 }
 
-/// Parse RFC-4180 CSV text into rows of unescaped cell strings.
+/// Parse CSV text into rows of unescaped cell strings.
 ///
-/// Supports quoted fields containing commas, newlines (`\n` or `\r\n`), and
-/// doubled `""` quotes. Rejects unterminated quoted fields and unexpected
-/// characters following a closing quote.
+/// Accepts RFC-4180 quoted fields (containing commas, newlines, and doubled
+/// `""` quotes) along with permissive line endings (`\n`, `\r\n`, and bare
+/// `\r`) and bare `"` characters appearing inside already-started unquoted
+/// fields. Rejects unterminated quoted fields and unexpected characters
+/// following a closing quote.
 #[cfg(feature = "csv")]
 pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -1789,13 +1818,15 @@ fn parse_csv_scalar(cell: &str) -> Value {
     Value::String(cell.to_owned())
 }
 
-/// Parse RFC-4180 CSV exported by [`records_to_csv`], [`lut_to_csv`], or [`object_to_csv`]
-/// into [`FieldEdit`]s.
+/// Parse RFC-4180 CSV exported by [`records_to_csv`] or [`lut_to_csv`] into
+/// [`FieldEdit`]s.
 ///
 /// - When the header is `index,value`, emits `lut[<i>]` edits.
-/// - When the header is `path,value`, emits `<path>` edits directly.
 /// - Otherwise, expects a `row_index` column (or falls back to 0-based row order)
 ///   and emits `rows[<i>].<col>` edits for every non-empty cell.
+///
+/// For `path,value` CSV exported by [`object_to_csv`], use
+/// [`object_csv_to_edits`] or [`object_csv_to_edits_for_schema`].
 #[cfg(feature = "csv")]
 pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
     let rows = parse_csv_rows(csv)?;
@@ -1818,29 +1849,6 @@ pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
                 .map_err(|_| SchemaError::Csv(format!("invalid LUT index `{}`", row[0])))?;
             edits.push(FieldEdit {
                 path: format!("lut[{idx}]"),
-                value: parse_csv_scalar(&row[1]),
-            });
-        }
-        return Ok(edits);
-    }
-    if header.len() == 2 && header[0] == "path" && header[1] == "value" {
-        let mut edits = Vec::new();
-        for (line_no, row) in rows.iter().enumerate().skip(1) {
-            if row.len() != 2 {
-                return Err(SchemaError::Csv(format!(
-                    "row {} has {} columns, expected 2",
-                    line_no + 1,
-                    row.len()
-                )));
-            }
-            if row[0].is_empty() {
-                return Err(SchemaError::Csv(format!(
-                    "row {} has an empty field path",
-                    line_no + 1
-                )));
-            }
-            edits.push(FieldEdit {
-                path: row[0].clone(),
                 value: parse_csv_scalar(&row[1]),
             });
         }
@@ -1881,9 +1889,406 @@ pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
     Ok(edits)
 }
 
+/// Parse two-column `path,value` CSV exported by [`object_to_csv`] into
+/// [`FieldEdit`]s using untyped scalar inference.
+///
+/// Because CSV cells carry no type tags, numeric-looking strings (e.g. `"0012"`),
+/// boolean-looking strings (e.g. `"true"`), and hex byte fields cannot be
+/// distinguished without schema context. When a [`SchemaDoc`] is available,
+/// prefer [`object_csv_to_edits_for_schema`] for lossless typed conversion.
+#[cfg(feature = "csv")]
+pub fn object_csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
+    let rows = parse_csv_rows(csv)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let header = &rows[0];
+    if header.len() != 2 || header[0] != "path" || header[1] != "value" {
+        return Err(SchemaError::Csv(
+            "expected `path,value` header for object CSV".into(),
+        ));
+    }
+    let mut edits = Vec::with_capacity(rows.len().saturating_sub(1));
+    for (line_no, row) in rows.iter().enumerate().skip(1) {
+        if row.len() != 2 {
+            return Err(SchemaError::Csv(format!(
+                "row {} has {} columns, expected 2",
+                line_no + 1,
+                row.len()
+            )));
+        }
+        if row[0].is_empty() {
+            return Err(SchemaError::Csv(format!(
+                "row {} has an empty field path",
+                line_no + 1
+            )));
+        }
+        edits.push(FieldEdit {
+            path: row[0].clone(),
+            value: parse_csv_scalar(&row[1]),
+        });
+    }
+    Ok(edits)
+}
+
+#[cfg(feature = "csv")]
+#[derive(Debug, Clone, Copy)]
+enum ResolvedLeafType {
+    Unsigned,
+    Signed,
+    Float,
+    Bool,
+    String,
+    Bytes(usize),
+}
+
+#[cfg(feature = "csv")]
+fn parse_path_segment_index(segment: &str) -> Result<(&str, Vec<usize>), SchemaError> {
+    let Some(bracket) = segment.find('[') else {
+        return Ok((segment, Vec::new()));
+    };
+    let name = &segment[..bracket];
+    let mut rem = &segment[bracket..];
+    let mut indices = Vec::new();
+    while !rem.is_empty() {
+        let after_open = rem
+            .strip_prefix('[')
+            .ok_or_else(|| SchemaError::Csv(format!("invalid path segment `{segment}`")))?;
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| SchemaError::Csv(format!("invalid path segment `{segment}`")))?;
+        let idx = after_open[..close]
+            .parse::<usize>()
+            .map_err(|_| SchemaError::Csv(format!("invalid array index in `{segment}`")))?;
+        indices.push(idx);
+        rem = &after_open[close + 1..];
+    }
+    Ok((name, indices))
+}
+
+#[cfg(feature = "csv")]
+fn resolve_scalar_type(scalar: ScalarType) -> ResolvedLeafType {
+    match scalar {
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U24 | ScalarType::U32 | ScalarType::U64 => {
+            ResolvedLeafType::Unsigned
+        }
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I24 | ScalarType::I32 | ScalarType::I64 => {
+            ResolvedLeafType::Signed
+        }
+        ScalarType::F32 | ScalarType::F64 => ResolvedLeafType::Float,
+    }
+}
+
+#[cfg(feature = "csv")]
+fn resolve_field_type(
+    field_type: &FieldType,
+    indices: &[usize],
+    rest: Option<&str>,
+    full_path: &str,
+) -> Result<ResolvedLeafType, SchemaError> {
+    if let Some((&_idx, tail_indices)) = indices.split_first() {
+        return match field_type {
+            FieldType::Array { elem, .. } => {
+                resolve_field_type(elem, tail_indices, rest, full_path)
+            }
+            FieldType::BitfieldArray { .. } if tail_indices.is_empty() && rest.is_none() => {
+                Ok(ResolvedLeafType::Unsigned)
+            }
+            _ => Err(SchemaError::Csv(format!(
+                "path `{full_path}` indexes a non-array field"
+            ))),
+        };
+    }
+
+    if let Some(subpath) = rest {
+        return match field_type {
+            FieldType::Struct { fields, .. } => resolve_fields_path(fields, subpath, full_path),
+            FieldType::Pointer { target, .. } => match target.as_ref() {
+                TargetPayloadSpec::FixedStruct { fields, .. } => {
+                    resolve_fields_path(fields, subpath, full_path)
+                }
+                _ => Err(SchemaError::Csv(format!(
+                    "path `{full_path}` descends into non-struct pointer target"
+                ))),
+            },
+            _ => Err(SchemaError::Csv(format!(
+                "path `{full_path}` descends into scalar field"
+            ))),
+        };
+    }
+
+    match field_type {
+        FieldType::U8
+        | FieldType::U16
+        | FieldType::U24
+        | FieldType::U32
+        | FieldType::U64
+        | FieldType::PackedBcd { .. }
+        | FieldType::Bitflags { .. } => Ok(ResolvedLeafType::Unsigned),
+        FieldType::I8 | FieldType::I16 | FieldType::I24 | FieldType::I32 | FieldType::I64 => {
+            Ok(ResolvedLeafType::Signed)
+        }
+        FieldType::F32 | FieldType::F64 | FieldType::FixedPoint { .. } => {
+            Ok(ResolvedLeafType::Float)
+        }
+        FieldType::Bool => Ok(ResolvedLeafType::Bool),
+        FieldType::Bitfield { signed, .. } => Ok(if *signed {
+            ResolvedLeafType::Signed
+        } else {
+            ResolvedLeafType::Unsigned
+        }),
+        FieldType::FixedString { .. } | FieldType::TerminatedString { .. } => {
+            Ok(ResolvedLeafType::String)
+        }
+        FieldType::Bytes { len } | FieldType::OpaqueBytes { len } => {
+            Ok(ResolvedLeafType::Bytes(*len))
+        }
+        FieldType::Pointer { target, .. } => match target.as_ref() {
+            TargetPayloadSpec::TerminatedString { .. } => Ok(ResolvedLeafType::String),
+            TargetPayloadSpec::RawBytes { len: Some(len) } => Ok(ResolvedLeafType::Bytes(*len)),
+            _ => Err(SchemaError::Csv(format!(
+                "path `{full_path}` targets non-scalar pointer payload"
+            ))),
+        },
+        FieldType::Array { .. } | FieldType::BitfieldArray { .. } | FieldType::Struct { .. } => {
+            Err(SchemaError::Csv(format!(
+                "path `{full_path}` targets a container rather than a leaf field"
+            )))
+        }
+    }
+}
+
+#[cfg(feature = "csv")]
+fn resolve_fields_path(
+    fields: &[FieldSpec],
+    path: &str,
+    full_path: &str,
+) -> Result<ResolvedLeafType, SchemaError> {
+    let (head, rest) = match path.find('.') {
+        Some(pos) => (&path[..pos], Some(&path[pos + 1..])),
+        None => (path, None),
+    };
+    let (name, indices) = parse_path_segment_index(head)?;
+    let spec = fields
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| SchemaError::Csv(format!("unknown schema field path `{full_path}`")))?;
+    resolve_field_type(&spec.field_type, &indices, rest, full_path)
+}
+
+#[cfg(feature = "csv")]
+fn resolve_body_path(
+    body: &BodySpec,
+    path: &str,
+    full_path: &str,
+) -> Result<ResolvedLeafType, SchemaError> {
+    match body {
+        BodySpec::SparseFields { fields } => resolve_fields_path(fields, path, full_path),
+        BodySpec::RecordTable {
+            fields,
+            discriminator,
+            ..
+        } => {
+            let (head, rest) = match path.find('.') {
+                Some(pos) => (&path[..pos], Some(&path[pos + 1..])),
+                None => (path, None),
+            };
+            let (name, indices) = parse_path_segment_index(head)?;
+            if name != "rows" || indices.len() != 1 {
+                return Err(SchemaError::Csv(format!(
+                    "expected `rows[<i>].<field>` path, got `{full_path}`"
+                )));
+            }
+            let subpath = rest.ok_or_else(|| {
+                SchemaError::Csv(format!(
+                    "expected `rows[<i>].<field>` path, got `{full_path}`"
+                ))
+            })?;
+            if let Ok(resolved) = resolve_fields_path(fields, subpath, full_path) {
+                return Ok(resolved);
+            }
+            if let Some(disc) = discriminator {
+                for variant in disc.variants.values() {
+                    if let Ok(resolved) = resolve_fields_path(&variant.fields, subpath, full_path) {
+                        return Ok(resolved);
+                    }
+                }
+            }
+            Err(SchemaError::Csv(format!(
+                "unknown record table field path `{full_path}`"
+            )))
+        }
+        BodySpec::Lut { elem, .. } => {
+            let (name, indices) = parse_path_segment_index(path)?;
+            if name != "lut" || indices.len() != 1 {
+                return Err(SchemaError::Csv(format!(
+                    "expected `lut[<i>]` path, got `{full_path}`"
+                )));
+            }
+            Ok(resolve_scalar_type(*elem))
+        }
+        BodySpec::Segmented { segments } => {
+            let (head, rest) = match path.find('.') {
+                Some(pos) => (&path[..pos], Some(&path[pos + 1..])),
+                None => (path, None),
+            };
+            let seg = segments.iter().find(|s| s.name == head).ok_or_else(|| {
+                SchemaError::Csv(format!("unknown segment `{head}` in path `{full_path}`"))
+            })?;
+            let subpath = rest.ok_or_else(|| {
+                SchemaError::Csv(format!("segment path `{full_path}` is missing a field"))
+            })?;
+            resolve_body_path(&seg.body, subpath, full_path)
+        }
+        _ => Err(SchemaError::Csv(format!(
+            "schema-typed object CSV is not supported for path `{full_path}`"
+        ))),
+    }
+}
+
+#[cfg(feature = "csv")]
+fn parse_csv_cell_for_leaf(
+    cell: &str,
+    leaf: ResolvedLeafType,
+    path: &str,
+) -> Result<Value, SchemaError> {
+    match leaf {
+        ResolvedLeafType::Unsigned => cell.parse::<u64>().map(Value::UInt).map_err(|_| {
+            SchemaError::Csv(format!("invalid unsigned integer `{cell}` at `{path}`"))
+        }),
+        ResolvedLeafType::Signed => cell
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|_| SchemaError::Csv(format!("invalid signed integer `{cell}` at `{path}`"))),
+        ResolvedLeafType::Float => {
+            let v = cell
+                .parse::<f64>()
+                .map_err(|_| SchemaError::Csv(format!("invalid float `{cell}` at `{path}`")))?;
+            if !v.is_finite() {
+                return Err(SchemaError::Csv(format!(
+                    "non-finite float `{cell}` at `{path}`"
+                )));
+            }
+            Ok(Value::Float(v))
+        }
+        ResolvedLeafType::Bool => match cell {
+            "true" | "1" => Ok(Value::Bool(true)),
+            "false" | "0" => Ok(Value::Bool(false)),
+            _ => Err(SchemaError::Csv(format!(
+                "invalid boolean `{cell}` at `{path}`"
+            ))),
+        },
+        ResolvedLeafType::String => Ok(Value::String(cell.to_owned())),
+        ResolvedLeafType::Bytes(expected_len) => {
+            let opts = formatkit_layout::HexParseOptions::new(expected_len);
+            let bytes =
+                formatkit_layout::parse_hex_bytes_with_options(cell, &opts).map_err(|e| {
+                    SchemaError::Csv(format!("invalid hex bytes `{cell}` at `{path}`: {e}"))
+                })?;
+            if bytes.len() != expected_len {
+                return Err(SchemaError::Csv(format!(
+                    "expected {expected_len} hex bytes at `{path}`, got {}",
+                    bytes.len()
+                )));
+            }
+            Ok(Value::Bytes(bytes))
+        }
+    }
+}
+
+/// Parse two-column `path,value` CSV exported by [`object_to_csv`] into
+/// schema-typed [`FieldEdit`]s using `doc`'s declared field types.
+///
+/// Unlike [`object_csv_to_edits`], this preserves string fields whose text looks
+/// like numbers or booleans (e.g. `"0012"`, `"true"`), parses `Bytes` /
+/// `OpaqueBytes` fields from hex into [`Value::Bytes`], and emits exact
+/// [`Value::UInt`], [`Value::Int`], [`Value::Float`], or [`Value::Bool`]
+/// variants matching `doc` so the resulting edits apply cleanly with
+/// [`crate::patch()`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_core::Endian;
+/// use formatkit_schema::{
+///     BodySpec, FieldSpec, FieldType, NoopHooks, SchemaDoc, TextEncoding, decode,
+///     object_csv_to_edits_for_schema, object_to_csv, patch,
+/// };
+///
+/// let schema = SchemaDoc::new(
+///     "demo.obj",
+///     Endian::Little,
+///     BodySpec::SparseFields {
+///         fields: vec![
+///             FieldSpec::new("id", 0, FieldType::U16),
+///             FieldSpec::new(
+///                 "code",
+///                 2,
+///                 FieldType::FixedString {
+///                     len: 4,
+///                     encoding: TextEncoding::Ascii,
+///                     pad: 0,
+///                     trim: true,
+///                     on_error: Default::default(),
+///                 },
+///             ),
+///             FieldSpec::new("tag", 6, FieldType::Bytes { len: 2 }),
+///         ],
+///     },
+/// );
+/// let raw = [0x2A, 0x00, b'0', b'0', b'1', b'2', 0xDE, 0xAD];
+/// let decoded = decode(&schema, &raw, &NoopHooks).unwrap();
+/// let csv = object_to_csv(&decoded).unwrap();
+/// let edits = object_csv_to_edits_for_schema(&csv, &schema).unwrap();
+/// let patched = patch(&schema, &raw, &edits, &NoopHooks).unwrap();
+/// assert_eq!(patched, raw);
+/// ```
+#[cfg(feature = "csv")]
+pub fn object_csv_to_edits_for_schema(
+    csv: &str,
+    doc: &SchemaDoc,
+) -> Result<Vec<FieldEdit>, SchemaError> {
+    let rows = parse_csv_rows(csv)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let header = &rows[0];
+    if header.len() != 2 || header[0] != "path" || header[1] != "value" {
+        return Err(SchemaError::Csv(
+            "expected `path,value` header for object CSV".into(),
+        ));
+    }
+    let mut edits = Vec::with_capacity(rows.len().saturating_sub(1));
+    for (line_no, row) in rows.iter().enumerate().skip(1) {
+        if row.len() != 2 {
+            return Err(SchemaError::Csv(format!(
+                "row {} has {} columns, expected 2",
+                line_no + 1,
+                row.len()
+            )));
+        }
+        let path = &row[0];
+        if path.is_empty() {
+            return Err(SchemaError::Csv(format!(
+                "row {} has an empty field path",
+                line_no + 1
+            )));
+        }
+        let leaf = resolve_body_path(&doc.body, path, path)?;
+        let value = parse_csv_cell_for_leaf(&row[1], leaf, path)?;
+        edits.push(FieldEdit {
+            path: path.clone(),
+            value,
+        });
+    }
+    Ok(edits)
+}
+
 #[cfg(all(test, feature = "csv"))]
 mod csv_tests {
     use super::*;
+    use crate::{decode, patch, NoopHooks, TextEncoding};
+    use formatkit_core::Endian;
 
     #[test]
     fn format_and_parse_csv_cells_and_rows() {
@@ -1892,7 +2297,7 @@ mod csv_tests {
         assert_eq!(format_csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(format_csv_cell("line1\nline2"), "\"line1\nline2\"");
 
-        let csv = "k,v\r\n\"a,b\",\"say \"\"hi\"\"\"\n\"multi\nline\",42\n";
+        let csv = "k,v\r\n\"a,b\",\"say \"\"hi\"\"\"\n\"multi\nline\",42\r\"\",tail\n";
         let rows = parse_csv_rows(csv).unwrap();
         assert_eq!(
             rows,
@@ -1900,8 +2305,13 @@ mod csv_tests {
                 vec!["k".to_string(), "v".to_string()],
                 vec!["a,b".to_string(), "say \"hi\"".to_string()],
                 vec!["multi\nline".to_string(), "42".to_string()],
+                vec!["".to_string(), "tail".to_string()],
             ]
         );
+
+        // Permissive extensions: bare quote inside unquoted field, empty trailing field.
+        let permissive = parse_csv_rows("a\"b,\n").unwrap();
+        assert_eq!(permissive, vec![vec!["a\"b".to_string(), String::new()]]);
 
         assert!(parse_csv_rows("\"unterminated").is_err());
         assert!(parse_csv_rows("\"bad\"x,1").is_err());
@@ -1911,17 +2321,93 @@ mod csv_tests {
     fn value_to_csv_cell_formats_all_variants() {
         assert_eq!(value_to_csv_cell(&Value::Null), "");
         assert_eq!(value_to_csv_cell(&Value::Bool(true)), "true");
+        assert_eq!(value_to_csv_cell(&Value::Bool(false)), "false");
         assert_eq!(value_to_csv_cell(&Value::Int(-7)), "-7");
         assert_eq!(value_to_csv_cell(&Value::UInt(99)), "99");
+        assert_eq!(value_to_csv_cell(&Value::Float(1.5)), "1.5");
         assert_eq!(value_to_csv_cell(&Value::String("abc".into())), "abc");
+        assert_eq!(
+            value_to_csv_cell(&Value::TextEntry {
+                raw: vec![0x41, 0x42],
+                text: Some("AB".into()),
+            }),
+            "AB"
+        );
+        assert_eq!(
+            value_to_csv_cell(&Value::TextEntry {
+                raw: vec![0xbe, 0xef],
+                text: None,
+            }),
+            "beef"
+        );
         assert_eq!(value_to_csv_cell(&Value::Bytes(vec![0xde, 0xad])), "dead");
         assert_eq!(
             value_to_csv_cell(&Value::Flags {
                 raw: 5,
-                active: Vec::new(),
+                active: vec!["flag_a".into()],
             }),
             "5"
         );
+        assert_eq!(
+            value_to_csv_cell(&Value::Array(vec![
+                Value::UInt(1),
+                Value::String("x".into())
+            ])),
+            "1;x"
+        );
+        let mut map = BTreeMap::new();
+        map.insert("a".into(), Value::Int(1));
+        map.insert("b".into(), Value::Bool(false));
+        assert_eq!(value_to_csv_cell(&Value::Object(map)), "a=1;b=false");
+    }
+
+    #[test]
+    fn csv_to_edits_preserves_legacy_two_column_record_table_named_path_value() {
+        let csv = "path,value\nname,42\n";
+        let edits = csv_to_edits(csv).unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].path, "rows[0].path");
+        assert_eq!(edits[0].value, Value::String("name".into()));
+        assert_eq!(edits[1].path, "rows[0].value");
+        assert_eq!(edits[1].value, Value::Int(42));
+    }
+
+    #[test]
+    fn object_to_csv_rejects_ambiguous_keys_and_skips_empty_containers() {
+        let mut bad_dot = BTreeMap::new();
+        bad_dot.insert("a.b".into(), Value::UInt(1));
+        let doc_dot = DecodedDoc {
+            schema_id: "test.bad".into(),
+            value: Value::Object(bad_dot),
+            claimed_ranges: Vec::new(),
+            unclaimed_gaps: Vec::new(),
+            checksum_results: Vec::new(),
+        };
+        assert!(object_to_csv(&doc_dot).is_err());
+
+        let mut bad_bracket = BTreeMap::new();
+        bad_bracket.insert("arr[0]".into(), Value::UInt(1));
+        let doc_bracket = DecodedDoc {
+            schema_id: "test.bad".into(),
+            value: Value::Object(bad_bracket),
+            claimed_ranges: Vec::new(),
+            unclaimed_gaps: Vec::new(),
+            checksum_results: Vec::new(),
+        };
+        assert!(object_to_csv(&doc_bracket).is_err());
+
+        let mut root = BTreeMap::new();
+        root.insert("empty_obj".into(), Value::Object(BTreeMap::new()));
+        root.insert("empty_arr".into(), Value::Array(Vec::new()));
+        root.insert("leaf".into(), Value::UInt(7));
+        let doc = DecodedDoc {
+            schema_id: "test.empty".into(),
+            value: Value::Object(root),
+            claimed_ranges: Vec::new(),
+            unclaimed_gaps: Vec::new(),
+            checksum_results: Vec::new(),
+        };
+        assert_eq!(object_to_csv(&doc).unwrap(), "path,value\nleaf,7\n");
     }
 
     #[test]
@@ -1952,7 +2438,7 @@ mod csv_tests {
             "path,value\nenabled,true\nheader.label,\"A, \"\"B\"\"\"\nheader.version,2\nscores[0],10\nscores[1],20\n"
         );
 
-        let edits = csv_to_edits(&csv).unwrap();
+        let edits = object_csv_to_edits(&csv).unwrap();
         assert_eq!(edits.len(), 5);
         assert_eq!(edits[0].path, "enabled");
         assert_eq!(edits[0].value, Value::Bool(true));
@@ -1962,5 +2448,89 @@ mod csv_tests {
         assert_eq!(edits[2].value, Value::Int(2));
         assert_eq!(edits[3].path, "scores[0]");
         assert_eq!(edits[4].path, "scores[1]");
+    }
+
+    #[test]
+    fn object_csv_to_edits_for_schema_round_trips_losslessly_through_patch() {
+        let schema = SchemaDoc::new(
+            "test.typed_csv",
+            Endian::Little,
+            BodySpec::SparseFields {
+                fields: vec![
+                    FieldSpec::new("count", 0, FieldType::U16),
+                    FieldSpec::new("flag", 2, FieldType::Bool),
+                    FieldSpec::new("ratio", 3, FieldType::F32),
+                    FieldSpec::new(
+                        "numeric_str",
+                        7,
+                        FieldType::FixedString {
+                            len: 4,
+                            encoding: TextEncoding::Ascii,
+                            pad: 0,
+                            trim: true,
+                            on_error: Default::default(),
+                        },
+                    ),
+                    FieldSpec::new(
+                        "bool_str",
+                        11,
+                        FieldType::FixedString {
+                            len: 4,
+                            encoding: TextEncoding::Ascii,
+                            pad: 0,
+                            trim: true,
+                            on_error: Default::default(),
+                        },
+                    ),
+                    FieldSpec::new("sig", 15, FieldType::Bytes { len: 2 }),
+                ],
+            },
+        );
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&42u16.to_le_bytes());
+        raw.push(1);
+        raw.extend_from_slice(&1.0f32.to_le_bytes());
+        raw.extend_from_slice(b"0012");
+        raw.extend_from_slice(b"true");
+        raw.extend_from_slice(&[0xDE, 0xAD]);
+
+        let decoded = decode(&schema, &raw, &NoopHooks).unwrap();
+        let csv = object_to_csv(&decoded).unwrap();
+        let edits = object_csv_to_edits_for_schema(&csv, &schema).unwrap();
+
+        // Verify exact preserved Value variants.
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "count" && e.value == Value::UInt(42)));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "flag" && e.value == Value::Bool(true)));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "ratio" && e.value == Value::Float(1.0)));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "numeric_str" && e.value == Value::String("0012".into())));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "bool_str" && e.value == Value::String("true".into())));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "sig" && e.value == Value::Bytes(vec![0xDE, 0xAD])));
+
+        let patched = patch(&schema, &raw, &edits, &NoopHooks).unwrap();
+        assert_eq!(patched, raw);
+
+        // Mutate via CSV and confirm patch + re-decode reflects the changes.
+        let modified_csv = csv
+            .replace("numeric_str,0012", "numeric_str,0099")
+            .replace("sig,dead", "sig,beef");
+        let mod_edits = object_csv_to_edits_for_schema(&modified_csv, &schema).unwrap();
+        let mod_bytes = patch(&schema, &raw, &mod_edits, &NoopHooks).unwrap();
+        let redecoded = decode(&schema, &mod_bytes, &NoopHooks).unwrap();
+        let obj = redecoded.value.as_object().unwrap();
+        assert_eq!(obj.get("numeric_str"), Some(&Value::String("0099".into())));
+        assert_eq!(obj.get("sig"), Some(&Value::Bytes(vec![0xBE, 0xEF])));
     }
 }

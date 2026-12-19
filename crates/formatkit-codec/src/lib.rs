@@ -14,7 +14,7 @@
 //!
 //! # Other codecs
 //! - **Stream compression**: optional [`deflate`] (feature `deflate`), [`mod@inflate`], [`gzip`],
-//!   [`lzma`], [`lzo1x`], [`bpe`], [`rnc`], [`huffman`], [`rle`], [`delta`].
+//!   [`lh5`], [`lzma`], [`lzo1x`], [`bpe`], [`rnc`], [`huffman`], [`rle`], [`delta`].
 //! - **Tagged-header stream family** (one tag byte + 24-bit size, see [`tagged_header`]):
 //!   [`tagged_lz77`] (compact and extended-length LZ77), [`tagged_huffman`] (packed-tree
 //!   4/8-bit Huffman), [`rle::decode_tagged_rle`], and [`delta::decode_tagged_delta`].
@@ -101,15 +101,21 @@ pub use delta::{
 #[doc(alias = "lzss")]
 pub mod flag_lzss;
 pub use flag_lzss::{
-    decode_flag_lzss, decode_flag_lzss_actions, decode_flag_lzss_ring_to_end, encode_flag_lzss,
-    FlagAction, FlagLzssConfig, FlagLzssEncodeConfig, FlagLzssMatch, FlagLzssOutcome, FlagPolarity,
-    FlagWidth, OvershootPolicy,
+    decode_flag_lzss, decode_flag_lzss_actions, decode_flag_lzss_ring_to_end,
+    decode_yaz0_match_token, encode_flag_lzss, encode_yaz0_match_token, FlagAction, FlagLzssConfig,
+    FlagLzssEncodeConfig, FlagLzssMatch, FlagLzssOutcome, FlagPolarity, FlagWidth, LzMatch,
+    OvershootPolicy,
 };
 /// Canonical Huffman code-length construction and table decoding.
 pub mod huffman;
 pub use huffman::{
     build_code_lengths, CanonicalCode, CanonicalHuffmanTable, MAX_HUFFMAN_CODE_BITS,
 };
+/// Bounded raw LH5 (LHA `-lh5-`) decompression.
+#[doc(alias = "lha")]
+#[doc(alias = "lzh")]
+pub mod lh5;
+pub use lh5::{decode_lh5, Lh5Config, Lh5Decoded, Lh5Prehistory};
 /// Orthogonal stack-backed LZ sinks, bounded decode drivers, and plane interleave helpers.
 #[doc(alias = "lzss")]
 #[doc(alias = "lz77")]

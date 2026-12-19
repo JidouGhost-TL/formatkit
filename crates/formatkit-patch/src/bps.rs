@@ -26,8 +26,93 @@ use crate::vli::{decode_vli, encode_vli};
 /// Magic header bytes for the BPS1 format.
 pub const BPS_MAGIC: &[u8; 4] = b"BPS1";
 
+/// Default maximum target output size in bytes for [`BpsApplyOptions`] (64 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = crate::ips::DEFAULT_MAX_OUTPUT_SIZE;
+
 const MIN_PATCH_LEN: usize = 19;
 const TRAILER_LEN: usize = 12;
+
+/// Policy controlling verification and bounds in [`BpsPatch::parse_with_options`]
+/// and [`BpsPatch::apply_with_options`].
+///
+/// Structural, arithmetic, and buffer-bounds validation remain mandatory even
+/// when optional checksum or source-size checks are disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BpsApplyOptions {
+    /// Verify the trailer patch CRC-32 during parsing (default `true`).
+    pub verify_patch_crc: bool,
+    /// Verify the source buffer CRC-32 before applying (default `true`).
+    pub verify_source_crc: bool,
+    /// Verify the resulting target buffer CRC-32 after applying (default `true`).
+    pub verify_target_crc: bool,
+    /// Verify that `source.len() == patch.source_size` before applying (default `true`).
+    pub verify_source_size: bool,
+    /// Maximum permitted target output size in bytes (default [`DEFAULT_MAX_OUTPUT_BYTES`]).
+    pub max_output_bytes: usize,
+}
+
+impl Default for BpsApplyOptions {
+    fn default() -> Self {
+        Self {
+            verify_patch_crc: true,
+            verify_source_crc: true,
+            verify_target_crc: true,
+            verify_source_size: true,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl BpsApplyOptions {
+    /// Construct strict default options with all checks enabled and
+    /// `max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            verify_patch_crc: true,
+            verify_source_crc: true,
+            verify_target_crc: true,
+            verify_source_size: true,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+
+    /// Set [`Self::verify_patch_crc`].
+    #[must_use]
+    pub const fn with_verify_patch_crc(mut self, verify: bool) -> Self {
+        self.verify_patch_crc = verify;
+        self
+    }
+
+    /// Set [`Self::verify_source_crc`].
+    #[must_use]
+    pub const fn with_verify_source_crc(mut self, verify: bool) -> Self {
+        self.verify_source_crc = verify;
+        self
+    }
+
+    /// Set [`Self::verify_target_crc`].
+    #[must_use]
+    pub const fn with_verify_target_crc(mut self, verify: bool) -> Self {
+        self.verify_target_crc = verify;
+        self
+    }
+
+    /// Set [`Self::verify_source_size`].
+    #[must_use]
+    pub const fn with_verify_source_size(mut self, verify: bool) -> Self {
+        self.verify_source_size = verify;
+        self
+    }
+
+    /// Set [`Self::max_output_bytes`].
+    #[must_use]
+    pub const fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes;
+        self
+    }
+}
 
 fn crc32(bytes: &[u8]) -> u32 {
     Crc32Params::ISO_HDLC.compute(bytes)
@@ -102,6 +187,14 @@ pub struct BpsPatch {
 impl BpsPatch {
     /// Parse a BPS patch from raw bytes, verifying the patch integrity CRC-32.
     pub fn parse(patch_bytes: &[u8]) -> Result<Self> {
+        Self::parse_with_options(patch_bytes, &BpsApplyOptions::default())
+    }
+
+    /// Parse a BPS patch from raw bytes according to `options`.
+    ///
+    /// Structural, magic, VLI, action-length, and trailing-byte checks remain
+    /// mandatory even when `options.verify_patch_crc` is `false`.
+    pub fn parse_with_options(patch_bytes: &[u8], options: &BpsApplyOptions) -> Result<Self> {
         if patch_bytes.len() < MIN_PATCH_LEN {
             return Err(Error::Truncated {
                 offset: 0,
@@ -130,11 +223,13 @@ impl BpsPatch {
             patch_bytes[patch_bytes.len() - 2],
             patch_bytes[patch_bytes.len() - 1],
         ]);
-        let computed_patch_crc32 = crc32(&patch_bytes[..patch_bytes.len() - 4]);
-        if computed_patch_crc32 != expected_patch_crc32 {
-            return Err(Error::Malformed(format!(
-                "BPS patch CRC-32 mismatch: expected {expected_patch_crc32:#010x}, actual {computed_patch_crc32:#010x}"
-            )));
+        if options.verify_patch_crc {
+            let computed_patch_crc32 = crc32(&patch_bytes[..patch_bytes.len() - 4]);
+            if computed_patch_crc32 != expected_patch_crc32 {
+                return Err(Error::Malformed(format!(
+                    "BPS patch CRC-32 mismatch: expected {expected_patch_crc32:#010x}, actual {computed_patch_crc32:#010x}"
+                )));
+            }
         }
 
         let source_crc32 = u32::from_le_bytes([
@@ -221,15 +316,24 @@ impl BpsPatch {
     /// Apply this patch to `source`, enforcing `max_output` before allocating
     /// and validating both source and target CRC-32 checksums.
     pub fn apply(&self, source: &[u8], max_output: usize) -> Result<Vec<u8>> {
-        if self.target_size > max_output {
+        let options = BpsApplyOptions::default().with_max_output_bytes(max_output);
+        self.apply_with_options(source, &options)
+    }
+
+    /// Apply this patch to `source` according to `options`.
+    ///
+    /// Output-size limits, checked arithmetic, and source/target bounds checks
+    /// remain mandatory even when checksum or source-size checks are disabled.
+    pub fn apply_with_options(&self, source: &[u8], options: &BpsApplyOptions) -> Result<Vec<u8>> {
+        if self.target_size > options.max_output_bytes {
             return Err(Error::ResourceLimit {
                 resource: "BPS output bytes",
                 requested: self.target_size as u64,
-                limit: max_output as u64,
+                limit: options.max_output_bytes as u64,
             });
         }
 
-        if source.len() != self.source_size {
+        if options.verify_source_size && source.len() != self.source_size {
             return Err(Error::Malformed(format!(
                 "BPS source size mismatch: expected {}, actual {}",
                 self.source_size,
@@ -237,12 +341,14 @@ impl BpsPatch {
             )));
         }
 
-        let actual_source_crc = crc32(source);
-        if actual_source_crc != self.source_crc32 {
-            return Err(Error::Malformed(format!(
-                "BPS source CRC-32 mismatch: expected {:#010x}, actual {actual_source_crc:#010x}",
-                self.source_crc32
-            )));
+        if options.verify_source_crc {
+            let actual_source_crc = crc32(source);
+            if actual_source_crc != self.source_crc32 {
+                return Err(Error::Malformed(format!(
+                    "BPS source CRC-32 mismatch: expected {:#010x}, actual {actual_source_crc:#010x}",
+                    self.source_crc32
+                )));
+            }
         }
 
         let mut target = Vec::new();
@@ -381,12 +487,14 @@ impl BpsPatch {
             )));
         }
 
-        let actual_target_crc = crc32(&target);
-        if actual_target_crc != self.target_crc32 {
-            return Err(Error::Malformed(format!(
-                "BPS target CRC-32 mismatch: expected {:#010x}, actual {actual_target_crc:#010x}",
-                self.target_crc32
-            )));
+        if options.verify_target_crc {
+            let actual_target_crc = crc32(&target);
+            if actual_target_crc != self.target_crc32 {
+                return Err(Error::Malformed(format!(
+                    "BPS target CRC-32 mismatch: expected {:#010x}, actual {actual_target_crc:#010x}",
+                    self.target_crc32
+                )));
+            }
         }
 
         Ok(target)
@@ -695,49 +803,19 @@ pub struct BpsSpliceReport {
     pub spans: Vec<BpsDiffSpan>,
 }
 
-fn is_ignored_offset(offset: usize, ignored: &[core::ops::Range<usize>]) -> bool {
-    ignored.iter().any(|r| r.start <= offset && offset < r.end)
-}
-
 fn compute_diff_spans(
     base: &[u8],
     applied: &[u8],
     ignored: &[core::ops::Range<usize>],
 ) -> Vec<BpsDiffSpan> {
-    let mut spans = Vec::new();
-    let common = base.len().min(applied.len());
-    let mut i = 0usize;
-    while i < applied.len() {
-        let changed = !is_ignored_offset(i, ignored)
-            && if i < common {
-                base[i] != applied[i]
-            } else {
-                true
-            };
-        if !changed {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < applied.len() {
-            let still_changed = !is_ignored_offset(i, ignored)
-                && if i < common {
-                    base[i] != applied[i]
-                } else {
-                    true
-                };
-            if !still_changed {
-                break;
-            }
-            i += 1;
-        }
-        spans.push(BpsDiffSpan {
-            start,
-            end: i,
-            bytes: applied[start..i].to_vec(),
-        });
-    }
-    spans
+    crate::diff::changed_ranges_excluding(base, applied, crate::diff::DiffExtent::Target, ignored)
+        .into_iter()
+        .map(|range| BpsDiffSpan {
+            start: range.start,
+            end: range.end,
+            bytes: applied[range].to_vec(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -998,5 +1076,66 @@ mod tests {
             .splice_against_base(&base, &base, core::slice::from_ref(&prefix_excluded), 256)
             .expect("excluded range outside truncated tail allowed");
         assert_eq!(shrunk_ok.bytes, base[..16]);
+    }
+
+    #[test]
+    fn bps_configurable_verification_options() {
+        let source = b"SyntheticBaseBuffer0123456789";
+        let target = b"SyntheticEditBuffer0123456789";
+        let mut patch_bytes = BpsPatch::create(source, target, None);
+
+        // Corrupt trailer patch CRC.
+        let last = patch_bytes.len() - 1;
+        patch_bytes[last] ^= 0x55;
+        assert!(BpsPatch::parse(&patch_bytes).is_err());
+
+        let relaxed_parse = BpsApplyOptions::default().with_verify_patch_crc(false);
+        let patch = BpsPatch::parse_with_options(&patch_bytes, &relaxed_parse)
+            .expect("parse succeeds when patch CRC verification is disabled");
+
+        // Modified source fails strict apply, succeeds when source+target CRCs are skipped.
+        let mut modified_source = source.to_vec();
+        modified_source[0] = b'X';
+        assert!(patch.apply(&modified_source, 1024).is_err());
+
+        let skip_crcs = BpsApplyOptions::default()
+            .with_verify_source_crc(false)
+            .with_verify_target_crc(false)
+            .with_max_output_bytes(1024);
+        let applied = patch
+            .apply_with_options(&modified_source, &skip_crcs)
+            .expect("apply succeeds with source/target CRC disabled");
+        assert_eq!(applied[0], b'X');
+        assert_eq!(&applied[9..13], b"Edit");
+
+        // Larger source fails strict source-size check, succeeds when verify_source_size = false.
+        let mut larger_source = source.to_vec();
+        larger_source.extend_from_slice(b"EXTRA");
+        assert!(patch
+            .apply_with_options(&larger_source, &skip_crcs)
+            .is_err());
+        let skip_size = skip_crcs.with_verify_source_size(false);
+        assert_eq!(
+            patch
+                .apply_with_options(&larger_source, &skip_size)
+                .expect("larger source accepted when verify_source_size = false"),
+            target
+        );
+
+        // Structural bounds remain mandatory even with all verification disabled:
+        // 1. max_output_bytes cap still enforced.
+        let tiny_cap = skip_size.with_max_output_bytes(target.len() - 1);
+        assert!(matches!(
+            patch.apply_with_options(source, &tiny_cap),
+            Err(Error::ResourceLimit {
+                resource: "BPS output bytes",
+                ..
+            })
+        ));
+        // 2. SourceRead past a too-short source is still rejected.
+        assert!(matches!(
+            patch.apply_with_options(&source[..4], &skip_size),
+            Err(Error::Malformed(_))
+        ));
     }
 }

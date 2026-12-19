@@ -390,6 +390,189 @@ pub fn parse_hex_bytes(hex: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Default maximum byte count accepted by [`HexParseOptions`] (1 MiB).
+pub const DEFAULT_MAX_HEX_BYTES: usize = 1024 * 1024;
+
+/// Configuration for [`parse_hex_bytes_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HexParseOptions {
+    /// Maximum number of decoded bytes permitted (default [`DEFAULT_MAX_HEX_BYTES`]).
+    pub max_bytes: usize,
+    /// Permit optional `0x` / `0X` prefixes on the input or on each
+    /// separator-delimited token (default `true`).
+    pub allow_0x_prefix: bool,
+    /// Permit empty input (or separator-only input when `allow_separators` is
+    /// `true`), returning an empty `Vec` (default `false`).
+    pub allow_empty: bool,
+    /// Permit ASCII whitespace, commas (`,`), and underscores (`_`) as
+    /// separators (default `true`).
+    pub allow_separators: bool,
+}
+
+impl Default for HexParseOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_HEX_BYTES,
+            allow_0x_prefix: true,
+            allow_empty: false,
+            allow_separators: true,
+        }
+    }
+}
+
+impl HexParseOptions {
+    /// Construct [`HexParseOptions`] with an explicit `max_bytes` limit and
+    /// defaults (`allow_0x_prefix = true`, `allow_empty = false`,
+    /// `allow_separators = true`).
+    #[must_use]
+    pub const fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            allow_0x_prefix: true,
+            allow_empty: false,
+            allow_separators: true,
+        }
+    }
+
+    /// Set [`Self::max_bytes`].
+    #[must_use]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Set [`Self::allow_0x_prefix`].
+    #[must_use]
+    pub const fn with_allow_0x_prefix(mut self, allow: bool) -> Self {
+        self.allow_0x_prefix = allow;
+        self
+    }
+
+    /// Set [`Self::allow_empty`].
+    #[must_use]
+    pub const fn with_allow_empty(mut self, allow: bool) -> Self {
+        self.allow_empty = allow;
+        self
+    }
+
+    /// Set [`Self::allow_separators`].
+    #[must_use]
+    pub const fn with_allow_separators(mut self, allow: bool) -> Self {
+        self.allow_separators = allow;
+        self
+    }
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse an arbitrary-length hexadecimal byte string according to `options`.
+///
+/// Unlike [`parse_hex_bytes`], which enforces the 1..=16-byte charmap code
+/// contract, this helper supports large payloads up to `options.max_bytes`,
+/// optional `0x`/`0X` prefixes, and optional separators (ASCII whitespace,
+/// commas, and underscores).
+pub fn parse_hex_bytes_with_options(input: &str, options: &HexParseOptions) -> Result<Vec<u8>> {
+    if !input.is_ascii() {
+        return Err(Error::Malformed("hex byte string must be ASCII".into()));
+    }
+
+    let mut out = Vec::new();
+
+    if options.allow_separators {
+        for raw_token in input.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+            if raw_token.is_empty() {
+                continue;
+            }
+            let (token, saw_prefix) = if options.allow_0x_prefix {
+                if let Some(rest) = raw_token
+                    .strip_prefix("0x")
+                    .or_else(|| raw_token.strip_prefix("0X"))
+                {
+                    (rest, true)
+                } else {
+                    (raw_token, false)
+                }
+            } else {
+                (raw_token, false)
+            };
+
+            let mut hi: Option<u8> = None;
+            let mut digits = 0usize;
+            for &b in token.as_bytes() {
+                if b == b'_' {
+                    continue;
+                }
+                let nib = decode_hex_nibble(b).ok_or_else(|| {
+                    Error::Malformed(format!("invalid hex digit in {raw_token:?}"))
+                })?;
+                digits += 1;
+                if let Some(high) = hi.take() {
+                    check_limit("hex byte string", out.len() + 1, options.max_bytes)?;
+                    out.push((high << 4) | nib);
+                } else {
+                    hi = Some(nib);
+                }
+            }
+            if saw_prefix && digits == 0 {
+                return Err(Error::Malformed(format!(
+                    "hex prefix without digits in {raw_token:?}"
+                )));
+            }
+            if hi.is_some() {
+                return Err(Error::Malformed(format!(
+                    "odd number of hex digits in {raw_token:?}"
+                )));
+            }
+        }
+    } else {
+        let (body, saw_prefix) = if options.allow_0x_prefix {
+            if let Some(rest) = input
+                .strip_prefix("0x")
+                .or_else(|| input.strip_prefix("0X"))
+            {
+                (rest, true)
+            } else {
+                (input, false)
+            }
+        } else {
+            (input, false)
+        };
+
+        if saw_prefix && body.is_empty() {
+            return Err(Error::Malformed("hex prefix without digits".into()));
+        }
+        if !body.len().is_multiple_of(2) {
+            return Err(Error::Malformed("odd number of hex digits".into()));
+        }
+        let byte_len = body.len() / 2;
+        check_limit("hex byte string", byte_len, options.max_bytes)?;
+        out.try_reserve_exact(byte_len)
+            .map_err(|_| Error::Malformed("hex byte allocation failed".into()))?;
+        for pair in body.as_bytes().chunks_exact(2) {
+            let hi = decode_hex_nibble(pair[0])
+                .ok_or_else(|| Error::Malformed("invalid hex digit".into()))?;
+            let lo = decode_hex_nibble(pair[1])
+                .ok_or_else(|| Error::Malformed("invalid hex digit".into()))?;
+            out.push((hi << 4) | lo);
+        }
+    }
+
+    if out.is_empty() && !options.allow_empty {
+        return Err(Error::Malformed("hex byte string is empty".into()));
+    }
+
+    Ok(out)
+}
+
 /// Format raw bytes as lowercase hexadecimal.
 #[must_use]
 pub fn format_hex_bytes(bytes: &[u8]) -> String {
@@ -1245,6 +1428,69 @@ $F0,1=[COLOR:{args}]
         assert!(matches!(
             map.decode_with_limits(&[0x01, 0x01], tight),
             Err(Error::ResourceLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_hex_bytes_with_options_handles_large_inputs_prefixes_separators_and_limits() {
+        // Large (>16 bytes) input with whitespace, commas, underscores, and 0x/0X prefixes.
+        let expected: Vec<u8> = (0u8..32).collect();
+        let hex_plain = format_hex_bytes(&expected);
+        assert!(parse_hex_bytes(&hex_plain).is_err()); // 16-byte charmap cap unchanged
+        assert_eq!(
+            parse_hex_bytes_with_options(&hex_plain, &HexParseOptions::default()).unwrap(),
+            expected
+        );
+
+        let mixed = "0x00, 0X01 0x02_03,\n\t04_05, 0x0607";
+        assert_eq!(
+            parse_hex_bytes_with_options(mixed, &HexParseOptions::default()).unwrap(),
+            vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+        );
+
+        // Disabling 0x prefix rejects 0x.
+        let no_prefix = HexParseOptions::default().with_allow_0x_prefix(false);
+        assert!(parse_hex_bytes_with_options("0xAA", &no_prefix).is_err());
+
+        // Disabling separators rejects whitespace/commas/underscores, still allows leading 0x.
+        let no_sep = HexParseOptions::default().with_allow_separators(false);
+        assert_eq!(
+            parse_hex_bytes_with_options("0xDEADBEEF", &no_sep).unwrap(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        assert!(parse_hex_bytes_with_options("DE AD", &no_sep).is_err());
+        assert!(parse_hex_bytes_with_options("DE_AD", &no_sep).is_err());
+
+        // Odd-digit errors.
+        assert!(parse_hex_bytes_with_options("ABC", &HexParseOptions::default()).is_err());
+        assert!(parse_hex_bytes_with_options("0x1, 0x2", &HexParseOptions::default()).is_err());
+        assert!(parse_hex_bytes_with_options("0x", &HexParseOptions::default()).is_err());
+
+        // Empty input policy.
+        assert!(parse_hex_bytes_with_options("", &HexParseOptions::default()).is_err());
+        assert!(parse_hex_bytes_with_options("  , \n ", &HexParseOptions::default()).is_err());
+        let allow_empty = HexParseOptions::default().with_allow_empty(true);
+        assert!(parse_hex_bytes_with_options("", &allow_empty)
+            .unwrap()
+            .is_empty());
+        assert!(parse_hex_bytes_with_options("  , ", &allow_empty)
+            .unwrap()
+            .is_empty());
+        assert!(parse_hex_bytes_with_options("0x", &allow_empty).is_err());
+
+        // max_bytes cap enforced with ResourceLimit.
+        let capped = HexParseOptions::new(3);
+        assert_eq!(
+            parse_hex_bytes_with_options("010203", &capped).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(matches!(
+            parse_hex_bytes_with_options("01020304", &capped),
+            Err(Error::ResourceLimit {
+                resource: "hex byte string",
+                requested: 4,
+                limit: 3,
+            })
         ));
     }
 }

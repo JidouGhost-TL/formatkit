@@ -19,8 +19,93 @@ use crate::vli::{decode_vli, encode_vli};
 /// Magic header bytes for the UPS1 format.
 pub const UPS_MAGIC: &[u8; 4] = b"UPS1";
 
+/// Default maximum target output size in bytes for [`UpsApplyOptions`] (64 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = crate::ips::DEFAULT_MAX_OUTPUT_SIZE;
+
 const MIN_PATCH_LEN: usize = 18;
 const TRAILER_LEN: usize = 12;
+
+/// Policy controlling verification and bounds in [`UpsPatch::parse_with_options`]
+/// and [`UpsPatch::apply_with_options`].
+///
+/// Structural, arithmetic, and buffer-bounds validation remain mandatory even
+/// when optional checksum or source-size checks are disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpsApplyOptions {
+    /// Verify the trailer patch CRC-32 during parsing (default `true`).
+    pub verify_patch_crc: bool,
+    /// Verify the source buffer CRC-32 before applying (default `true`).
+    pub verify_source_crc: bool,
+    /// Verify the resulting target buffer CRC-32 after applying (default `true`).
+    pub verify_target_crc: bool,
+    /// Verify that `source.len() == patch.source_size` before applying (default `true`).
+    pub verify_source_size: bool,
+    /// Maximum permitted target output size in bytes (default [`DEFAULT_MAX_OUTPUT_BYTES`]).
+    pub max_output_bytes: usize,
+}
+
+impl Default for UpsApplyOptions {
+    fn default() -> Self {
+        Self {
+            verify_patch_crc: true,
+            verify_source_crc: true,
+            verify_target_crc: true,
+            verify_source_size: true,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl UpsApplyOptions {
+    /// Construct strict default options with all checks enabled and
+    /// `max_output_bytes = DEFAULT_MAX_OUTPUT_BYTES`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            verify_patch_crc: true,
+            verify_source_crc: true,
+            verify_target_crc: true,
+            verify_source_size: true,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+
+    /// Set [`Self::verify_patch_crc`].
+    #[must_use]
+    pub const fn with_verify_patch_crc(mut self, verify: bool) -> Self {
+        self.verify_patch_crc = verify;
+        self
+    }
+
+    /// Set [`Self::verify_source_crc`].
+    #[must_use]
+    pub const fn with_verify_source_crc(mut self, verify: bool) -> Self {
+        self.verify_source_crc = verify;
+        self
+    }
+
+    /// Set [`Self::verify_target_crc`].
+    #[must_use]
+    pub const fn with_verify_target_crc(mut self, verify: bool) -> Self {
+        self.verify_target_crc = verify;
+        self
+    }
+
+    /// Set [`Self::verify_source_size`].
+    #[must_use]
+    pub const fn with_verify_source_size(mut self, verify: bool) -> Self {
+        self.verify_source_size = verify;
+        self
+    }
+
+    /// Set [`Self::max_output_bytes`].
+    #[must_use]
+    pub const fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes;
+        self
+    }
+}
 
 fn crc32(bytes: &[u8]) -> u32 {
     Crc32Params::ISO_HDLC.compute(bytes)
@@ -59,6 +144,14 @@ pub struct UpsPatch {
 impl UpsPatch {
     /// Parse a UPS patch from raw bytes, verifying the patch integrity CRC-32.
     pub fn parse(patch_bytes: &[u8]) -> Result<Self> {
+        Self::parse_with_options(patch_bytes, &UpsApplyOptions::default())
+    }
+
+    /// Parse a UPS patch from raw bytes according to `options`.
+    ///
+    /// Structural, magic, VLI, and chunk-terminator checks remain mandatory even
+    /// when `options.verify_patch_crc` is `false`.
+    pub fn parse_with_options(patch_bytes: &[u8], options: &UpsApplyOptions) -> Result<Self> {
         if patch_bytes.len() < MIN_PATCH_LEN {
             return Err(Error::Truncated {
                 offset: 0,
@@ -87,11 +180,13 @@ impl UpsPatch {
             patch_bytes[patch_bytes.len() - 2],
             patch_bytes[patch_bytes.len() - 1],
         ]);
-        let computed_patch_crc32 = crc32(&patch_bytes[..patch_bytes.len() - 4]);
-        if computed_patch_crc32 != expected_patch_crc32 {
-            return Err(Error::Malformed(format!(
-                "UPS patch CRC-32 mismatch: expected {expected_patch_crc32:#010x}, actual {computed_patch_crc32:#010x}"
-            )));
+        if options.verify_patch_crc {
+            let computed_patch_crc32 = crc32(&patch_bytes[..patch_bytes.len() - 4]);
+            if computed_patch_crc32 != expected_patch_crc32 {
+                return Err(Error::Malformed(format!(
+                    "UPS patch CRC-32 mismatch: expected {expected_patch_crc32:#010x}, actual {computed_patch_crc32:#010x}"
+                )));
+            }
         }
 
         let source_crc32 = u32::from_le_bytes([
@@ -152,15 +247,24 @@ impl UpsPatch {
     /// Apply this patch to `source`, enforcing `max_output` before allocating
     /// and validating both source and target CRC-32 checksums.
     pub fn apply(&self, source: &[u8], max_output: usize) -> Result<Vec<u8>> {
-        if self.target_size > max_output {
+        let options = UpsApplyOptions::default().with_max_output_bytes(max_output);
+        self.apply_with_options(source, &options)
+    }
+
+    /// Apply this patch to `source` according to `options`.
+    ///
+    /// Output-size limits and checked arithmetic remain mandatory even when
+    /// checksum or source-size checks are disabled.
+    pub fn apply_with_options(&self, source: &[u8], options: &UpsApplyOptions) -> Result<Vec<u8>> {
+        if self.target_size > options.max_output_bytes {
             return Err(Error::ResourceLimit {
                 resource: "UPS output bytes",
                 requested: self.target_size as u64,
-                limit: max_output as u64,
+                limit: options.max_output_bytes as u64,
             });
         }
 
-        if source.len() != self.source_size {
+        if options.verify_source_size && source.len() != self.source_size {
             return Err(Error::Malformed(format!(
                 "UPS source size mismatch: expected {}, actual {}",
                 self.source_size,
@@ -168,12 +272,14 @@ impl UpsPatch {
             )));
         }
 
-        let actual_source_crc = crc32(source);
-        if actual_source_crc != self.source_crc32 {
-            return Err(Error::Malformed(format!(
-                "UPS source CRC-32 mismatch: expected {:#010x}, actual {actual_source_crc:#010x}",
-                self.source_crc32
-            )));
+        if options.verify_source_crc {
+            let actual_source_crc = crc32(source);
+            if actual_source_crc != self.source_crc32 {
+                return Err(Error::Malformed(format!(
+                    "UPS source CRC-32 mismatch: expected {:#010x}, actual {actual_source_crc:#010x}",
+                    self.source_crc32
+                )));
+            }
         }
 
         let mut target = Vec::new();
@@ -206,12 +312,14 @@ impl UpsPatch {
                 .ok_or_else(|| Error::Malformed("UPS relative offset overflow".into()))?;
         }
 
-        let actual_target_crc = crc32(&target);
-        if actual_target_crc != self.target_crc32 {
-            return Err(Error::Malformed(format!(
-                "UPS target CRC-32 mismatch: expected {:#010x}, actual {actual_target_crc:#010x}",
-                self.target_crc32
-            )));
+        if options.verify_target_crc {
+            let actual_target_crc = crc32(&target);
+            if actual_target_crc != self.target_crc32 {
+                return Err(Error::Malformed(format!(
+                    "UPS target CRC-32 mismatch: expected {:#010x}, actual {actual_target_crc:#010x}",
+                    self.target_crc32
+                )));
+            }
         }
 
         Ok(target)
@@ -414,6 +522,57 @@ mod tests {
         assert!(matches!(
             UpsPatch::parse(&unterminated),
             Err(Error::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn ups_configurable_verification_options() {
+        let source = b"OriginalImageBase";
+        let target = b"ModifiedImageBase";
+        let mut patch_bytes = UpsPatch::create(source, target);
+
+        // Corrupt patch CRC.
+        let last = patch_bytes.len() - 1;
+        patch_bytes[last] ^= 0xff;
+        assert!(UpsPatch::parse(&patch_bytes).is_err());
+
+        let relaxed_parse = UpsApplyOptions::default().with_verify_patch_crc(false);
+        let patch = UpsPatch::parse_with_options(&patch_bytes, &relaxed_parse)
+            .expect("parse succeeds when patch CRC verification is disabled");
+
+        // Modified source fails strict apply, succeeds when source+target CRCs are skipped.
+        let mut modified_source = source.to_vec();
+        modified_source[16] = b'!';
+        assert!(patch.apply(&modified_source, 1024).is_err());
+
+        let skip_crcs = UpsApplyOptions::default()
+            .with_verify_source_crc(false)
+            .with_verify_target_crc(false)
+            .with_max_output_bytes(1024);
+        let applied = patch
+            .apply_with_options(&modified_source, &skip_crcs)
+            .expect("apply succeeds when source/target CRCs are disabled");
+        assert_eq!(&applied[..16], &target[..16]);
+        assert_eq!(applied[16], b'!');
+
+        // Different source size rejected unless verify_source_size = false.
+        let short_source = &source[..10];
+        assert!(patch.apply_with_options(short_source, &skip_crcs).is_err());
+        let skip_size = skip_crcs.with_verify_source_size(false);
+        let short_applied = patch
+            .apply_with_options(short_source, &skip_size)
+            .expect("short source accepted when verify_source_size = false");
+        assert_eq!(short_applied.len(), target.len());
+        assert_eq!(&short_applied[..10], &target[..10]);
+
+        // Output limit remains mandatory even when all verification is disabled.
+        let tiny_cap = skip_size.with_max_output_bytes(target.len() - 1);
+        assert!(matches!(
+            patch.apply_with_options(source, &tiny_cap),
+            Err(Error::ResourceLimit {
+                resource: "UPS output bytes",
+                ..
+            })
         ));
     }
 }

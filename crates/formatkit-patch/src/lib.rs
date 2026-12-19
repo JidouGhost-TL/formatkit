@@ -1,6 +1,7 @@
 //! Platform-neutral binary patch formats with explicit application policy.
 //!
 //! # Modules
+//! - [`diff`]: Contiguous changed-byte-span computation between two byte slices.
 //! - [`ips`]: International Patching System (IPS / IPS32) parsing, creation, and policy-controlled application.
 //! - [`bps`]: Beat Patching System (`BPS1`) parsing, encoding, CRC-32 verification, and application.
 //! - [`ups`]: Universal Patching System (`UPS1`) XOR-delta parsing, encoding, and application.
@@ -23,6 +24,8 @@ mod prelude {
 }
 /// Beat Patching System (`BPS1`) binary patch parser, applier, and encoder.
 pub mod bps;
+/// Contiguous changed-byte-span computation between two byte slices.
+pub mod diff;
 /// International Patching System (IPS) binary patch parser, creator, and policy-controlled applier.
 pub mod ips;
 /// Universal Patching System (`UPS1`) XOR-delta patch parser, applier, and encoder.
@@ -31,6 +34,8 @@ pub mod ups;
 #[doc(alias = "varint")]
 #[doc(alias = "leb128")]
 pub mod vli;
+
+pub use diff::{changed_ranges, changed_ranges_excluding, DiffExtent};
 
 /// Supported binary patch formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

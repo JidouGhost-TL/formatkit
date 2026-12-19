@@ -1,4 +1,4 @@
-//! Interleaved-row planar 8x8 tile packing and unpacking.
+//! Planar 8×8 tile and arbitrary rectangular bitplane packing and unpacking.
 
 use crate::{BitOrder, IndexPolicy, PackError};
 
@@ -120,6 +120,292 @@ pub fn pack_planar_tile_8x8_into(
     Ok(())
 }
 
+/// Layout descriptor for rectangular bitplane packing and unpacking via
+/// [`pack_planar_rows_into`] and [`unpack_planar_rows_into`].
+///
+/// The byte offset of bitplane `plane` (`0..planes`), row `row` (`0..height`),
+/// and 8-pixel byte column `byte_col` (`0..width / 8`) is:
+///
+/// `plane * plane_stride + row * row_stride + byte_col`
+///
+/// This covers both separate-plane surfaces (`row_stride = width / 8`,
+/// `plane_stride = (width / 8) * height`), interleaved-row surfaces
+/// (`plane_stride = width / 8`, `row_stride = (width / 8) * planes`), and
+/// padded stride layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlanarRowLayout {
+    /// Image width in pixels (must be a multiple of 8).
+    pub width: usize,
+    /// Image height in pixels.
+    pub height: usize,
+    /// Number of bitplanes (`1..=8`).
+    pub planes: u8,
+    /// Byte stride between consecutive rows within a bitplane.
+    pub row_stride: usize,
+    /// Byte stride between consecutive bitplanes.
+    pub plane_stride: usize,
+    /// Bit ordering within each 8-pixel planar byte.
+    pub bit_order: BitOrder,
+}
+
+impl PlanarRowLayout {
+    /// Construct and validate a [`PlanarRowLayout`] with explicit strides.
+    pub fn new(
+        width: usize,
+        height: usize,
+        planes: u8,
+        row_stride: usize,
+        plane_stride: usize,
+        bit_order: BitOrder,
+    ) -> Result<Self, PackError> {
+        let layout = Self {
+            width,
+            height,
+            planes,
+            row_stride,
+            plane_stride,
+            bit_order,
+        };
+        let _ = layout.min_planar_bytes()?;
+        let _ = layout.pixel_count()?;
+        Ok(layout)
+    }
+
+    /// Construct a separate-plane layout where each full bitplane is stored
+    /// contiguously (`row_stride = width / 8`, `plane_stride = (width / 8) * height`).
+    pub fn separate_planes(
+        width: usize,
+        height: usize,
+        planes: u8,
+        bit_order: BitOrder,
+    ) -> Result<Self, PackError> {
+        if !width.is_multiple_of(8) {
+            return Err(PackError::InvalidLayout {
+                reason: "planar width must be a multiple of 8",
+            });
+        }
+        let row_stride = width / 8;
+        let plane_stride = row_stride
+            .checked_mul(height)
+            .ok_or(PackError::InvalidLayout {
+                reason: "planar plane stride overflow",
+            })?;
+        Self::new(width, height, planes, row_stride, plane_stride, bit_order)
+    }
+
+    /// Construct an interleaved-row layout where all bitplanes for row `y` are
+    /// stored back-to-back (`plane_stride = width / 8`, `row_stride = (width / 8) * planes`).
+    pub fn interleaved_rows(
+        width: usize,
+        height: usize,
+        planes: u8,
+        bit_order: BitOrder,
+    ) -> Result<Self, PackError> {
+        if !width.is_multiple_of(8) {
+            return Err(PackError::InvalidLayout {
+                reason: "planar width must be a multiple of 8",
+            });
+        }
+        if planes == 0 || planes > 8 {
+            return Err(PackError::InvalidLayout {
+                reason: "planar plane count must be in 1..=8",
+            });
+        }
+        let plane_stride = width / 8;
+        let row_stride =
+            plane_stride
+                .checked_mul(usize::from(planes))
+                .ok_or(PackError::InvalidLayout {
+                    reason: "planar row stride overflow",
+                })?;
+        Self::new(width, height, planes, row_stride, plane_stride, bit_order)
+    }
+
+    /// Total number of unpacked pixels (`width * height`).
+    pub fn pixel_count(self) -> Result<usize, PackError> {
+        self.width
+            .checked_mul(self.height)
+            .ok_or(PackError::InvalidLayout {
+                reason: "planar pixel count overflow",
+            })
+    }
+
+    /// Minimum byte length required in the planar buffer for this layout.
+    pub fn min_planar_bytes(self) -> Result<usize, PackError> {
+        if !self.width.is_multiple_of(8) {
+            return Err(PackError::InvalidLayout {
+                reason: "planar width must be a multiple of 8",
+            });
+        }
+        if self.planes == 0 || self.planes > 8 {
+            return Err(PackError::InvalidLayout {
+                reason: "planar plane count must be in 1..=8",
+            });
+        }
+        if self.width == 0 || self.height == 0 {
+            return Ok(0);
+        }
+        let row_bytes = self.width / 8;
+        let max_plane_off = usize::from(self.planes - 1)
+            .checked_mul(self.plane_stride)
+            .ok_or(PackError::InvalidLayout {
+                reason: "planar plane offset overflow",
+            })?;
+        let max_row_off =
+            (self.height - 1)
+                .checked_mul(self.row_stride)
+                .ok_or(PackError::InvalidLayout {
+                    reason: "planar row offset overflow",
+                })?;
+        max_plane_off
+            .checked_add(max_row_off)
+            .and_then(|off| off.checked_add(row_bytes))
+            .ok_or(PackError::InvalidLayout {
+                reason: "planar buffer length overflow",
+            })
+    }
+
+    /// Maximum valid palette index for `self.planes` (`(1 << planes) - 1`).
+    #[must_use]
+    pub const fn max_index(self) -> u8 {
+        if self.planes == 0 || self.planes > 8 {
+            0
+        } else {
+            u8::MAX >> (8 - self.planes)
+        }
+    }
+}
+
+/// Unpack a rectangular bitplane buffer into row-major palette indices in `out`.
+///
+/// `out.len()` must equal `layout.width * layout.height`, and `src.len()` must
+/// be at least `layout.min_planar_bytes()`.
+pub fn unpack_planar_rows_into(
+    src: &[u8],
+    layout: PlanarRowLayout,
+    out: &mut [u8],
+) -> Result<(), PackError> {
+    let min_bytes = layout.min_planar_bytes()?;
+    let pixel_count = layout.pixel_count()?;
+    if out.len() != pixel_count {
+        return Err(PackError::LengthMismatch {
+            expected: pixel_count,
+            actual: out.len(),
+        });
+    }
+    if src.len() < min_bytes {
+        return Err(PackError::LengthMismatch {
+            expected: min_bytes,
+            actual: src.len(),
+        });
+    }
+    if layout.width == 0 || layout.height == 0 {
+        return Ok(());
+    }
+
+    let row_bytes = layout.width / 8;
+    let planes = usize::from(layout.planes);
+
+    for row in 0..layout.height {
+        let row_out = &mut out[row * layout.width..(row + 1) * layout.width];
+        row_out.fill(0);
+        for plane in 0..planes {
+            let base = plane * layout.plane_stride + row * layout.row_stride;
+            let plane_row = &src[base..base + row_bytes];
+            let plane_bit = 1u8 << plane;
+            for (byte_col, &byte) in plane_row.iter().enumerate() {
+                let px_base = byte_col * 8;
+                for bit in 0..8 {
+                    let shift = match layout.bit_order {
+                        BitOrder::MsbFirst => 7 - bit,
+                        BitOrder::LsbFirst => bit,
+                    };
+                    if ((byte >> shift) & 1) != 0 {
+                        row_out[px_base + bit] |= plane_bit;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Pack row-major palette `indices` into a rectangular bitplane buffer `out`.
+///
+/// `indices.len()` must equal `layout.width * layout.height`, and `out.len()`
+/// must be at least `layout.min_planar_bytes()`. Stride padding bytes in `out`
+/// are left untouched; when `policy == IndexPolicy::Reject` fails, `out` is not
+/// modified.
+pub fn pack_planar_rows_into(
+    indices: &[u8],
+    layout: PlanarRowLayout,
+    policy: IndexPolicy,
+    out: &mut [u8],
+) -> Result<(), PackError> {
+    let min_bytes = layout.min_planar_bytes()?;
+    let pixel_count = layout.pixel_count()?;
+    let row_bytes = layout.width / 8;
+    if layout.width > 0 && layout.height > 1 && layout.row_stride < row_bytes {
+        return Err(PackError::InvalidLayout {
+            reason: "planar row_stride must be at least width / 8 when height > 1",
+        });
+    }
+    if layout.width > 0 && layout.height > 0 && layout.planes > 1 && layout.plane_stride == 0 {
+        return Err(PackError::InvalidLayout {
+            reason: "planar plane_stride must be nonzero when planes > 1",
+        });
+    }
+    if indices.len() != pixel_count {
+        return Err(PackError::LengthMismatch {
+            expected: pixel_count,
+            actual: indices.len(),
+        });
+    }
+    if out.len() < min_bytes {
+        return Err(PackError::LengthMismatch {
+            expected: min_bytes,
+            actual: out.len(),
+        });
+    }
+
+    let max_index = layout.max_index();
+    if policy == IndexPolicy::Reject {
+        for (i, &value) in indices.iter().enumerate() {
+            if value > max_index {
+                return Err(PackError::IndexOutOfRange { index: i, value });
+            }
+        }
+    }
+    if layout.width == 0 || layout.height == 0 {
+        return Ok(());
+    }
+
+    let planes = usize::from(layout.planes);
+    for plane in 0..planes {
+        for row in 0..layout.height {
+            let base = plane * layout.plane_stride + row * layout.row_stride;
+            let row_in = &indices[row * layout.width..(row + 1) * layout.width];
+            for byte_col in 0..row_bytes {
+                let px_base = byte_col * 8;
+                let mut byte = 0u8;
+                for bit in 0..8 {
+                    let value = row_in[px_base + bit] & max_index;
+                    let shift = match layout.bit_order {
+                        BitOrder::MsbFirst => 7 - bit,
+                        BitOrder::LsbFirst => bit,
+                    };
+                    byte |= ((value >> plane) & 1) << shift;
+                }
+                out[base + byte_col] = byte;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +486,104 @@ mod tests {
         )
         .unwrap();
         assert_eq!(packed, [0u8; 16]);
+    }
+
+    #[test]
+    fn planar_rows_round_trip_separate_interleaved_and_padded() {
+        for planes in 1u8..=8 {
+            let max_val = u8::MAX >> (8 - planes);
+            let width = 24;
+            let height = 5;
+            let pixels: Vec<u8> = (0..(width * height))
+                .map(|i| ((i * 7 + 3) as u8) & max_val)
+                .collect();
+
+            for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
+                for layout in [
+                    PlanarRowLayout::separate_planes(width, height, planes, order).unwrap(),
+                    PlanarRowLayout::interleaved_rows(width, height, planes, order).unwrap(),
+                ] {
+                    let needed = layout.min_planar_bytes().unwrap();
+                    let mut packed = vec![0xEE; needed];
+                    pack_planar_rows_into(&pixels, layout, IndexPolicy::Reject, &mut packed)
+                        .unwrap();
+
+                    let mut unpacked = vec![0xAA; width * height];
+                    unpack_planar_rows_into(&packed, layout, &mut unpacked).unwrap();
+                    assert_eq!(unpacked, pixels);
+                }
+            }
+        }
+
+        // Padded row_stride preserves untouched padding bytes.
+        let layout = PlanarRowLayout::new(16, 2, 4, 4, 8, BitOrder::MsbFirst).unwrap();
+        let pixels: Vec<u8> = (0u8..32).map(|i| i & 0x0F).collect();
+        let mut packed = vec![0x55; layout.min_planar_bytes().unwrap()];
+        pack_planar_rows_into(&pixels, layout, IndexPolicy::Reject, &mut packed).unwrap();
+        // Bytes 2..4 of each 4-byte row stride remain 0x55.
+        assert_eq!(&packed[2..4], &[0x55, 0x55]);
+        assert_eq!(&packed[6..8], &[0x55, 0x55]);
+
+        let mut unpacked = vec![0u8; 32];
+        unpack_planar_rows_into(&packed, layout, &mut unpacked).unwrap();
+        assert_eq!(unpacked, pixels);
+    }
+
+    #[test]
+    fn planar_rows_matches_8x8_tile_and_checks_bounds() {
+        let mut tile = [0u8; 64];
+        for (i, px) in tile.iter_mut().enumerate() {
+            *px = (i as u8) & 0x0F;
+        }
+        let mut tile_packed = [0u8; 32];
+        pack_planar_tile_8x8_into(
+            &tile,
+            PlanarPlanes::Four,
+            BitOrder::MsbFirst,
+            IndexPolicy::Reject,
+            &mut tile_packed,
+        )
+        .unwrap();
+
+        let layout = PlanarRowLayout::interleaved_rows(8, 8, 4, BitOrder::MsbFirst).unwrap();
+        let mut rows_packed = [0u8; 32];
+        pack_planar_rows_into(&tile, layout, IndexPolicy::Reject, &mut rows_packed).unwrap();
+        assert_eq!(rows_packed, tile_packed);
+
+        // Reject invalid width / planes.
+        assert!(matches!(
+            PlanarRowLayout::separate_planes(7, 4, 4, BitOrder::MsbFirst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+        assert!(matches!(
+            PlanarRowLayout::separate_planes(8, 4, 0, BitOrder::MsbFirst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+        assert!(matches!(
+            PlanarRowLayout::separate_planes(8, 4, 9, BitOrder::MsbFirst),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Reject out-of-range index without mutating output.
+        let mut bad = vec![0u8; 64];
+        bad[10] = 16;
+        let mut untouched = [0xCC; 32];
+        assert_eq!(
+            pack_planar_rows_into(&bad, layout, IndexPolicy::Reject, &mut untouched),
+            Err(PackError::IndexOutOfRange {
+                index: 10,
+                value: 16
+            })
+        );
+        assert_eq!(untouched, [0xCC; 32]);
+
+        // Reject short planar buffer.
+        assert!(matches!(
+            unpack_planar_rows_into(&tile_packed[..31], layout, &mut tile),
+            Err(PackError::LengthMismatch {
+                expected: 32,
+                actual: 31
+            })
+        ));
     }
 }

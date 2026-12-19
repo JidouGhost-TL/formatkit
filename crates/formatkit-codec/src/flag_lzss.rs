@@ -13,7 +13,9 @@
 
 use crate::prelude::*;
 
-use formatkit_core::{u16_at, u16_at_endian, u32_at, u32_at_endian, u8_at, Endian, Error, Result};
+use formatkit_core::{
+    u16_at, u16_at_endian, u32_at, u32_at_endian, u8_at, Endian, Error, Reader, Result,
+};
 
 use crate::sliding_window::{self, HashIndexMode, HashMatcher, MatchError, RingBuffer};
 
@@ -207,6 +209,9 @@ pub struct FlagLzssMatch {
     /// Number of bytes to copy.
     pub length: usize,
 }
+
+/// Alias for [`FlagLzssMatch`] representing a decoded `(distance, length)` LZ back-reference.
+pub type LzMatch = FlagLzssMatch;
 
 /// Decoded non-literal action returned by a format's token parser in
 /// [`decode_flag_lzss_actions`] or [`decode_flag_lzss_ring_to_end`].
@@ -908,6 +913,58 @@ pub fn encode_flag_lzss(
     }
 
     Ok(out)
+}
+
+/// Decode one Yaz0 match token from `cursor`.
+///
+/// Format:
+/// - 2 bytes `(b0, b1)`: `distance = (((b0 & 0x0F) << 8) | b1) + 1` (`1..=4096`).
+/// - If `b0 >> 4 != 0`: `length = (b0 >> 4) + 2` (`3..=17`).
+/// - If `b0 >> 4 == 0`: reads a 3rd byte `b2` and sets `length = b2 + 18` (`18..=273`).
+pub fn decode_yaz0_match_token(cursor: &mut Reader<'_>) -> Result<LzMatch> {
+    let b0 = cursor.u8()?;
+    let b1 = cursor.u8()?;
+    let distance = ((usize::from(b0 & 0x0F) << 8) | usize::from(b1)) + 1;
+    let nibble = usize::from(b0 >> 4);
+    let length = if nibble == 0 {
+        usize::from(cursor.u8()?) + 18
+    } else {
+        nibble + 2
+    };
+    Ok(LzMatch { distance, length })
+}
+
+/// Encode one Yaz0 match token into `out`.
+///
+/// Accepts `distance` in `1..=4096` and `length` in `3..=273`:
+/// - `length` in `3..=17` writes a 2-byte token.
+/// - `length` in `18..=273` writes a 3-byte token.
+pub fn encode_yaz0_match_token(distance: usize, length: usize, out: &mut Vec<u8>) -> Result<()> {
+    if distance == 0 || distance > 4096 {
+        return Err(Error::InvalidField {
+            what: "Yaz0 match distance",
+            value: distance as u64,
+        });
+    }
+    if !(3..=273).contains(&length) {
+        return Err(Error::InvalidField {
+            what: "Yaz0 match length",
+            value: length as u64,
+        });
+    }
+    let dist_field = distance - 1;
+    let dist_hi = ((dist_field >> 8) & 0x0F) as u8;
+    let dist_lo = (dist_field & 0xFF) as u8;
+    if length <= 17 {
+        let len_nibble = ((length - 2) as u8) << 4;
+        out.push(len_nibble | dist_hi);
+        out.push(dist_lo);
+    } else {
+        out.push(dist_hi);
+        out.push(dist_lo);
+        out.push((length - 18) as u8);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1660,5 +1717,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn yaz0_match_token_round_trip_and_bounds() {
+        for &(dist, len, expected_bytes) in &[
+            (1usize, 3usize, 2usize),
+            (1, 17, 2),
+            (4096, 3, 2),
+            (4096, 17, 2),
+            (1, 18, 3),
+            (1, 273, 3),
+            (256, 42, 3),
+            (4096, 273, 3),
+        ] {
+            let mut buf = Vec::new();
+            encode_yaz0_match_token(dist, len, &mut buf).unwrap();
+            assert_eq!(buf.len(), expected_bytes);
+
+            let mut cursor = Reader::new(&buf);
+            let m = decode_yaz0_match_token(&mut cursor).unwrap();
+            assert_eq!(
+                m,
+                LzMatch {
+                    distance: dist,
+                    length: len
+                }
+            );
+            assert_eq!(cursor.remaining(), 0);
+        }
+
+        // Out-of-bounds distance or length rejected without writing bytes.
+        let mut buf = Vec::new();
+        assert!(matches!(
+            encode_yaz0_match_token(0, 3, &mut buf),
+            Err(Error::InvalidField { .. })
+        ));
+        assert!(matches!(
+            encode_yaz0_match_token(4097, 3, &mut buf),
+            Err(Error::InvalidField { .. })
+        ));
+        assert!(matches!(
+            encode_yaz0_match_token(1, 2, &mut buf),
+            Err(Error::InvalidField { .. })
+        ));
+        assert!(matches!(
+            encode_yaz0_match_token(1, 274, &mut buf),
+            Err(Error::InvalidField { .. })
+        ));
+        assert!(buf.is_empty());
+
+        // Truncated 2-byte and 3-byte tokens rejected.
+        let mut r1 = Reader::new(&[0x10]);
+        assert!(matches!(
+            decode_yaz0_match_token(&mut r1),
+            Err(Error::Truncated { .. })
+        ));
+        let mut r2 = Reader::new(&[0x00, 0x05]); // high nibble 0 needs 3rd byte
+        assert!(matches!(
+            decode_yaz0_match_token(&mut r2),
+            Err(Error::Truncated { .. })
+        ));
     }
 }

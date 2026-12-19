@@ -120,12 +120,15 @@ pub use palette::{
     PaletteDistanceMetric, PaletteSwatchLayout,
 };
 
-/// Interleaved-row planar 8×8 tile packing and unpacking.
+/// Interleaved-row planar 8×8 tile and rectangular bitplane packing and unpacking.
 #[doc(alias = "bitplane")]
 #[doc(alias = "tile")]
 #[doc(alias = "chr")]
 pub mod planar;
-pub use planar::{pack_planar_tile_8x8_into, unpack_planar_tile_8x8_into, PlanarPlanes};
+pub use planar::{
+    pack_planar_rows_into, pack_planar_tile_8x8_into, unpack_planar_rows_into,
+    unpack_planar_tile_8x8_into, PlanarPlanes, PlanarRowLayout,
+};
 
 /// Text tilemap entries, 32×32 screen-block entry order, and 8×8 indexed tile blitting.
 #[doc(alias = "screen block")]

@@ -1485,8 +1485,30 @@ fn escape_csv_cell(cell: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Format a single CSV cell according to RFC-4180 quoting rules.
+///
+/// Wraps `cell` in double quotes and doubles embedded `"` characters whenever
+/// `cell` contains `,`, `"`, `\n`, or `\r`; otherwise returns `cell` unchanged.
 #[cfg(feature = "csv")]
-fn value_to_csv_cell(value: &Value) -> String {
+#[must_use]
+pub fn format_csv_cell(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    escape_csv_cell(cell, &mut out);
+    out
+}
+
+/// Format a schema [`Value`] as an unescaped CSV cell string.
+///
+/// - `Null` formats as `""`.
+/// - `Bool`, `Int`, `UInt`, `Float`, and `Flags` (raw bitmask) format as decimal/keyword text.
+/// - `String` and decoded `TextEntry` format as their text content.
+/// - `Bytes` and raw `TextEntry` format as lowercase hexadecimal.
+/// - `Array` and `Object` format as `;`-separated compact summaries.
+///
+/// Pass the result to [`format_csv_cell`] when emitting RFC-4180 CSV rows.
+#[cfg(feature = "csv")]
+#[must_use]
+pub fn value_to_csv_cell(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::Bool(b) => {
@@ -1603,7 +1625,55 @@ pub fn lut_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
 }
 
 #[cfg(feature = "csv")]
-fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
+fn flatten_object_csv_rows(prefix: &str, value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (k, v) in map {
+                let next = join_path(prefix, k);
+                flatten_object_csv_rows(&next, v, out);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for (i, item) in items.iter().enumerate() {
+                let next = format!("{prefix}[{i}]");
+                flatten_object_csv_rows(&next, item, out);
+            }
+        }
+        other => {
+            escape_csv_cell(prefix, out);
+            out.push(',');
+            let cell = value_to_csv_cell(other);
+            escape_csv_cell(&cell, out);
+            out.push('\n');
+        }
+    }
+}
+
+/// Export a decoded object-root document to two-column RFC-4180 CSV (`path,value`).
+///
+/// Nested [`Value::Object`] and [`Value::Array`] values are flattened into
+/// dot/index field paths (for example `header.version` or `slots[0].id`) in
+/// deterministic sorted key / index order.
+#[cfg(feature = "csv")]
+pub fn object_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
+    let root = doc
+        .value
+        .as_object()
+        .ok_or_else(|| SchemaError::Csv("document root is not an object".into()))?;
+    let mut out = String::from("path,value\n");
+    for (k, v) in root {
+        flatten_object_csv_rows(k, v, &mut out);
+    }
+    Ok(out)
+}
+
+/// Parse RFC-4180 CSV text into rows of unescaped cell strings.
+///
+/// Supports quoted fields containing commas, newlines (`\n` or `\r\n`), and
+/// doubled `""` quotes. Rejects unterminated quoted fields and unexpected
+/// characters following a closing quote.
+#[cfg(feature = "csv")]
+pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
@@ -1719,9 +1789,11 @@ fn parse_csv_scalar(cell: &str) -> Value {
     Value::String(cell.to_owned())
 }
 
-/// Parse RFC-4180 CSV exported by [`records_to_csv`] or [`lut_to_csv`] into [`FieldEdit`]s.
+/// Parse RFC-4180 CSV exported by [`records_to_csv`], [`lut_to_csv`], or [`object_to_csv`]
+/// into [`FieldEdit`]s.
 ///
 /// - When the header is `index,value`, emits `lut[<i>]` edits.
+/// - When the header is `path,value`, emits `<path>` edits directly.
 /// - Otherwise, expects a `row_index` column (or falls back to 0-based row order)
 ///   and emits `rows[<i>].<col>` edits for every non-empty cell.
 #[cfg(feature = "csv")]
@@ -1746,6 +1818,29 @@ pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
                 .map_err(|_| SchemaError::Csv(format!("invalid LUT index `{}`", row[0])))?;
             edits.push(FieldEdit {
                 path: format!("lut[{idx}]"),
+                value: parse_csv_scalar(&row[1]),
+            });
+        }
+        return Ok(edits);
+    }
+    if header.len() == 2 && header[0] == "path" && header[1] == "value" {
+        let mut edits = Vec::new();
+        for (line_no, row) in rows.iter().enumerate().skip(1) {
+            if row.len() != 2 {
+                return Err(SchemaError::Csv(format!(
+                    "row {} has {} columns, expected 2",
+                    line_no + 1,
+                    row.len()
+                )));
+            }
+            if row[0].is_empty() {
+                return Err(SchemaError::Csv(format!(
+                    "row {} has an empty field path",
+                    line_no + 1
+                )));
+            }
+            edits.push(FieldEdit {
+                path: row[0].clone(),
                 value: parse_csv_scalar(&row[1]),
             });
         }
@@ -1784,4 +1879,88 @@ pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
         }
     }
     Ok(edits)
+}
+
+#[cfg(all(test, feature = "csv"))]
+mod csv_tests {
+    use super::*;
+
+    #[test]
+    fn format_and_parse_csv_cells_and_rows() {
+        assert_eq!(format_csv_cell("plain"), "plain");
+        assert_eq!(format_csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(format_csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(format_csv_cell("line1\nline2"), "\"line1\nline2\"");
+
+        let csv = "k,v\r\n\"a,b\",\"say \"\"hi\"\"\"\n\"multi\nline\",42\n";
+        let rows = parse_csv_rows(csv).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["k".to_string(), "v".to_string()],
+                vec!["a,b".to_string(), "say \"hi\"".to_string()],
+                vec!["multi\nline".to_string(), "42".to_string()],
+            ]
+        );
+
+        assert!(parse_csv_rows("\"unterminated").is_err());
+        assert!(parse_csv_rows("\"bad\"x,1").is_err());
+    }
+
+    #[test]
+    fn value_to_csv_cell_formats_all_variants() {
+        assert_eq!(value_to_csv_cell(&Value::Null), "");
+        assert_eq!(value_to_csv_cell(&Value::Bool(true)), "true");
+        assert_eq!(value_to_csv_cell(&Value::Int(-7)), "-7");
+        assert_eq!(value_to_csv_cell(&Value::UInt(99)), "99");
+        assert_eq!(value_to_csv_cell(&Value::String("abc".into())), "abc");
+        assert_eq!(value_to_csv_cell(&Value::Bytes(vec![0xde, 0xad])), "dead");
+        assert_eq!(
+            value_to_csv_cell(&Value::Flags {
+                raw: 5,
+                active: Vec::new(),
+            }),
+            "5"
+        );
+    }
+
+    #[test]
+    fn object_to_csv_flattens_nested_paths_and_round_trips_edits() {
+        let mut header = BTreeMap::new();
+        header.insert("version".into(), Value::UInt(2));
+        header.insert("label".into(), Value::String("A, \"B\"".into()));
+
+        let mut root = BTreeMap::new();
+        root.insert("header".into(), Value::Object(header));
+        root.insert("enabled".into(), Value::Bool(true));
+        root.insert(
+            "scores".into(),
+            Value::Array(vec![Value::UInt(10), Value::UInt(20)]),
+        );
+
+        let doc = DecodedDoc {
+            schema_id: "test.obj".into(),
+            value: Value::Object(root),
+            claimed_ranges: Vec::new(),
+            unclaimed_gaps: Vec::new(),
+            checksum_results: Vec::new(),
+        };
+
+        let csv = object_to_csv(&doc).unwrap();
+        assert_eq!(
+            csv,
+            "path,value\nenabled,true\nheader.label,\"A, \"\"B\"\"\"\nheader.version,2\nscores[0],10\nscores[1],20\n"
+        );
+
+        let edits = csv_to_edits(&csv).unwrap();
+        assert_eq!(edits.len(), 5);
+        assert_eq!(edits[0].path, "enabled");
+        assert_eq!(edits[0].value, Value::Bool(true));
+        assert_eq!(edits[1].path, "header.label");
+        assert_eq!(edits[1].value, Value::String("A, \"B\"".into()));
+        assert_eq!(edits[2].path, "header.version");
+        assert_eq!(edits[2].value, Value::Int(2));
+        assert_eq!(edits[3].path, "scores[0]");
+        assert_eq!(edits[4].path, "scores[1]");
+    }
 }

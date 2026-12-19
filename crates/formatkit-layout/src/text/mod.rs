@@ -9,8 +9,9 @@ pub mod charmap;
 pub mod string_bank;
 
 pub use charmap::{
-    format_hex_bytes, parse_hex_bytes, Charmap, CharmapControl, CharmapDecoded, CharmapEntry,
-    CharmapLimits, CharmapToken,
+    format_hex_bytes, parse_hex_bytes, parse_hex_bytes_with_options, Charmap, CharmapControl,
+    CharmapDecoded, CharmapEntry, CharmapLimits, CharmapToken, HexParseOptions,
+    DEFAULT_MAX_HEX_BYTES,
 };
 pub use string_bank::{
     pack_aligned_string_bank, parse_aligned_string_bank, splice_terminated_records,

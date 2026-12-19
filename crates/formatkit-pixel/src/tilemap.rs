@@ -29,6 +29,7 @@
 use crate::prelude::*;
 
 use alloc::collections::BTreeMap;
+use core::fmt::Write as _;
 
 use crate::PackError;
 
@@ -384,7 +385,14 @@ pub const TILED_FLIP_V: u32 = 0x4000_0000;
 /// tile ID).
 pub const TILED_FLIP_D: u32 = 0x2000_0000;
 
-const TILED_GID_MASK: u32 = !(TILED_FLIP_H | TILED_FLIP_V | TILED_FLIP_D);
+/// Tiled TMX rotated hexagonal 120° flag (bit 28 of a 32-bit global tile ID).
+///
+/// Per the Tiled global tile ID specification, all four high bits (28..=31)
+/// are reserved for transform flags and must be cleared before resolving the
+/// numeric tile ID.
+pub const TILED_ROTATE_HEX_120: u32 = 0x1000_0000;
+
+const TILED_GID_MASK: u32 = 0x0FFF_FFFF;
 
 /// One decoded tile cell from a Tiled `.tmx` CSV layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -398,6 +406,8 @@ pub struct TiledCell {
     pub flip_v: bool,
     /// Mirror diagonally ([`TILED_FLIP_D`]).
     pub flip_d: bool,
+    /// Hexagonal 120° rotation flag ([`TILED_ROTATE_HEX_120`]).
+    pub rotate_hex_120: bool,
 }
 
 impl TiledCell {
@@ -409,6 +419,7 @@ impl TiledCell {
             flip_h: false,
             flip_v: false,
             flip_d: false,
+            rotate_hex_120: false,
         }
     }
 
@@ -420,10 +431,14 @@ impl TiledCell {
             flip_h: false,
             flip_v: false,
             flip_d: false,
+            rotate_hex_120: false,
         }
     }
 
     /// Decode a raw 32-bit Tiled global tile ID using `firstgid` (`>= 1`).
+    ///
+    /// Clears all four high transform bits (`0xF000_0000`) before resolving the
+    /// numeric GID. A resolved GID of `0` yields [`TiledCell::empty()`].
     pub const fn from_raw_gid(raw: u32, firstgid: u32) -> Result<Self, PackError> {
         if firstgid == 0 {
             return Err(PackError::InvalidLayout {
@@ -444,11 +459,15 @@ impl TiledCell {
             flip_h: (raw & TILED_FLIP_H) != 0,
             flip_v: (raw & TILED_FLIP_V) != 0,
             flip_d: (raw & TILED_FLIP_D) != 0,
+            rotate_hex_120: (raw & TILED_ROTATE_HEX_120) != 0,
         })
     }
 
     /// Encode this cell as a raw 32-bit Tiled global tile ID using `firstgid`
     /// (`>= 1`).
+    ///
+    /// Rejects `firstgid == 0` and any `firstgid + tile_id` that overflows or
+    /// collides with the four reserved high transform bits (`0xF000_0000`).
     pub const fn to_raw_gid(self, firstgid: u32) -> Result<u32, PackError> {
         if firstgid == 0 {
             return Err(PackError::InvalidLayout {
@@ -465,7 +484,7 @@ impl TiledCell {
         };
         if (gid & !TILED_GID_MASK) != 0 {
             return Err(PackError::InvalidLayout {
-                reason: "Tiled GID collides with flip flag bits",
+                reason: "Tiled GID collides with transform flag bits",
             });
         }
         let mut raw = gid;
@@ -477,6 +496,9 @@ impl TiledCell {
         }
         if self.flip_d {
             raw |= TILED_FLIP_D;
+        }
+        if self.rotate_hex_120 {
+            raw |= TILED_ROTATE_HEX_120;
         }
         Ok(raw)
     }
@@ -597,14 +619,16 @@ pub fn format_tsx(
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<tileset version=\"1.10\" name=\"");
     push_xml_escaped(&mut out, name);
-    out.push_str(&format!(
-        "\" tilewidth=\"{tile_width}\" tileheight=\"{tile_height}\" tilecount=\"{tile_count}\" columns=\"{columns}\">\n"
-    ));
+    let _ = writeln!(
+        &mut out,
+        "\" tilewidth=\"{tile_width}\" tileheight=\"{tile_height}\" tilecount=\"{tile_count}\" columns=\"{columns}\">"
+    );
     out.push_str(" <image source=\"");
     push_xml_escaped(&mut out, image_source);
-    out.push_str(&format!(
-        "\" width=\"{image_width}\" height=\"{image_height}\"/>\n"
-    ));
+    let _ = writeln!(
+        &mut out,
+        "\" width=\"{image_width}\" height=\"{image_height}\"/>"
+    );
     out.push_str("</tileset>\n");
     Ok(out)
 }
@@ -647,15 +671,16 @@ pub fn format_tmx(
 
     let mut out = String::with_capacity(256 + expected.saturating_mul(4));
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    out.push_str(&format!(
-        "<map version=\"1.10\" orientation=\"orthogonal\" renderorder=\"right-down\" width=\"{width}\" height=\"{height}\" tilewidth=\"{tile_width}\" tileheight=\"{tile_height}\" infinite=\"0\">\n"
-    ));
-    out.push_str(&format!(" <tileset firstgid=\"{firstgid}\" source=\""));
+    let _ = writeln!(
+        &mut out,
+        "<map version=\"1.10\" orientation=\"orthogonal\" renderorder=\"right-down\" width=\"{width}\" height=\"{height}\" tilewidth=\"{tile_width}\" tileheight=\"{tile_height}\" infinite=\"0\">"
+    );
+    let _ = write!(&mut out, " <tileset firstgid=\"{firstgid}\" source=\"");
     push_xml_escaped(&mut out, tileset_source);
     out.push_str("\"/>\n");
     out.push_str(" <layer id=\"1\" name=\"");
     push_xml_escaped(&mut out, layer_name);
-    out.push_str(&format!("\" width=\"{width}\" height=\"{height}\">\n"));
+    let _ = writeln!(&mut out, "\" width=\"{width}\" height=\"{height}\">");
     out.push_str("  <data encoding=\"csv\">\n");
 
     let w = width as usize;
@@ -666,7 +691,7 @@ pub fn format_tmx(
             if x > 0 {
                 out.push(',');
             }
-            out.push_str(&format!("{raw}"));
+            let _ = write!(&mut out, "{raw}");
         }
         if y + 1 < h {
             out.push(',');
@@ -846,12 +871,14 @@ mod tests {
                 flip_h: true,
                 flip_v: false,
                 flip_d: false,
+                rotate_hex_120: false,
             },
             TiledCell {
                 tile_id: Some(5),
                 flip_h: false,
                 flip_v: true,
                 flip_d: true,
+                rotate_hex_120: true,
             },
             TiledCell::new(12),
         ];
@@ -878,5 +905,54 @@ mod tests {
         assert!(parse_tmx_csv("1,2,3,4", 2, 2, 2).is_err());
         assert!(format_tsx("bad", 0, 8, 1, 1, "a.png", 8, 8).is_err());
         assert!(format_tmx(2, 2, 8, 8, "a.tsx", 1, "L", &cells[..3]).is_err());
+    }
+
+    #[test]
+    fn tiled_gid_masks_all_four_high_bits_and_handles_edge_cases() {
+        // firstgid == 0 must be rejected everywhere.
+        assert!(TiledCell::from_raw_gid(1, 0).is_err());
+        assert!(TiledCell::new(0).to_raw_gid(0).is_err());
+        assert!(parse_tmx_csv("0", 1, 1, 0).is_err());
+        assert!(format_tmx(1, 1, 8, 8, "t.tsx", 0, "L", &[TiledCell::empty()]).is_err());
+
+        // Empty cell (resolved GID 0) ignores stray transform bits and encodes back to 0.
+        assert_eq!(TiledCell::from_raw_gid(0, 1).unwrap(), TiledCell::empty());
+        assert_eq!(
+            TiledCell::from_raw_gid(TILED_ROTATE_HEX_120 | TILED_FLIP_H, 1).unwrap(),
+            TiledCell::empty()
+        );
+        assert_eq!(TiledCell::empty().to_raw_gid(10).unwrap(), 0);
+
+        // All 16 combinations of the 4 transform flags round-trip with non-1 firstgid.
+        let firstgid = 100;
+        let tile_id = 42;
+        for bits in 0u32..16 {
+            let cell = TiledCell {
+                tile_id: Some(tile_id),
+                flip_h: (bits & 1) != 0,
+                flip_v: (bits & 2) != 0,
+                flip_d: (bits & 4) != 0,
+                rotate_hex_120: (bits & 8) != 0,
+            };
+            let raw = cell.to_raw_gid(firstgid).unwrap();
+            assert_eq!(raw & 0x0FFF_FFFF, firstgid + tile_id);
+            assert_eq!(TiledCell::from_raw_gid(raw, firstgid).unwrap(), cell);
+        }
+
+        // Bit 28 (TILED_ROTATE_HEX_120) must NOT leak into tile_id and must be rejected on encode.
+        let raw_hex = (firstgid + 7) | TILED_ROTATE_HEX_120 | TILED_FLIP_D;
+        let decoded = TiledCell::from_raw_gid(raw_hex, firstgid).unwrap();
+        assert_eq!(decoded.tile_id, Some(7));
+        assert!(decoded.rotate_hex_120);
+        assert!(decoded.flip_d);
+        assert!(!decoded.flip_h);
+        assert!(!decoded.flip_v);
+        assert_eq!(decoded.to_raw_gid(firstgid).unwrap(), raw_hex);
+
+        // Max valid GID is 0x0FFF_FFFF; 0x1000_0000 collides with bit 28.
+        let max_valid = TiledCell::new(0x0FFF_FFFE);
+        assert_eq!(max_valid.to_raw_gid(1).unwrap(), 0x0FFF_FFFF);
+        assert!(TiledCell::new(0x0FFF_FFFF).to_raw_gid(1).is_err());
+        assert!(TiledCell::new(u32::MAX).to_raw_gid(1).is_err());
     }
 }

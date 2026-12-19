@@ -206,28 +206,38 @@ pub fn find_longest_match_with_tie_break(
     }
 }
 
-const HASH_BITS: usize = 14;
-const HASH_SIZE: usize = 1 << HASH_BITS;
-const HASH_MASK: usize = HASH_SIZE - 1;
 const HASH_NONE: u32 = u32::MAX;
 const MAX_HASH_WINDOW: usize = 1 << 20;
 
 #[inline]
-fn hash2(b0: u8, b1: u8) -> usize {
+const fn hash_bits_for_window(window_size: usize) -> u32 {
+    if window_size <= 256 {
+        8
+    } else if window_size <= 1024 {
+        10
+    } else if window_size <= 4096 {
+        12
+    } else {
+        14
+    }
+}
+
+#[inline]
+fn hash2(b0: u8, b1: u8, hash_bits: u32, hash_mask: usize) -> usize {
     let v = (u32::from(b0) << 8) | u32::from(b1);
-    ((v.wrapping_mul(0x9E37_79B1)) >> (32 - HASH_BITS)) as usize & HASH_MASK
+    ((v.wrapping_mul(0x9E37_79B1)) >> (32 - hash_bits)) as usize & hash_mask
 }
 
 #[inline]
-fn hash3(b0: u8, b1: u8, b2: u8) -> usize {
+fn hash3(b0: u8, b1: u8, b2: u8, hash_bits: u32, hash_mask: usize) -> usize {
     let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-    ((v.wrapping_mul(0x1E35_A7BD)) >> (32 - HASH_BITS)) as usize & HASH_MASK
+    ((v.wrapping_mul(0x1E35_A7BD)) >> (32 - hash_bits)) as usize & hash_mask
 }
 
 #[inline]
-fn hash4(b0: u8, b1: u8, b2: u8, b3: u8) -> usize {
+fn hash4(b0: u8, b1: u8, b2: u8, b3: u8, hash_bits: u32, hash_mask: usize) -> usize {
     let v = u32::from_le_bytes([b0, b1, b2, b3]);
-    ((v.wrapping_mul(0x2654_4357)) >> (32 - HASH_BITS)) as usize & HASH_MASK
+    ((v.wrapping_mul(0x2654_4357)) >> (32 - hash_bits)) as usize & hash_mask
 }
 
 /// Hash key indexing strategy for [`HashMatcher`].
@@ -253,30 +263,46 @@ impl HashIndexMode {
     }
 
     #[inline]
-    fn hash_at(self, data: &[u8], pos: usize) -> usize {
+    fn hash_at(self, data: &[u8], pos: usize, hash_bits: u32, hash_mask: usize) -> usize {
         match self {
-            Self::Byte3 => hash3(data[pos], data[pos + 1], data[pos + 2]),
-            Self::Byte2 => hash2(data[pos], data[pos + 1]),
-            Self::Word16Pair => hash4(data[pos], data[pos + 1], data[pos + 2], data[pos + 3]),
+            Self::Byte3 => hash3(
+                data[pos],
+                data[pos + 1],
+                data[pos + 2],
+                hash_bits,
+                hash_mask,
+            ),
+            Self::Byte2 => hash2(data[pos], data[pos + 1], hash_bits, hash_mask),
+            Self::Word16Pair => hash4(
+                data[pos],
+                data[pos + 1],
+                data[pos + 2],
+                data[pos + 3],
+                hash_bits,
+                hash_mask,
+            ),
         }
     }
 }
 
 /// Hash-chain sliding-window match finder for LZ77/LZSS encoders.
 ///
-/// Indexes byte sequences in a caller-supplied input slice using a fixed-size
+/// Indexes byte sequences in a caller-supplied input slice using a window-sized
 /// hash table and circular `prev` chain, accelerating longest-match queries
-/// while preserving exact nearest-distance tie-breaking semantics identical to
-/// [`find_longest_match`].
+/// while preserving exact tie-breaking semantics identical to
+/// [`find_longest_match_with_tie_break`] when `max_chain` is `None`.
 #[derive(Debug, Clone)]
 pub struct HashMatcher {
     head: Vec<u32>,
     prev: Vec<u32>,
+    hash_bits: u32,
+    hash_mask: usize,
     window_mask: usize,
     max_dist: usize,
     inserted_up_to: usize,
     mode: HashIndexMode,
     tie_break: MatchTieBreak,
+    max_chain: Option<usize>,
 }
 
 impl HashMatcher {
@@ -284,17 +310,33 @@ impl HashMatcher {
     /// [`MatchTieBreak::Nearest`] supporting back-reference distances up to
     /// `max_dist`.
     ///
-    /// For distances exceeding the internal hash-window ceiling (`1 << 20`),
-    /// queries fall back cleanly to [`find_longest_match_with_tie_break`]
-    /// without overflowing or over-allocating.
+    /// For `min_len == 2`, prefer [`Self::for_min_len`] or
+    /// [`Self::with_mode`]`(max_dist, HashIndexMode::Byte2)` so queries use the
+    /// hash table instead of falling back to linear search.
     #[must_use]
     pub fn new(max_dist: usize) -> Self {
         Self::with_mode(max_dist, HashIndexMode::Byte3)
     }
 
+    /// Create a match finder automatically selecting [`HashIndexMode::Byte2`]
+    /// when `min_len == 2` and [`HashIndexMode::Byte3`] otherwise.
+    #[must_use]
+    pub fn for_min_len(max_dist: usize, min_len: usize) -> Self {
+        let mode = if min_len == 2 {
+            HashIndexMode::Byte2
+        } else {
+            HashIndexMode::Byte3
+        };
+        Self::with_mode(max_dist, mode)
+    }
+
     /// Create a match finder with an explicit [`HashIndexMode`] and
     /// [`MatchTieBreak::Nearest`] supporting back-reference distances up to
     /// `max_dist`.
+    ///
+    /// Table sizes scale proportionally with `max_dist` (down to 1 KiB of hash
+    /// heads for small windows) so small inputs do not pay a fixed 576 KiB
+    /// initialization cost.
     #[must_use]
     pub fn with_mode(max_dist: usize, mode: HashIndexMode) -> Self {
         let clamped = max_dist.max(1);
@@ -304,23 +346,33 @@ impl HashMatcher {
             None
         };
         match window_size {
-            Some(size) => Self {
-                head: vec![HASH_NONE; HASH_SIZE],
-                prev: vec![HASH_NONE; size],
-                window_mask: size - 1,
-                max_dist,
-                inserted_up_to: 0,
-                mode,
-                tie_break: MatchTieBreak::Nearest,
-            },
+            Some(size) => {
+                let hash_bits = hash_bits_for_window(size);
+                let hash_size = 1usize << hash_bits;
+                Self {
+                    head: vec![HASH_NONE; hash_size],
+                    prev: vec![HASH_NONE; size],
+                    hash_bits,
+                    hash_mask: hash_size - 1,
+                    window_mask: size - 1,
+                    max_dist,
+                    inserted_up_to: 0,
+                    mode,
+                    tie_break: MatchTieBreak::Nearest,
+                    max_chain: None,
+                }
+            }
             None => Self {
                 head: Vec::new(),
                 prev: Vec::new(),
+                hash_bits: 0,
+                hash_mask: 0,
                 window_mask: 0,
                 max_dist,
                 inserted_up_to: 0,
                 mode,
                 tie_break: MatchTieBreak::Nearest,
+                max_chain: None,
             },
         }
     }
@@ -332,10 +384,47 @@ impl HashMatcher {
         self
     }
 
+    /// Configure an optional candidate-chain step limit (builder style).
+    ///
+    /// `None` (default) walks the entire hash chain within the distance window
+    /// for exact compatibility with [`find_longest_match_with_tie_break`].
+    /// `Some(n)` bounds each query to at most `n` hash-chain candidates,
+    /// avoiding worst-case chain walks on repetitive data (especially under
+    /// [`MatchTieBreak::Farthest`]).
+    #[must_use]
+    pub const fn with_max_chain(mut self, max_chain: Option<usize>) -> Self {
+        self.max_chain = max_chain;
+        self
+    }
+
     /// Return the configured [`MatchTieBreak`] policy.
     #[must_use]
     pub const fn tie_break(&self) -> MatchTieBreak {
         self.tie_break
+    }
+
+    /// Return the configured candidate-chain step limit (`None` = exhaustive).
+    #[must_use]
+    pub const fn max_chain(&self) -> Option<usize> {
+        self.max_chain
+    }
+
+    /// Update the candidate-chain step limit in place.
+    pub fn set_max_chain(&mut self, max_chain: Option<usize>) {
+        self.max_chain = max_chain;
+    }
+
+    /// Return the maximum back-reference distance supported by this matcher.
+    #[must_use]
+    pub const fn max_dist(&self) -> usize {
+        self.max_dist
+    }
+
+    /// Return `true` when queries with `min_len` will use the hash index rather
+    /// than falling back to exhaustive distance scanning.
+    #[must_use]
+    pub fn uses_hash_for(&self, min_len: usize) -> bool {
+        !self.prev.is_empty() && min_len >= self.mode.key_len()
     }
 
     /// Update the [`MatchTieBreak`] policy in place.
@@ -367,7 +456,7 @@ impl HashMatcher {
         }
         let key_len = self.mode.key_len();
         if pos + key_len <= data.len() {
-            let h = self.mode.hash_at(data, pos);
+            let h = self.mode.hash_at(data, pos, self.hash_bits, self.hash_mask);
             let slot = pos & self.window_mask;
             self.prev[slot] = self.head[h];
             self.head[h] = pos as u32;
@@ -484,14 +573,16 @@ impl HashMatcher {
         self.advance_to(data, pos);
 
         let min_cand = pos - upper_dist;
-        let h = self.mode.hash_at(data, pos);
+        let h = self.mode.hash_at(data, pos, self.hash_bits, self.hash_mask);
         let key_slice = &data[pos..pos + key_len];
 
         let mut best_dist = 0usize;
         let mut best_len = 0usize;
         let mut cur = self.head[h];
+        let mut chain_rem = self.max_chain.unwrap_or(usize::MAX);
 
-        while cur != HASH_NONE {
+        while cur != HASH_NONE && chain_rem > 0 {
+            chain_rem -= 1;
             let cand = cur as usize;
             if cand < min_cand {
                 break;
@@ -1046,5 +1137,28 @@ mod tests {
             far.find_lazy_match(tie_data, 10, 1, 3, 4, LazyMatchConfig::default()),
             Some((10, 4))
         );
+    }
+
+    #[test]
+    fn hash_matcher_scales_tables_auto_selects_mode_and_bounds_chain() {
+        // Small window uses compact 256-entry hash table (1 KiB instead of 64 KiB).
+        let small = HashMatcher::new(128);
+        assert_eq!(small.head.len(), 256);
+        assert_eq!(small.prev.len(), 128);
+
+        // for_min_len(2) selects Byte2 so hash index is used for 2-byte matches.
+        let m2 = HashMatcher::for_min_len(1024, 2);
+        assert_eq!(m2.mode(), HashIndexMode::Byte2);
+        assert!(m2.uses_hash_for(2));
+        assert!(!HashMatcher::new(1024).uses_hash_for(2));
+
+        // Bounded max_chain limits candidate traversal on repetitive data.
+        let rep = b"ABCD_ABCD_ABCD_ABCD";
+        let mut bounded = HashMatcher::new(64)
+            .with_tie_break(MatchTieBreak::Farthest)
+            .with_max_chain(Some(1));
+        assert_eq!(bounded.max_chain(), Some(1));
+        // Only inspects the nearest 1 candidate in the chain (distance 5 instead of 15).
+        assert_eq!(bounded.find_longest_match(rep, 15, 1, 3, 4), Some((5, 4)));
     }
 }

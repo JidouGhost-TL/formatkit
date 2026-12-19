@@ -137,7 +137,7 @@ pub mod tilemap;
 pub use tilemap::{
     analyze_tile_usage, blit_indexed_tile_8x8, decode_text_tilemap_le, encode_text_tilemap_le,
     format_tmx, format_tsx, parse_tmx_csv, IndexedTileBlit, ScreenBlockLayout, TextTilemapEntry,
-    TileUsage, TiledCell, TILED_FLIP_D, TILED_FLIP_H, TILED_FLIP_V,
+    TileUsage, TiledCell, TILED_FLIP_D, TILED_FLIP_H, TILED_FLIP_V, TILED_ROTATE_HEX_120,
 };
 
 /// Pixel ordering within a byte for 4-bit packed palette indices.

@@ -8,6 +8,10 @@ use crate::{
 
 #[cfg(feature = "csv")]
 use crate::DecodedDoc;
+#[cfg(feature = "csv")]
+use alloc::collections::BTreeSet;
+#[cfg(feature = "csv")]
+use core::fmt::Write as _;
 
 /// Neutral decoded value tree produced by [`crate::decode()`] and consumed by [`crate::patch()`].
 #[derive(Debug, Clone, PartialEq)]
@@ -1555,7 +1559,18 @@ pub fn value_to_csv_cell(value: &Value) -> String {
 /// Export a decoded `RecordTable` document to RFC-4180 CSV text.
 ///
 /// The first row contains column headers (sorted union of all row keys, with
-/// `row_index` prepended).
+/// `row_index` prepended). Row objects must not contain a field named
+/// `row_index`, which is reserved for the prepended row-index column.
+///
+/// To distinguish an explicit empty string from an absent field or `Value::Null`:
+/// - Absent fields and `Value::Null` are emitted as unquoted empty cells (`,`),
+///   which importers treat as unchanged.
+/// - Explicit empty strings (`Value::String("")` and empty decoded `TextEntry`)
+///   are emitted as RFC-4180 quoted empty cells (`""`), which importers treat as
+///   an explicit empty-string edit.
+///
+/// When a [`SchemaDoc`] is available, prefer [`csv_to_edits_for_schema`] for
+/// lossless typed reimport.
 #[cfg(feature = "csv")]
 pub fn records_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
     let rows = doc
@@ -1565,18 +1580,20 @@ pub fn records_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
         .and_then(Value::as_array)
         .ok_or_else(|| SchemaError::Csv("document does not contain a `rows` array".into()))?;
 
-    let mut columns: Vec<String> = Vec::new();
+    let mut columns: BTreeSet<&str> = BTreeSet::new();
     for row in rows {
         let map = row
             .as_object()
             .ok_or_else(|| SchemaError::Csv("table row is not an object".into()))?;
         for key in map.keys() {
-            if !columns.iter().any(|c| c == key) {
-                columns.push(key.clone());
+            if key == "row_index" {
+                return Err(SchemaError::Csv(
+                    "table row contains reserved column name `row_index`".into(),
+                ));
             }
+            columns.insert(key.as_str());
         }
     }
-    columns.sort();
 
     let mut out = String::new();
     out.push_str("row_index");
@@ -1590,12 +1607,19 @@ pub fn records_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
         let map = row
             .as_object()
             .ok_or_else(|| SchemaError::Csv("table row is not an object".into()))?;
-        out.push_str(&idx.to_string());
+        let _ = write!(&mut out, "{idx}");
         for col in &columns {
             out.push(',');
-            if let Some(val) = map.get(col) {
-                let cell = value_to_csv_cell(val);
-                escape_csv_cell(&cell, &mut out);
+            if let Some(val) = map.get(*col) {
+                match val {
+                    Value::Null => {}
+                    Value::String(s) if s.is_empty() => out.push_str("\"\""),
+                    Value::TextEntry { text: Some(s), .. } if s.is_empty() => out.push_str("\"\""),
+                    other => {
+                        let cell = value_to_csv_cell(other);
+                        escape_csv_cell(&cell, &mut out);
+                    }
+                }
             }
         }
         out.push('\n');
@@ -1615,8 +1639,7 @@ pub fn lut_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
 
     let mut out = String::from("index,value\n");
     for (idx, val) in values.iter().enumerate() {
-        out.push_str(&idx.to_string());
-        out.push(',');
+        let _ = write!(&mut out, "{idx},");
         let cell = value_to_csv_cell(val);
         escape_csv_cell(&cell, &mut out);
         out.push('\n');
@@ -1694,18 +1717,18 @@ pub fn object_to_csv(doc: &DecodedDoc) -> Result<String, SchemaError> {
     Ok(out)
 }
 
-/// Parse CSV text into rows of unescaped cell strings.
-///
-/// Accepts RFC-4180 quoted fields (containing commas, newlines, and doubled
-/// `""` quotes) along with permissive line endings (`\n`, `\r\n`, and bare
-/// `\r`) and bare `"` characters appearing inside already-started unquoted
-/// fields. Rejects unterminated quoted fields and unexpected characters
-/// following a closing quote.
 #[cfg(feature = "csv")]
-pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
+struct ParsedCsvCell {
+    value: String,
+    quoted: bool,
+}
+
+#[cfg(feature = "csv")]
+fn parse_csv_rows_detailed(input: &str) -> Result<Vec<Vec<ParsedCsvCell>>, SchemaError> {
+    let mut rows: Vec<Vec<ParsedCsvCell>> = Vec::new();
+    let mut row: Vec<ParsedCsvCell> = Vec::new();
     let mut cell = String::new();
+    let mut cell_quoted = false;
     let mut in_quotes = false;
     let mut after_quote = false;
     let mut cell_started = false;
@@ -1727,7 +1750,11 @@ pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
         } else if after_quote {
             match ch {
                 ',' => {
-                    row.push(core::mem::take(&mut cell));
+                    row.push(ParsedCsvCell {
+                        value: core::mem::take(&mut cell),
+                        quoted: cell_quoted,
+                    });
+                    cell_quoted = false;
                     after_quote = false;
                     cell_started = false;
                 }
@@ -1735,14 +1762,22 @@ pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    row.push(core::mem::take(&mut cell));
+                    row.push(ParsedCsvCell {
+                        value: core::mem::take(&mut cell),
+                        quoted: cell_quoted,
+                    });
                     rows.push(core::mem::take(&mut row));
+                    cell_quoted = false;
                     after_quote = false;
                     cell_started = false;
                 }
                 '\n' => {
-                    row.push(core::mem::take(&mut cell));
+                    row.push(ParsedCsvCell {
+                        value: core::mem::take(&mut cell),
+                        quoted: cell_quoted,
+                    });
                     rows.push(core::mem::take(&mut row));
+                    cell_quoted = false;
                     after_quote = false;
                     cell_started = false;
                 }
@@ -1756,23 +1791,36 @@ pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
             match ch {
                 '"' if !cell_started => {
                     in_quotes = true;
+                    cell_quoted = true;
                     cell_started = true;
                 }
                 ',' => {
-                    row.push(core::mem::take(&mut cell));
+                    row.push(ParsedCsvCell {
+                        value: core::mem::take(&mut cell),
+                        quoted: cell_quoted,
+                    });
+                    cell_quoted = false;
                     cell_started = false;
                 }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    row.push(core::mem::take(&mut cell));
+                    row.push(ParsedCsvCell {
+                        value: core::mem::take(&mut cell),
+                        quoted: cell_quoted,
+                    });
                     rows.push(core::mem::take(&mut row));
+                    cell_quoted = false;
                     cell_started = false;
                 }
                 '\n' => {
-                    row.push(core::mem::take(&mut cell));
+                    row.push(ParsedCsvCell {
+                        value: core::mem::take(&mut cell),
+                        quoted: cell_quoted,
+                    });
                     rows.push(core::mem::take(&mut row));
+                    cell_quoted = false;
                     cell_started = false;
                 }
                 other => {
@@ -1787,10 +1835,28 @@ pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
         return Err(SchemaError::Csv("unterminated quoted CSV field".into()));
     }
     if cell_started || !row.is_empty() {
-        row.push(cell);
+        row.push(ParsedCsvCell {
+            value: cell,
+            quoted: cell_quoted,
+        });
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// Parse CSV text into rows of unescaped cell strings.
+///
+/// Accepts RFC-4180 quoted fields (containing commas, newlines, and doubled
+/// `""` quotes) along with permissive line endings (`\n`, `\r\n`, and bare
+/// `\r`) and bare `"` characters appearing inside already-started unquoted
+/// fields. Rejects unterminated quoted fields and unexpected characters
+/// following a closing quote.
+#[cfg(feature = "csv")]
+pub fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, SchemaError> {
+    Ok(parse_csv_rows_detailed(input)?
+        .into_iter()
+        .map(|row| row.into_iter().map(|c| c.value).collect())
+        .collect())
 }
 
 #[cfg(feature = "csv")]
@@ -1819,22 +1885,29 @@ fn parse_csv_scalar(cell: &str) -> Value {
 }
 
 /// Parse RFC-4180 CSV exported by [`records_to_csv`] or [`lut_to_csv`] into
-/// [`FieldEdit`]s.
+/// [`FieldEdit`]s using untyped scalar inference.
 ///
 /// - When the header is `index,value`, emits `lut[<i>]` edits.
 /// - Otherwise, expects a `row_index` column (or falls back to 0-based row order)
-///   and emits `rows[<i>].<col>` edits for every non-empty cell.
+///   and emits `rows[<i>].<col>` edits. Unquoted empty cells are skipped
+///   (unchanged), while quoted empty cells (`""`) emit an explicit empty
+///   [`Value::String`].
+///
+/// Because CSV cells carry no type tags, numeric-looking strings (e.g. `"0012"`),
+/// boolean-looking strings (e.g. `"true"`), and hex byte fields cannot be
+/// distinguished without schema context. When a [`SchemaDoc`] is available,
+/// prefer [`csv_to_edits_for_schema`] for lossless typed conversion.
 ///
 /// For `path,value` CSV exported by [`object_to_csv`], use
 /// [`object_csv_to_edits`] or [`object_csv_to_edits_for_schema`].
 #[cfg(feature = "csv")]
 pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
-    let rows = parse_csv_rows(csv)?;
+    let rows = parse_csv_rows_detailed(csv)?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let header = &rows[0];
-    if header.len() == 2 && header[0] == "index" && header[1] == "value" {
+    if header.len() == 2 && header[0].value == "index" && header[1].value == "value" {
         let mut edits = Vec::new();
         for (line_no, row) in rows.iter().enumerate().skip(1) {
             if row.len() != 2 {
@@ -1845,17 +1918,18 @@ pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
                 )));
             }
             let idx: usize = row[0]
+                .value
                 .parse()
-                .map_err(|_| SchemaError::Csv(format!("invalid LUT index `{}`", row[0])))?;
+                .map_err(|_| SchemaError::Csv(format!("invalid LUT index `{}`", row[0].value)))?;
             edits.push(FieldEdit {
                 path: format!("lut[{idx}]"),
-                value: parse_csv_scalar(&row[1]),
+                value: parse_csv_scalar(&row[1].value),
             });
         }
         return Ok(edits);
     }
 
-    let row_index_col = header.iter().position(|h| h == "row_index");
+    let row_index_col = header.iter().position(|h| h.value == "row_index");
     let mut edits = Vec::new();
     for (seq_idx, row) in rows.iter().enumerate().skip(1) {
         if row.len() != header.len() {
@@ -1867,23 +1941,125 @@ pub fn csv_to_edits(csv: &str) -> Result<Vec<FieldEdit>, SchemaError> {
             )));
         }
         let target_row = if let Some(col_idx) = row_index_col {
-            row[col_idx]
-                .parse::<usize>()
-                .map_err(|_| SchemaError::Csv(format!("invalid row_index `{}`", row[col_idx])))?
+            row[col_idx].value.parse::<usize>().map_err(|_| {
+                SchemaError::Csv(format!("invalid row_index `{}`", row[col_idx].value))
+            })?
         } else {
             seq_idx - 1
         };
-        for (col_idx, col_name) in header.iter().enumerate() {
+        for (col_idx, col_hdr) in header.iter().enumerate() {
+            let col_name = col_hdr.value.as_str();
             if Some(col_idx) == row_index_col || col_name.starts_with('_') {
                 continue;
             }
-            if row[col_idx].is_empty() {
+            let cell = &row[col_idx];
+            if cell.value.is_empty() && !cell.quoted {
                 continue;
             }
             edits.push(FieldEdit {
                 path: format!("rows[{target_row}].{col_name}"),
-                value: parse_csv_scalar(&row[col_idx]),
+                value: parse_csv_scalar(&cell.value),
             });
+        }
+    }
+    Ok(edits)
+}
+
+/// Parse RFC-4180 CSV exported by [`records_to_csv`] or [`lut_to_csv`] into
+/// schema-typed [`FieldEdit`]s using `doc`'s declared field types.
+///
+/// Unlike [`csv_to_edits`]:
+/// - Parses every cell according to its declared schema field type (preserving
+///   strings such as `"00123"` or `"true"`, exact signed/unsigned integers,
+///   floats, booleans, and hex byte fields).
+/// - Resolves `_variant` metadata columns in discriminated `RecordTable`
+///   schemas without skipping real schema fields whose names start with `_`.
+/// - Distinguishes unquoted empty cells (skipped / unchanged) from quoted empty
+///   cells (`""`, parsed as an explicit empty string edit for string fields).
+#[cfg(feature = "csv")]
+pub fn csv_to_edits_for_schema(csv: &str, doc: &SchemaDoc) -> Result<Vec<FieldEdit>, SchemaError> {
+    let rows = parse_csv_rows_detailed(csv)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let header = &rows[0];
+    let empty_variants: BTreeMap<String, String> = BTreeMap::new();
+
+    if header.len() == 2 && header[0].value == "index" && header[1].value == "value" {
+        let mut edits = Vec::with_capacity(rows.len().saturating_sub(1));
+        for (line_no, row) in rows.iter().enumerate().skip(1) {
+            if row.len() != 2 {
+                return Err(SchemaError::Csv(format!(
+                    "row {} has {} columns, expected 2",
+                    line_no + 1,
+                    row.len()
+                )));
+            }
+            let idx: usize = row[0]
+                .value
+                .parse()
+                .map_err(|_| SchemaError::Csv(format!("invalid LUT index `{}`", row[0].value)))?;
+            let path = format!("lut[{idx}]");
+            match resolve_body_path(&doc.body, &path, &path, &empty_variants)? {
+                ResolvedBodyLeaf::ReadOnlyMetadata => {}
+                ResolvedBodyLeaf::Field(leaf) => {
+                    let value = parse_csv_cell_for_leaf(&row[1].value, leaf, &path)?;
+                    edits.push(FieldEdit { path, value });
+                }
+            }
+        }
+        return Ok(edits);
+    }
+
+    let row_index_col = header.iter().position(|h| h.value == "row_index");
+    let variant_col = header.iter().position(|h| h.value == "_variant");
+    let mut row_variants: BTreeMap<String, String> = BTreeMap::new();
+    let mut parsed_rows: Vec<(usize, &[ParsedCsvCell])> =
+        Vec::with_capacity(rows.len().saturating_sub(1));
+
+    for (seq_idx, row) in rows.iter().enumerate().skip(1) {
+        if row.len() != header.len() {
+            return Err(SchemaError::Csv(format!(
+                "row {} has {} columns, expected {}",
+                seq_idx + 1,
+                row.len(),
+                header.len()
+            )));
+        }
+        let target_row = if let Some(col_idx) = row_index_col {
+            row[col_idx].value.parse::<usize>().map_err(|_| {
+                SchemaError::Csv(format!("invalid row_index `{}`", row[col_idx].value))
+            })?
+        } else {
+            seq_idx - 1
+        };
+        if let Some(v_col) = variant_col {
+            let v_name = row[v_col].value.as_str();
+            if !v_name.is_empty() {
+                row_variants.insert(format!("rows[{target_row}]"), v_name.to_owned());
+            }
+        }
+        parsed_rows.push((target_row, row.as_slice()));
+    }
+
+    let mut edits = Vec::new();
+    for (target_row, row) in parsed_rows {
+        for (col_idx, col_hdr) in header.iter().enumerate() {
+            if Some(col_idx) == row_index_col {
+                continue;
+            }
+            let cell = &row[col_idx];
+            if cell.value.is_empty() && !cell.quoted {
+                continue;
+            }
+            let path = format!("rows[{target_row}].{}", col_hdr.value);
+            match resolve_body_path(&doc.body, &path, &path, &row_variants)? {
+                ResolvedBodyLeaf::ReadOnlyMetadata => {}
+                ResolvedBodyLeaf::Field(leaf) => {
+                    let value = parse_csv_cell_for_leaf(&cell.value, leaf, &path)?;
+                    edits.push(FieldEdit { path, value });
+                }
+            }
         }
     }
     Ok(edits)
@@ -2709,5 +2885,88 @@ mod csv_tests {
             object_csv_to_edits_for_schema(ambiguous_csv, &schema),
             Err(SchemaError::Csv(_))
         ));
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn csv_to_edits_for_schema_preserves_types_empty_strings_and_underscore_fields() {
+        use crate::{decode, patch, NoopHooks, TextEncoding};
+        use formatkit_core::Endian;
+
+        let schema = SchemaDoc::new(
+            "demo.records",
+            Endian::Little,
+            BodySpec::RecordTable {
+                header_bytes: 0,
+                trailer_bytes: 0,
+                stride: 8,
+                count: crate::CountSpec::Fixed { count: 2 },
+                terminator: None,
+                fields: vec![
+                    FieldSpec::new("id", 0, FieldType::U16),
+                    FieldSpec::new("_flags", 2, FieldType::U8),
+                    FieldSpec::new(
+                        "code",
+                        3,
+                        FieldType::FixedString {
+                            len: 5,
+                            encoding: TextEncoding::Ascii,
+                            pad: 0,
+                            trim: true,
+                            on_error: Default::default(),
+                        },
+                    ),
+                ],
+                discriminator: None,
+            },
+        );
+        // Row 0: id=42, _flags=7, code="00123"
+        // Row 1: id=99, _flags=3, code="" (empty string)
+        let raw = [
+            42, 0, 7, b'0', b'0', b'1', b'2', b'3', // row 0
+            99, 0, 3, 0, 0, 0, 0, 0, // row 1
+        ];
+        let doc = decode(&schema, &raw, &NoopHooks).unwrap();
+        let csv = records_to_csv(&doc).unwrap();
+        // Empty string in row 1 is emitted as `""` (quoted empty) to distinguish from absent/unchanged.
+        assert!(csv.contains("1,3,\"\",99\n"), "csv was:\n{csv}");
+
+        let edits = csv_to_edits_for_schema(&csv, &schema).unwrap();
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "rows[0].code" && e.value == Value::String("00123".into())));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "rows[0].id" && e.value == Value::UInt(42)));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "rows[0]._flags" && e.value == Value::UInt(7)));
+        assert!(edits
+            .iter()
+            .any(|e| e.path == "rows[1].code" && e.value == Value::String(String::new())));
+
+        let patched = patch(&schema, &raw, &edits, &NoopHooks).unwrap();
+        assert_eq!(patched, raw);
+
+        // Clearing row 0's `code` with `""` while leaving `_flags` unquoted-empty (unchanged) works.
+        let clear_csv = "row_index,_flags,code,id\n0,,\"\",42\n";
+        let clear_edits = csv_to_edits_for_schema(clear_csv, &schema).unwrap();
+        assert_eq!(clear_edits.len(), 2);
+        let cleared = patch(&schema, &raw, &clear_edits, &NoopHooks).unwrap();
+        assert_eq!(&cleared[0..8], &[42, 0, 7, 0, 0, 0, 0, 0]);
+
+        // Reject reserved `row_index` column collision on export.
+        let mut bad_row = BTreeMap::new();
+        bad_row.insert("row_index".into(), Value::UInt(1));
+        let mut root = BTreeMap::new();
+        root.insert("rows".into(), Value::Array(vec![Value::Object(bad_row)]));
+        let bad_doc = DecodedDoc {
+            schema_id: "bad".into(),
+            value: Value::Object(root),
+            claimed_ranges: Vec::new(),
+            unclaimed_gaps: Vec::new(),
+            checksum_results: Vec::new(),
+        };
+        assert!(matches!(records_to_csv(&bad_doc), Err(SchemaError::Csv(_))));
     }
 }

@@ -172,20 +172,24 @@ fn finalize_sparse_run(
     options: &SparsePointerTableOptions,
     tables: &mut Vec<PointerTable>,
 ) {
-    // Strip any trailing null entries so runs always begin and end on real pointers.
-    while run_entries.last() == Some(&0) {
-        run_entries.pop();
+    if options.allow_sparse_nulls {
+        // Strip any trailing null entries so runs always begin and end on real pointers.
+        while run_entries.last() == Some(&0) {
+            run_entries.pop();
+        }
     }
     if run_entries.len() < options.min_entries {
         return;
     }
-    let null_count = run_entries.iter().filter(|&&v| v == 0).count();
-    if null_count == run_entries.len() {
-        return;
-    }
-    let pct_limit = usize::from(options.max_null_percent.min(100));
-    if (null_count as u128) * 100 > (run_entries.len() as u128) * (pct_limit as u128) {
-        return;
+    if options.allow_sparse_nulls {
+        let null_count = run_entries.iter().filter(|&&v| v == 0).count();
+        if null_count == run_entries.len() {
+            return;
+        }
+        let pct_limit = usize::from(options.max_null_percent.min(100));
+        if (null_count as u128) * 100 > (run_entries.len() as u128) * (pct_limit as u128) {
+            return;
+        }
     }
     tables.push(PointerTable {
         offset: start,
@@ -259,7 +263,9 @@ pub fn scan_u32_pointer_tables_with_options(
             Endian::Big => u32::from_be_bytes(chunk),
         };
         let ptr_u64 = u64::from(ptr);
-        let is_valid_ptr = ptr_u64 >= base_u64
+        let is_null = options.allow_sparse_nulls && ptr == 0;
+        let is_valid_ptr = !is_null
+            && ptr_u64 >= base_u64
             && ptr_u64 < end_u64
             && (align_u64 == 1 || ptr_u64.is_multiple_of(align_u64));
 
@@ -269,8 +275,7 @@ pub fn scan_u32_pointer_tables_with_options(
             }
             run_entries.push(ptr);
             consecutive_nulls = 0;
-        } else if options.allow_sparse_nulls
-            && ptr == 0
+        } else if is_null
             && run_start.is_some()
             && consecutive_nulls < options.max_consecutive_nulls
         {
@@ -344,5 +349,36 @@ mod tests {
         // Alignment 8 rejects base + 4 and base + 12.
         let align8 = opts.with_alignment(8);
         assert!(scan_u32_pointer_tables_with_options(&img, Endian::Little, &align8).is_empty());
+    }
+
+    #[test]
+    fn sparse_pointer_table_zero_base_classifies_nulls_consistently() {
+        let mut img = vec![0xFFu8; 40];
+        // [4, 0, 0, 12, 16] with base_addr = 0.
+        for (i, w) in [4u32, 0, 0, 12, 16].iter().enumerate() {
+            img[4 + i * 4..8 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // With allow_sparse_nulls and max_consecutive_nulls = 1, two zeros MUST break the run.
+        let opts = SparsePointerTableOptions::new(0, 3)
+            .with_allow_sparse_nulls(true)
+            .with_max_consecutive_nulls(1)
+            .with_max_null_percent(50)
+            .with_alignment(4);
+        assert!(scan_u32_pointer_tables_with_options(&img, Endian::Little, &opts).is_empty());
+
+        // With max_consecutive_nulls = 2, the 5-entry run is accepted.
+        let opts2 = opts.with_max_consecutive_nulls(2);
+        let found = scan_u32_pointer_tables_with_options(&img, Endian::Little, &opts2);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].entries, vec![4, 0, 0, 12, 16]);
+
+        // With allow_sparse_nulls = false and base_addr = 0, 0 is a valid address (not stripped).
+        let opts_valid_zero = SparsePointerTableOptions::new(0, 5)
+            .with_allow_sparse_nulls(false)
+            .with_alignment(4);
+        let found_zero =
+            scan_u32_pointer_tables_with_options(&img, Endian::Little, &opts_valid_zero);
+        assert_eq!(found_zero.len(), 1);
+        assert_eq!(found_zero[0].entries, vec![4, 0, 0, 12, 16]);
     }
 }

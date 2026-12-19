@@ -1,38 +1,60 @@
 # Formatkit
 
-Platform-neutral Rust foundations for reading, writing and inspecting binary data.
+**Stop rebuilding checked binary I/O, bounded codecs, pixel/audio transforms, and schema engines for every format.**
 
-Building binary format parsers, editors, and converters usually means
-reimplementing checked I/O, bounded allocation, codecs, pixel/audio transforms,
-and golden corpus tests for every format. Formatkit provides those reusable,
-`no_std`-capable building blocks while format owners retain their grammars,
-validation policies, diagnostics, and read/write capabilities.
+Writing binary parsers, editors, and converters repeatedly requires validating offsets, rejecting truncated input, capping decompression output, preserving existing byte layouts, and verifying edits against golden fixtures. Reimplementing those mechanisms per format produces duplicated code and inconsistent error handling.
 
-The libraries require Rust 1.94.1 or newer. By default they use the Rust standard
-library; every crate except the corpus pair also builds `no_std` + `alloc` (see
-[`no_std`](#no_std)).
-No platform catalog, game assets or implicit corpus location is included.
+Formatkit provides reusable, pure-Rust libraries for checked binary I/O, resource budgets, layout-aware editing, compression, image and audio processing, declarative schemas, and regression testing. You keep full control over your format's structure, validation rules, diagnostics, and supported operations.
+
+Requires **Rust 1.94.1** or newer. Most crates support `no_std` with `alloc` (see [`no_std`](#no_std)).
+
+## Quick Start
 
 ```sh
 cargo add formatkit
-# Or enable optional crates/features as needed:
+# Enable optional crates/features as needed:
 cargo add formatkit --features archive,codec,image,dds,deflate
 ```
 
 ```rust
-use formatkit::core::{Reader, Result};
+use formatkit::core::{Error, Reader, Result};
 
-fn read_tag(bytes: &[u8]) -> Result<u32> {
-    Reader::new(bytes).u32_le()
+fn read_framed_payload(bytes: &[u8]) -> Result<([u8; 4], &[u8])> {
+    let mut reader = Reader::new(bytes);
+    let tag = reader.array::<4>()?;
+    let len = usize::try_from(reader.u32_le()?).map_err(|_| Error::Truncated {
+        offset: reader.pos(),
+        needed: usize::MAX,
+        available: reader.remaining(),
+    })?;
+    let payload = reader.bytes(len)?;
+    Ok((tag, payload))
 }
 ```
 
-The umbrella package enables `core`, `layout`, `catalog` and `runtime` with `default = ["std"]`
-(no optional crates enabled by default). Additional crates and codec/text options
-are opt-in via the `shift-jis`, `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `lzma`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json` and `corpus` features. Individual
-packages can also be consumed directly without the umbrella.
+## Umbrella vs. Standalone Crates
 
-## Quick Navigation
+`formatkit` enables `core`, `layout`, `catalog`, and `runtime` with `default = ["std"]` and no optional crates enabled by default. Enable additional crates by task, or depend on individual workspace packages directly:
+
+| Task | Umbrella features | Standalone crate(s) |
+| --- | --- | --- |
+| Checked I/O, checksums, budgets, Shift-JIS | *(included)*, `shift-jis` | `formatkit-core` |
+| Layouts, IFF/RIFF trees, text/charmaps, offset rewrites | *(included)* | `formatkit-layout` |
+| Format identities, capability manifests, runtime dispatch | *(included)* | `formatkit-catalog`, `formatkit-runtime` |
+| Mounted archive browsing and extraction | `archive` | `formatkit-archive` |
+| Packed pixels, palettes, tilemaps, glyphs, DXT | `pixel` | `formatkit-pixel` |
+| Bounded LZ/RLE/Huffman/RefPack/RNC2/DEFLATE/LZMA codecs | `codec`, `deflate`, `lzma` | `formatkit-codec` |
+| Bounded PNG, GIF (and raw GIF-LZW), PCX, TGA, PPM, DDS | `image`, `dds`, `deflate` | `formatkit-image` |
+| Bounded WAV, IMA/MS ADPCM, MIDI (SMF), SoundFont 2 | `audio` | `formatkit-audio` |
+| glTF 2.0 / GLB building, reading, and 3D transforms | `gltf`, `gltf-png` | `formatkit-gltf` |
+| IPS, BPS, UPS binary patching and range diffing | `patch` | `formatkit-patch` |
+| Declarative binary schema decode, verify, patch, JSON/CSV | `schema`, `schema-serde`, `schema-json`, `schema-csv` | `formatkit-schema` |
+| Declarative asset-map IR and structural validator | `asset-map`, `asset-map-serde`, `asset-map-json` | `formatkit-asset-map` |
+| External corpus discovery and golden-digest test harness | `corpus` | `formatkit-corpus`, `formatkit-corpus-test` |
+
+> **Default feature differences:** Standalone crates can enable defaults that are opt-in through the umbrella. In particular, `shift-jis` (in `formatkit-core`) and `lzma` (in `formatkit-codec`) are default-enabled when consumed directly, but opt-in on `formatkit`. In the umbrella, `deflate` uses weak dependency forwarding and only activates DEFLATE support when `codec` or `image` is also enabled.
+
+## Documentation & Guides
 
 - [CAPABILITIES.md](CAPABILITIES.md) — Complete crate-by-crate mechanism inventory and decision guide
 - [docs/NEW-KIT-ONBOARDING.md](docs/NEW-KIT-ONBOARDING.md) — Guide for building a new format kit on Formatkit
@@ -43,55 +65,28 @@ packages can also be consumed directly without the umbrella.
 
 | Package | Responsibility |
 | --- | --- |
-| `formatkit` | Umbrella re-export crate (`default = ["std"]`; optional `shift-jis`, `archive`, `pixel`, `codec`, `image`, `audio`, `dds`, `deflate`, `lzma`, `patch`, `gltf`, `gltf-png`, `schema`, `schema-serde`, `schema-json`, `schema-csv`, `asset-map`, `asset-map-serde`, `asset-map-json`, `corpus` features) |
-| `formatkit-core` | Checked bytes/bits, sources, budgets, errors, images, PCM audio buffers, `checksum` (CRC-8/16/32, Adler-32, Fletcher, weighted sums, Jenkins lookup2, LFSR), `bcd`, `math` (including `shannon_entropy`), `topology`, `pointer_table` (contiguous & sparse-null), `padding`, and optional Shift-JIS text |
-| `formatkit-layout` | Configured fields, records, declarative `spec` (`IntFieldSpec`, `OffsetBase`, `PackPolicy`), `tables`, `chunks`, `marker_scan`, `iff` (flat & recursive `FORM`/`LIST`/`CAT `/`PROP`/`RIFF` trees), `charmap`, `string_bank` (`StringPool`, `split_terminated_records`/`splice_terminated_records`), `wrap` (`wrap_text_to_width`), ranges, resident edits, symmetric `pack_*` writers, and `offset_graph` exact rewrites |
-| `formatkit-catalog` | Open typed identities, detection catalogs, `capabilities_manifest` (`formatkit.capabilities.v1` JSON/Markdown), and executable operation contracts |
-| `formatkit-runtime` | Explicit owner-module composition (`Strict`/`Legacy`), resident writers and operation dispatch |
-| `formatkit-archive` | Mounted browsing, extraction to caller sinks, injected traversal and `paired_stored_mount` |
-| `formatkit-pixel` | Generic packed pixels, `palette`, `planar`, `glyph` (including `render_glyph_grid_rgba`), `morton`, `atlas` (including `rotate_rgba`), `tilemap` (including `analyze_tile_usage` and Tiled `.tmx`/`.tsx` helpers), channel masks and `dxt` (S3TC) |
-| `formatkit-codec` | Bounded compression (`okumura`, `flag_lzss` with `LzToken`/`visit_flag_lzss`, `lh5`, `refpack` decode & encode, `counted_lsb`, `lz`, `sliding_window` with `LazyMatchConfig`, `deflate`/`inflate`/`gzip`/`lzma`, `rnc` raw/framed decode & encode), tagged-header LZ77 (`visit_tagged_lz77`)/Huffman/RLE/delta streams, `bit_unpack`, `delta`, `huffman`, and `rle` |
-| `formatkit-image` | Bounded image container codecs: `png` (stored or compressed), `gif` (including raw `decode_gif_lzw_raw`), `pcx`, `tga`, `ppm` (`P6` RGB8 writer), and optional `dds` |
-| `formatkit-audio` | Bounded audio and music codecs: `wav` (RIFF/WAVE with `fact` and `smpl` loops), `ima_adpcm`, `ms_adpcm`, `smf` (MIDI reader/writer), and `sf2` (SoundFont 2 writer/validator) |
-| `formatkit-gltf` | Dependency-free glTF 2.0 (`.glb` and split `.gltf` + `.bin`) builder, strict GLB reader/writer, and 3D transform helpers |
-| `formatkit-patch` | `diff` (`changed_ranges`), `ips`, `bps` (including `BpsApplyOptions`/`BpsDiffSpan`/`BpsSpliceOptions`), `ups` (including `UpsApplyOptions`), and `vli` parsing, serialization, creation and policy-controlled application |
-| `formatkit-schema` | Declarative binary schema IR (`formatkit.schema/1`, extended `FieldCondition`), `slot_validity` (`SlotValiditySpec`, `CopyGroupPolicy`), decode, verify, patch, `diff_edits`, and CSV/JSON interchange |
+| `formatkit` | Umbrella facade re-exporting core foundations and opt-in crates |
+| `formatkit-core` | Checked byte/bit I/O, random-access sources, work budgets, checksums, math, pointer tables, and optional Shift-JIS text |
+| `formatkit-layout` | Configured fields, declarative layouts, tables, IFF/RIFF trees, charmaps, text wrapping, string pools, resident edits, and offset-graph rewrites |
+| `formatkit-catalog` | Open typed format identities, detection catalogs, capability manifests, and executable operation contracts |
+| `formatkit-runtime` | Explicit owner-module composition (`Strict`/`Legacy`), resident writers, and operation dispatch |
+| `formatkit-archive` | Mounted archive browsing, caller-sink extraction, injected traversal, and paired-storage mounts |
+| `formatkit-pixel` | Packed pixels, palettes, planar tiles, glyph grids, Morton ordering, atlases, tilemaps (including Tiled `.tmx`/`.tsx`), and DXT/S3TC |
+| `formatkit-codec` | Bounded LZSS/LZ77, RefPack, LH5, RNC2, LZO1X, BPE, DEFLATE/inflate/gzip, LZMA, Huffman, RLE, delta, and bit-unpack codecs |
+| `formatkit-image` | Bounded PNG, GIF (including raw GIF-LZW with reusable scratch), PCX, TGA, PPM (`P6`), and optional DDS image codecs |
+| `formatkit-audio` | Bounded WAV, IMA ADPCM, Microsoft ADPCM, Standard MIDI (SMF), and SoundFont 2 (SF2) codecs |
+| `formatkit-gltf` | glTF 2.0 and GLB builder, strict GLB reader/writer, and 3D transform helpers in pure Rust (`formatkit-core`, optional PNG via `formatkit-image`, optional `libm`) |
+| `formatkit-patch` | Binary diffing and IPS, BPS, UPS, and VLI patch creation, serialization, and policy-controlled application |
+| `formatkit-schema` | Declarative binary schema IR (`formatkit.schema/1`), slot validity, decode, verify, patch, diffing, and schema-typed JSON/CSV interchange |
 | `formatkit-asset-map` | Canonical `formatkit.asset-map.v1` declarative asset-map schema, structural validator, and optional JSON serialization |
-| `formatkit-corpus` | Explicit-root discovery without a built-in sample set |
-| `formatkit-corpus-test` | JSON specs, golden digests, codec pairs and sealed packages |
+| `formatkit-corpus` | Explicit-root external corpus discovery without any built-in sample set |
+| `formatkit-corpus-test` | JSON test specs, golden digests, codec round-trip pairs, and sealed test packages |
 
-There are no platform dependency cycles: layout, pixel, patch, audio and catalog depend on
-core; codec depends on core; image depends on core, codec, and optionally on pixel (via `dds`);
-archive and runtime depend on catalog and core. `formatkit-core` also gates its
-Shift-JIS/CP932 conversion tables behind a default-enabled `shift-jis` feature.
-Corpus discovery has no dependencies, and the golden-test harness is opt-in.
+See [CAPABILITIES.md](CAPABILITIES.md) for exact module paths, symbols, and selection guidance.
 
 ## `no_std`
 
-Every library crate except `formatkit-corpus` and `formatkit-corpus-test` has a
-default `std` feature. With `default-features = false` it is `no_std` + `alloc`
-and builds for bare-metal targets such as `thumbv7em-none-eabi`. Enabling `std`
-adds API and never changes the behaviour of the rest. What needs `std`:
-
-- `formatkit-core`: `FileRangeSource`, `MaterializationPolicy::NewFile` /
-  `MaterializedContent::File`, `copy_source_range` / `SourceCopyError`,
-  `Pcm::write_wav`, `WorkBudget::read_external_exact_into` and the
-  `RangeSourceTestDouble` test helpers. Without `std`, Shift-JIS encoding scans
-  the decode tables instead of caching a reverse table (same results), and
-  `math::{fixed_turn_sin_cos, normalize_quaternion, Matrix::from_trs}` need the
-  `libm` feature.
-- `formatkit-catalog`: `DetectionContext::with_path`. `HostPath` is
-  `std::path::Path` with `std` and an uninhabited stand-in without it, so path
-  fields keep their shape but can only be `None`.
-- `formatkit-runtime`: `ResidentWriteOutput::write_to` and `ResidentWriteError`.
-- `formatkit-archive`: `extract`.
-- `formatkit-codec`: `lzma_alone_decompress_with_limit`, behind the default `lzma`
-  feature (it uses `lzma-rs`, which needs `std`).
-- `formatkit-gltf`: `transform` needs `std` or the `libm` feature.
-
-Hash maps and sets are `std`'s with `std` and `alloc`'s B-tree collections without
-it; no result depends on their iteration order. Forward `std` to the formatkit
-crates you depend on:
+Every library crate except `formatkit-corpus` and `formatkit-corpus-test` builds `no_std` + `alloc` with `default-features = false` (verified on `thumbv7em-none-eabi`). Enabling `std` adds host I/O and caching APIs without changing core behavior:
 
 ```toml
 [features]
@@ -103,12 +98,17 @@ formatkit-core = { version = "0.2", default-features = false, features = ["shift
 formatkit-layout = { version = "0.2", default-features = false }
 ```
 
-`tools/check-no-std.sh` builds each crate, with every combination of its other
-features, for `thumbv7em-none-eabi`.
+Key `std` / `libm` notes:
+- `formatkit-core`: host file sources, `Pcm::write_wav`, and external-read budget helpers need `std`; trigonometric/quaternion helpers in `math` need `std` or `libm`.
+- `formatkit-codec`: `lzma` uses `lzma-rs` and requires `std`.
+- `formatkit-gltf`: `transform` requires `std` or `libm`.
+- `formatkit-archive::extract`, `formatkit-catalog::DetectionContext::with_path`, and `formatkit-runtime::ResidentWriteOutput::write_to` require `std`.
+
+`tools/check-no-std.sh` checks each supported library against a matrix of `no_std` feature combinations on `thumbv7em-none-eabi`.
 
 ## Verification
 
-Ordinary tests use synthetic data and temporary files:
+Ordinary tests use neutral synthetic fixtures and temporary files:
 
 ```sh
 cargo test --workspace --all-features --locked
@@ -116,17 +116,8 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 tools/check-no-std.sh
 ```
 
-Real corpus data remains external. Configure `FORMATKIT_CORPUS_DIR` explicitly
-and use `tools/run-corpus-safe.sh` from this repository, run from your consumer
-workspace. The Linux runner uses `flock`, `setsid`, `timeout`, `nice` and `ionice`
-to serialize and contain the job, setting `FORMATKIT_CORPUS_RUNNER_LOCKED=1`.
-Other hosts must provide an equivalent bounded, serialized runner; setting the
-marker alone does not provide those operational guarantees.
-Set `FORMATKIT_CORPUS_REQUIRED=1` to reject missing or empty selections.
-`FORMATKIT_CORPUS_WRITE=1` is an explicit enrollment/regeneration operation;
-never enable it against a frozen corpus. Expectations live in JSON specs,
-not hard-coded sample counts in Rust tests.
+External test corpora are never bundled in this repository. When running real-corpus checks from a consumer workspace, configure `FORMATKIT_CORPUS_DIR` explicitly, run through `tools/run-corpus-safe.sh` with `FORMATKIT_CORPUS_REQUIRED=1`, and never enable `FORMATKIT_CORPUS_WRITE=1` against a frozen corpus. See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor gates and workflow details.
 
 ## License
 
-MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE and NOTICE.
+MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE), and [NOTICE](NOTICE).

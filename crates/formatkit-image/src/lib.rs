@@ -38,8 +38,9 @@ pub use dds::{
 pub mod gif;
 #[cfg(feature = "gif")]
 pub use gif::{
-    decode_gif, decode_gif_first_frame_rgba, decode_gif_lzw_raw, encode_gif, GifDisposal,
-    GifEncodeFrame, GifFrame, GifImage, GifLzwConfig, GifVersion,
+    decode_gif, decode_gif_first_frame_rgba, decode_gif_lzw_raw, decode_gif_lzw_raw_into,
+    encode_gif, GifDisposal, GifEncodeFrame, GifFrame, GifImage, GifLzwConfig, GifLzwScratch,
+    GifVersion,
 };
 
 /// PCX image decoding and indexed/RGBA encoding.

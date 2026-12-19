@@ -965,7 +965,13 @@ pub fn encode_flag_lzss(
 
     let group_bits = config.flag.flag_width.bits();
     let literal_bit = matches!(config.flag.polarity, FlagPolarity::LiteralIsOne);
-    let mut matcher = HashMatcher::with_mode(config.max_dist, config.index_mode);
+    let effective_mode = if config.min_len == 2 && config.index_mode == HashIndexMode::Byte3 {
+        HashIndexMode::Byte2
+    } else {
+        config.index_mode
+    };
+    let window = config.max_dist.min(src.len());
+    let mut matcher = HashMatcher::with_mode(window, effective_mode);
     let mut out = Vec::with_capacity(src.len());
     let mut group_buf = Vec::with_capacity(64);
     let mut flag_word = 0u32;

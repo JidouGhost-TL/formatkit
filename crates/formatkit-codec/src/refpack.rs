@@ -309,27 +309,48 @@ fn flush_refpack_literals_to_tail(
     }
 }
 
-/// Encode `input` as a standard raw RefPack (QFS / LZ77) command stream
-/// decodable by [`decode_refpack`].
+/// Reusable matcher scratch state for [`encode_refpack_into`].
 ///
-/// Emits the 5 standard command classes (short/medium/long back-references,
-/// 4-byte-multiple literal runs up to 112 bytes, and the `0xFC..=0xFF` stop
-/// command with `0..=3` trailing literals) without any container header.
+/// Reusing a single [`RefpackEncoderScratch`] across repeated RefPack encodes
+/// avoids reallocating the sliding-window hash tables on every call. The
+/// internal matcher scales lazily to the largest input seen (capped at the
+/// 131,072-byte RefPack long-distance window).
+#[derive(Debug, Clone, Default)]
+pub struct RefpackEncoderScratch {
+    matcher: Option<HashMatcher>,
+}
+
+impl RefpackEncoderScratch {
+    /// Create an empty [`RefpackEncoderScratch`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { matcher: None }
+    }
+
+    fn matcher_for(&mut self, input_len: usize) -> &mut HashMatcher {
+        let needed = input_len.clamp(1, REFPACK_LONG_MAX_DIST);
+        let needs_grow = self.matcher.as_ref().is_none_or(|m| m.max_dist() < needed);
+        if needs_grow {
+            self.matcher = Some(HashMatcher::new(needed));
+        } else if let Some(m) = self.matcher.as_mut() {
+            m.reset();
+        }
+        self.matcher.as_mut().expect("matcher initialized")
+    }
+}
+
+/// Encode `input` as a standard raw RefPack (QFS / LZ77) command stream,
+/// appending the compressed bytes to `out` and reusing `scratch`.
 ///
-/// # Examples
-///
-/// ```
-/// use formatkit_codec::{RefpackConfig, decode_refpack, encode_refpack};
-///
-/// let input = b"ABCDABCDABCDABCDxyz";
-/// let encoded = encode_refpack(input).unwrap();
-/// let decoded = decode_refpack(&encoded, input.len(), &RefpackConfig::default()).unwrap();
-/// assert_eq!(decoded.bytes, input);
-/// assert_eq!(decoded.consumed, encoded.len());
-/// ```
-pub fn encode_refpack(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() + input.len() / 16 + 4);
-    let mut matcher = HashMatcher::new(REFPACK_LONG_MAX_DIST);
+/// Returns the number of compressed bytes appended to `out`.
+pub fn encode_refpack_into(
+    input: &[u8],
+    scratch: &mut RefpackEncoderScratch,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let start_len = out.len();
+    out.reserve(input.len() + input.len() / 16 + 4);
+    let matcher = scratch.matcher_for(input.len());
     let mut lit_start = 0usize;
     let mut pos = 0usize;
 
@@ -347,7 +368,7 @@ pub fn encode_refpack(input: &[u8]) -> Result<Vec<u8>> {
             },
         );
         if let Some((dist, len)) = found {
-            flush_refpack_literals_to_tail(input, &mut lit_start, pos, &mut out);
+            flush_refpack_literals_to_tail(input, &mut lit_start, pos, out);
             let lit_len = pos - lit_start;
             let d = dist - 1;
             if dist <= REFPACK_SHORT_MAX_DIST && len <= REFPACK_SHORT_MAX_LEN {
@@ -387,10 +408,38 @@ pub fn encode_refpack(input: &[u8]) -> Result<Vec<u8>> {
         }
     }
 
-    flush_refpack_literals_to_tail(input, &mut lit_start, input.len(), &mut out);
+    flush_refpack_literals_to_tail(input, &mut lit_start, input.len(), out);
     let rem = input.len() - lit_start;
     out.push(0xFC | (rem as u8));
     out.extend_from_slice(&input[lit_start..]);
+    Ok(out.len() - start_len)
+}
+
+/// Encode `input` as a standard raw RefPack (QFS / LZ77) command stream
+/// decodable by [`decode_refpack`].
+///
+/// Emits the 5 standard command classes (short/medium/long back-references,
+/// 4-byte-multiple literal runs up to 112 bytes, and the `0xFC..=0xFF` stop
+/// command with `0..=3` trailing literals) without any container header.
+///
+/// For batch encoding, prefer [`encode_refpack_into`] with a reusable
+/// [`RefpackEncoderScratch`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_codec::{RefpackConfig, decode_refpack, encode_refpack};
+///
+/// let input = b"ABCDABCDABCDABCDxyz";
+/// let encoded = encode_refpack(input).unwrap();
+/// let decoded = decode_refpack(&encoded, input.len(), &RefpackConfig::default()).unwrap();
+/// assert_eq!(decoded.bytes, input);
+/// assert_eq!(decoded.consumed, encoded.len());
+/// ```
+pub fn encode_refpack(input: &[u8]) -> Result<Vec<u8>> {
+    let mut scratch = RefpackEncoderScratch::new();
+    let mut out = Vec::new();
+    encode_refpack_into(input, &mut scratch, &mut out)?;
     Ok(out)
 }
 
@@ -584,5 +633,18 @@ mod tests {
             decode_refpack(&enc_mixed, mixed.len(), &RefpackConfig::new(65536)).unwrap();
         assert_eq!(dec_mixed.bytes, mixed);
         assert_eq!(dec_mixed.consumed, enc_mixed.len());
+
+        // 5. Reusable scratch produces identical bytes across small, large, and small inputs.
+        let mut scratch = RefpackEncoderScratch::new();
+        let mut buf = Vec::new();
+        let n1 = encode_refpack_into(b"small small small!", &mut scratch, &mut buf).unwrap();
+        assert_eq!(buf, encode_refpack(b"small small small!").unwrap());
+        assert_eq!(n1, buf.len());
+        buf.clear();
+        encode_refpack_into(&mixed, &mut scratch, &mut buf).unwrap();
+        assert_eq!(buf, enc_mixed);
+        buf.clear();
+        encode_refpack_into(&literals, &mut scratch, &mut buf).unwrap();
+        assert_eq!(buf, enc_lit);
     }
 }

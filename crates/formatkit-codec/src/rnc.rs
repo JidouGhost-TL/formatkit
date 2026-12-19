@@ -352,21 +352,13 @@ fn flush_rnc2_literals(writer: &mut MsbInterleavedBitWriter, literals: &[u8]) {
     }
 }
 
-/// Encode `input` as a headerless raw RNC method-2 bitstream decodable by
-/// [`rnc2_decompress_raw_with_limit`].
-///
-/// For empty input, returns an empty `Vec`. For non-empty input, emits a
-/// single unkeyed chunk terminated by the standard method-2 chunk terminator.
-pub fn encode_rnc2_raw(input: &[u8]) -> Result<Vec<u8>> {
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut writer = MsbInterleavedBitWriter::with_capacity(input.len() + 16);
+fn encode_rnc2_raw_into_writer(input: &[u8], writer: &mut MsbInterleavedBitWriter) {
     // Stream header bits: locked = 0, keyed = 0.
     writer.write_bit(false);
     writer.write_bit(false);
 
-    let mut matcher = HashMatcher::with_mode(RNC2_MAX_DISTANCE, HashIndexMode::Byte2);
+    let window = RNC2_MAX_DISTANCE.min(input.len());
+    let mut matcher = HashMatcher::with_mode(window, HashIndexMode::Byte2);
     let mut pos = 0usize;
     let mut lit_start = 0usize;
 
@@ -381,41 +373,41 @@ pub fn encode_rnc2_raw(input: &[u8]) -> Result<Vec<u8>> {
         );
         if let Some((dist, len)) = found {
             if pos > lit_start {
-                flush_rnc2_literals(&mut writer, &input[lit_start..pos]);
+                flush_rnc2_literals(writer, &input[lit_start..pos]);
             }
             match len {
                 2 => {
-                    write_rnc2_bits(&mut writer, &[true, true, false]);
+                    write_rnc2_bits(writer, &[true, true, false]);
                     writer.write_byte((dist - 1) as u8);
                 }
                 3 => {
-                    write_rnc2_bits(&mut writer, &[true, true, true, false]);
-                    write_rnc2_offset(&mut writer, dist);
+                    write_rnc2_bits(writer, &[true, true, true, false]);
+                    write_rnc2_offset(writer, dist);
                 }
                 4 => {
-                    write_rnc2_bits(&mut writer, &[true, false, false, false]);
-                    write_rnc2_offset(&mut writer, dist);
+                    write_rnc2_bits(writer, &[true, false, false, false]);
+                    write_rnc2_offset(writer, dist);
                 }
                 5 => {
-                    write_rnc2_bits(&mut writer, &[true, false, true, false]);
-                    write_rnc2_offset(&mut writer, dist);
+                    write_rnc2_bits(writer, &[true, false, true, false]);
+                    write_rnc2_offset(writer, dist);
                 }
                 6 => {
-                    write_rnc2_bits(&mut writer, &[true, false, false, true, false]);
-                    write_rnc2_offset(&mut writer, dist);
+                    write_rnc2_bits(writer, &[true, false, false, true, false]);
+                    write_rnc2_offset(writer, dist);
                 }
                 7 => {
-                    write_rnc2_bits(&mut writer, &[true, false, false, true, true]);
-                    write_rnc2_offset(&mut writer, dist);
+                    write_rnc2_bits(writer, &[true, false, false, true, true]);
+                    write_rnc2_offset(writer, dist);
                 }
                 8 => {
-                    write_rnc2_bits(&mut writer, &[true, false, true, true, false]);
-                    write_rnc2_offset(&mut writer, dist);
+                    write_rnc2_bits(writer, &[true, false, true, true, false]);
+                    write_rnc2_offset(writer, dist);
                 }
                 9..=263 => {
-                    write_rnc2_bits(&mut writer, &[true, true, true, true]);
+                    write_rnc2_bits(writer, &[true, true, true, true]);
                     writer.write_byte((len - 8) as u8);
-                    write_rnc2_offset(&mut writer, dist);
+                    write_rnc2_offset(writer, dist);
                 }
                 _ => unreachable!(),
             }
@@ -427,14 +419,26 @@ pub fn encode_rnc2_raw(input: &[u8]) -> Result<Vec<u8>> {
     }
 
     if pos > lit_start {
-        flush_rnc2_literals(&mut writer, &input[lit_start..pos]);
+        flush_rnc2_literals(writer, &input[lit_start..pos]);
     }
 
     // End-of-chunk terminator (1, 1, 1, 1, byte 0x00) + continuation bit 0.
-    write_rnc2_bits(&mut writer, &[true, true, true, true]);
+    write_rnc2_bits(writer, &[true, true, true, true]);
     writer.write_byte(0x00);
     writer.write_bit(false);
+}
 
+/// Encode `input` as a headerless raw RNC method-2 bitstream decodable by
+/// [`rnc2_decompress_raw_with_limit`].
+///
+/// For empty input, returns an empty `Vec`. For non-empty input, emits a
+/// single unkeyed chunk terminated by the standard method-2 chunk terminator.
+pub fn encode_rnc2_raw(input: &[u8]) -> Result<Vec<u8>> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut writer = MsbInterleavedBitWriter::with_capacity(input.len() + 16);
+    encode_rnc2_raw_into_writer(input, &mut writer);
     Ok(writer.into_bytes())
 }
 
@@ -461,24 +465,29 @@ pub fn encode_rnc2(input: &[u8]) -> Result<Vec<u8>> {
             value: input.len() as u64,
         });
     }
-    let payload = encode_rnc2_raw(input)?;
-    let packed_size = u32::try_from(payload.len()).map_err(|_| Error::InvalidField {
+    // Reserve the 18-byte envelope prefix in the same buffer before any control
+    // bits are written, then backfill the header in place after encoding.
+    let mut writer = MsbInterleavedBitWriter::with_capacity(HEADER_LEN + input.len() + 16);
+    writer.write_bytes(&[0u8; HEADER_LEN]);
+    encode_rnc2_raw_into_writer(input, &mut writer);
+    let mut out = writer.into_bytes();
+
+    let payload_len = out.len() - HEADER_LEN;
+    let packed_size = u32::try_from(payload_len).map_err(|_| Error::InvalidField {
         what: "RNC2 packed length",
-        value: payload.len() as u64,
+        value: payload_len as u64,
     })?;
     let unpacked_size = input.len() as u32;
     let unpacked_crc = rnc_crc16(input);
-    let packed_crc = rnc_crc16(&payload);
+    let packed_crc = rnc_crc16(&out[HEADER_LEN..]);
 
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
-    out.extend_from_slice(b"RNC\x02");
-    out.extend_from_slice(&unpacked_size.to_be_bytes());
-    out.extend_from_slice(&packed_size.to_be_bytes());
-    out.extend_from_slice(&unpacked_crc.to_be_bytes());
-    out.extend_from_slice(&packed_crc.to_be_bytes());
-    out.push(0); // leeway
-    out.push(1); // chunks
-    out.extend_from_slice(&payload);
+    out[0..4].copy_from_slice(b"RNC\x02");
+    out[4..8].copy_from_slice(&unpacked_size.to_be_bytes());
+    out[8..12].copy_from_slice(&packed_size.to_be_bytes());
+    out[12..14].copy_from_slice(&unpacked_crc.to_be_bytes());
+    out[14..16].copy_from_slice(&packed_crc.to_be_bytes());
+    out[16] = 0; // leeway
+    out[17] = 1; // chunks
     Ok(out)
 }
 

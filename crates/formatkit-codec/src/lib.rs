@@ -131,7 +131,8 @@ pub use lzo1x::{decode_lzo1x, encode_lzo1x_1};
 #[doc(alias = "qfs")]
 pub mod refpack;
 pub use refpack::{
-    decode_refpack, decode_refpack_with_budget, encode_refpack, RefpackConfig, RefpackDecoded,
+    decode_refpack, decode_refpack_with_budget, encode_refpack, encode_refpack_into, RefpackConfig,
+    RefpackDecoded, RefpackEncoderScratch,
 };
 /// Configurable high-bit and double-byte run-length encoding (RLE) and decoding, plus tagged-header framing.
 pub mod rle;

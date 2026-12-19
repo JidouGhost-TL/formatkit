@@ -251,45 +251,97 @@ impl GifLzwConfig {
     }
 }
 
-/// Decode a raw LSB-first GIF-LZW bitstream (without GIF sub-block framing)
-/// using [`GifLzwConfig`].
+/// Reusable dictionary and expansion-stack scratch space for GIF-LZW decoding.
 ///
-/// Validates `config.min_code_size` in `2..=8` before allocating dictionary
-/// tables, enforces the 12-bit (4096-code) ceiling, and rejects outputs
-/// exceeding `config.max_output` via [`Error::ResourceLimit`].
-///
-/// # Examples
-///
-/// ```
-/// use formatkit_image::{decode_gif_lzw_raw, GifLzwConfig};
-///
-/// // min_code_size = 2 -> clear=4, eoi=5, initial width=3 bits (widens to 4 bits before EOI).
-/// // Codes: 4 (clear), 0, 1, 2, 5 (eoi) -> LSB-packed bytes [0x44, 0x54].
-/// let raw = [0x44u8, 0x54u8];
-/// let decoded = decode_gif_lzw_raw(&raw, &GifLzwConfig::new(2, 16)).unwrap();
-/// assert_eq!(decoded, [0, 1, 2]);
-/// ```
-pub fn decode_gif_lzw_raw(data: &[u8], config: &GifLzwConfig) -> Result<Vec<u8>> {
-    if !(2..=8).contains(&config.min_code_size) {
+/// Reusing a single [`GifLzwScratch`] across [`decode_gif_lzw_raw_into`] calls
+/// avoids re-allocating the 4096-entry LZW dictionary (~12 KiB) per stream.
+#[derive(Debug, Clone)]
+pub struct GifLzwScratch {
+    prefix: Vec<u16>,
+    suffix: Vec<u8>,
+    stack: Vec<u8>,
+}
+
+impl GifLzwScratch {
+    /// Allocate a fresh [`GifLzwScratch`] ready for reuse across streams.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            prefix: vec![0u16; 4096],
+            suffix: vec![0u8; 4096],
+            stack: Vec::with_capacity(256),
+        }
+    }
+
+    fn prepare(&mut self, clear_code: u16) {
+        if self.prefix.len() < 4096 {
+            self.prefix.resize(4096, 0);
+        }
+        if self.suffix.len() < 4096 {
+            self.suffix.resize(4096, 0);
+        }
+        for (i, slot) in self
+            .suffix
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(clear_code))
+        {
+            *slot = i as u8;
+        }
+        self.stack.clear();
+    }
+}
+
+impl Default for GifLzwScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LzwOutputPolicy {
+    /// Reject any stream whose decoded output would exceed `max` bytes with
+    /// [`Error::ResourceLimit`].
+    Bounded { max: usize },
+    /// Frame-recovery policy used by standard GIF frame decoding: stop once
+    /// `expected` pixels are produced, discard excess pixels within the final
+    /// code, and zero-fill if the stream terminates early.
+    FrameExactOrPad { expected: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LzwEofPolicy {
+    RequireEndCode,
+    AllowPartial,
+}
+
+fn decode_gif_lzw_core(
+    data: &[u8],
+    min_code_size: u8,
+    output_policy: LzwOutputPolicy,
+    eof_policy: LzwEofPolicy,
+    scratch: &mut GifLzwScratch,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    if !(2..=8).contains(&min_code_size) {
         return Err(Error::InvalidField {
             what: "GIF LZW min_code_size",
-            value: u64::from(config.min_code_size),
+            value: u64::from(min_code_size),
         });
     }
-    let min_code_size = config.min_code_size;
     let clear_code = 1u16 << min_code_size;
     let eoi_code = clear_code + 1;
     let mut code_size = u32::from(min_code_size) + 1;
     let mut next_code = eoi_code + 1;
 
-    let mut prefix = vec![0u16; 4096];
-    let mut suffix = vec![0u8; 4096];
-    for (i, slot) in suffix.iter_mut().enumerate().take(usize::from(clear_code)) {
-        *slot = i as u8;
-    }
+    scratch.prepare(clear_code);
 
-    let mut out = Vec::with_capacity(config.max_output.min(64 * 1024));
-    let mut stack = Vec::with_capacity(256);
+    let start_len = out.len();
+    let initial_hint = match output_policy {
+        LzwOutputPolicy::Bounded { max } => max.min(64 * 1024),
+        LzwOutputPolicy::FrameExactOrPad { expected } => expected.min(64 * 1024),
+    };
+    out.reserve(initial_hint);
 
     let mut bit_buf = 0u32;
     let mut bit_count = 0u32;
@@ -299,6 +351,11 @@ pub fn decode_gif_lzw_raw(data: &[u8], config: &GifLzwConfig) -> Result<Vec<u8>>
     let mut saw_eoi = false;
 
     loop {
+        if let LzwOutputPolicy::FrameExactOrPad { expected } = output_policy {
+            if out.len() - start_len >= expected {
+                break;
+            }
+        }
         while bit_count < code_size {
             let Some(&b) = data.get(byte_idx) else {
                 break;
@@ -326,14 +383,14 @@ pub fn decode_gif_lzw_raw(data: &[u8], config: &GifLzwConfig) -> Result<Vec<u8>>
         }
 
         let in_code = code;
-        stack.clear();
+        scratch.stack.clear();
         let mut cur = if code < next_code {
             code
         } else if code == next_code {
             let Some(prev) = prev_code else {
                 return Err(Error::Malformed("GIF LZW KwKwK without prior code".into()));
             };
-            stack.push(first_byte);
+            scratch.stack.push(first_byte);
             prev
         } else {
             return Err(Error::Malformed("GIF LZW code out of range".into()));
@@ -345,28 +402,40 @@ pub fn decode_gif_lzw_raw(data: &[u8], config: &GifLzwConfig) -> Result<Vec<u8>>
             if steps > 4096 {
                 return Err(Error::Malformed("GIF LZW dictionary cycle".into()));
             }
-            stack.push(suffix[usize::from(cur)]);
-            cur = prefix[usize::from(cur)];
+            scratch.stack.push(scratch.suffix[usize::from(cur)]);
+            cur = scratch.prefix[usize::from(cur)];
         }
-        first_byte = suffix[usize::from(cur)];
-        stack.push(first_byte);
+        first_byte = scratch.suffix[usize::from(cur)];
+        scratch.stack.push(first_byte);
 
-        let new_len = out.len().saturating_add(stack.len());
-        if new_len > config.max_output {
-            return Err(Error::ResourceLimit {
-                resource: "GIF LZW output",
-                requested: new_len as u64,
-                limit: config.max_output as u64,
-            });
-        }
-        while let Some(px) = stack.pop() {
-            out.push(px);
+        let produced = out.len() - start_len;
+        match output_policy {
+            LzwOutputPolicy::Bounded { max } => {
+                let new_len = produced.saturating_add(scratch.stack.len());
+                if new_len > max {
+                    return Err(Error::ResourceLimit {
+                        resource: "GIF LZW output",
+                        requested: new_len as u64,
+                        limit: max as u64,
+                    });
+                }
+                while let Some(px) = scratch.stack.pop() {
+                    out.push(px);
+                }
+            }
+            LzwOutputPolicy::FrameExactOrPad { expected } => {
+                while let Some(px) = scratch.stack.pop() {
+                    if out.len() - start_len < expected {
+                        out.push(px);
+                    }
+                }
+            }
         }
 
         if let Some(prev) = prev_code {
             if next_code < 4096 {
-                prefix[usize::from(next_code)] = prev;
-                suffix[usize::from(next_code)] = first_byte;
+                scratch.prefix[usize::from(next_code)] = prev;
+                scratch.suffix[usize::from(next_code)] = first_byte;
                 next_code += 1;
                 if next_code == (1u16 << code_size) && code_size < 12 {
                     code_size += 1;
@@ -376,117 +445,88 @@ pub fn decode_gif_lzw_raw(data: &[u8], config: &GifLzwConfig) -> Result<Vec<u8>>
         prev_code = Some(in_code);
     }
 
-    if !saw_eoi && !config.allow_partial_eof {
+    if !saw_eoi && eof_policy == LzwEofPolicy::RequireEndCode {
         return Err(Error::Truncated {
             offset: byte_idx,
             needed: 1,
             available: 0,
         });
     }
-    Ok(out)
+
+    if let LzwOutputPolicy::FrameExactOrPad { expected } = output_policy {
+        let produced = out.len() - start_len;
+        if produced < expected {
+            out.resize(start_len + expected, 0);
+        }
+    }
+
+    Ok(out.len() - start_len)
 }
 
-fn decode_gif_lzw(data: &[u8], min_code_size: u8, expected_pixels: usize) -> Result<Vec<u8>> {
-    if !(2..=8).contains(&min_code_size) {
+/// Decode a raw LSB-first GIF-LZW bitstream (without GIF sub-block framing)
+/// into `out`, reusing `scratch` to avoid per-call dictionary allocations.
+///
+/// Appends decoded bytes to `out` and returns the number of bytes appended.
+/// On error, `out` is truncated back to its original length.
+pub fn decode_gif_lzw_raw_into(
+    data: &[u8],
+    config: &GifLzwConfig,
+    scratch: &mut GifLzwScratch,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let start_len = out.len();
+    let eof_policy = if config.allow_partial_eof {
+        LzwEofPolicy::AllowPartial
+    } else {
+        LzwEofPolicy::RequireEndCode
+    };
+    let res = decode_gif_lzw_core(
+        data,
+        config.min_code_size,
+        LzwOutputPolicy::Bounded {
+            max: config.max_output,
+        },
+        eof_policy,
+        scratch,
+        out,
+    );
+    if res.is_err() {
+        out.truncate(start_len);
+    }
+    res
+}
+
+/// Decode a raw LSB-first GIF-LZW bitstream (without GIF sub-block framing)
+/// using [`GifLzwConfig`].
+///
+/// Validates `config.min_code_size` in `2..=8` before allocating dictionary
+/// tables, enforces the 12-bit (4096-code) ceiling, and rejects outputs
+/// exceeding `config.max_output` via [`Error::ResourceLimit`].
+///
+/// For repeated decodes, prefer [`decode_gif_lzw_raw_into`] with a reusable
+/// [`GifLzwScratch`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_image::{decode_gif_lzw_raw, GifLzwConfig};
+///
+/// // min_code_size = 2 -> clear=4, eoi=5, initial width=3 bits (widens to 4 bits before EOI).
+/// // Codes: 4 (clear), 0, 1, 2, 5 (eoi) -> LSB-packed bytes [0x44, 0x54].
+/// let raw = [0x44u8, 0x54u8];
+/// let decoded = decode_gif_lzw_raw(&raw, &GifLzwConfig::new(2, 16)).unwrap();
+/// assert_eq!(decoded, [0, 1, 2]);
+/// ```
+pub fn decode_gif_lzw_raw(data: &[u8], config: &GifLzwConfig) -> Result<Vec<u8>> {
+    if !(2..=8).contains(&config.min_code_size) {
         return Err(Error::InvalidField {
             what: "GIF LZW min_code_size",
-            value: u64::from(min_code_size),
+            value: u64::from(config.min_code_size),
         });
     }
-    let clear_code = 1u16 << min_code_size;
-    let eoi_code = clear_code + 1;
-    let mut code_size = u32::from(min_code_size) + 1;
-    let mut next_code = eoi_code + 1;
-
-    let mut prefix = vec![0u16; 4096];
-    let mut suffix = vec![0u8; 4096];
-    for (i, slot) in suffix.iter_mut().enumerate().take(usize::from(clear_code)) {
-        *slot = i as u8;
-    }
-
-    let mut out = Vec::with_capacity(expected_pixels.min(64 * 1024));
-    let mut stack = Vec::with_capacity(256);
-
-    let mut bit_buf = 0u32;
-    let mut bit_count = 0u32;
-    let mut byte_idx = 0usize;
-    let mut prev_code: Option<u16> = None;
-    let mut first_byte = 0u8;
-
-    while out.len() < expected_pixels {
-        while bit_count < code_size {
-            let Some(&b) = data.get(byte_idx) else {
-                break;
-            };
-            byte_idx += 1;
-            bit_buf |= u32::from(b) << bit_count;
-            bit_count += 8;
-        }
-        if bit_count < code_size {
-            break;
-        }
-        let code = (bit_buf & ((1u32 << code_size) - 1)) as u16;
-        bit_buf >>= code_size;
-        bit_count -= code_size;
-
-        if code == clear_code {
-            code_size = u32::from(min_code_size) + 1;
-            next_code = eoi_code + 1;
-            prev_code = None;
-            continue;
-        }
-        if code == eoi_code {
-            break;
-        }
-
-        let in_code = code;
-        stack.clear();
-        let mut cur = if code < next_code {
-            code
-        } else if code == next_code {
-            let Some(prev) = prev_code else {
-                return Err(Error::Malformed("GIF LZW KwKwK without prior code".into()));
-            };
-            stack.push(first_byte);
-            prev
-        } else {
-            return Err(Error::Malformed("GIF LZW code out of range".into()));
-        };
-
-        let mut steps = 0usize;
-        while cur >= clear_code {
-            steps += 1;
-            if steps > 4096 {
-                return Err(Error::Malformed("GIF LZW dictionary cycle".into()));
-            }
-            stack.push(suffix[usize::from(cur)]);
-            cur = prefix[usize::from(cur)];
-        }
-        first_byte = suffix[usize::from(cur)];
-        stack.push(first_byte);
-
-        while let Some(px) = stack.pop() {
-            if out.len() < expected_pixels {
-                out.push(px);
-            }
-        }
-
-        if let Some(prev) = prev_code {
-            if next_code < 4096 {
-                prefix[usize::from(next_code)] = prev;
-                suffix[usize::from(next_code)] = first_byte;
-                next_code += 1;
-                if next_code == (1u16 << code_size) && code_size < 12 {
-                    code_size += 1;
-                }
-            }
-        }
-        prev_code = Some(in_code);
-    }
-
-    if out.len() < expected_pixels {
-        out.resize(expected_pixels, 0);
-    }
+    let mut scratch = GifLzwScratch::new();
+    let mut out = Vec::new();
+    decode_gif_lzw_raw_into(data, config, &mut scratch, &mut out)?;
     Ok(out)
 }
 
@@ -577,6 +617,8 @@ fn decode_gif_inner(
     let mut prev_canvas: Option<Vec<u8>> = None;
     let mut cumulative_bytes = canvas_bytes;
     let mut frames = Vec::new();
+    let mut lzw_scratch = GifLzwScratch::new();
+    let mut indices = Vec::new();
 
     let mut gce_delay_cs = 0u16;
     let mut gce_disposal = GifDisposal::Unspecified;
@@ -664,7 +706,17 @@ fn decode_gif_inner(
                 let min_code_size = read_u8(bytes, &mut pos)?;
                 let compressed = read_sub_blocks(bytes, &mut pos)?;
                 let frame_pixels = usize::from(fw) * usize::from(fh);
-                let indices = decode_gif_lzw(&compressed, min_code_size, frame_pixels)?;
+                indices.clear();
+                decode_gif_lzw_core(
+                    &compressed,
+                    min_code_size,
+                    LzwOutputPolicy::FrameExactOrPad {
+                        expected: frame_pixels,
+                    },
+                    LzwEofPolicy::AllowPartial,
+                    &mut lzw_scratch,
+                    &mut indices,
+                )?;
 
                 if gce_disposal == GifDisposal::RestorePrevious && !first_frame_only {
                     prev_canvas = Some(canvas.clone());
@@ -1230,5 +1282,41 @@ mod tests {
             .unwrap(),
             vec![0]
         );
+
+        // Reusable scratch matches one-shot decoding across multiple streams & code sizes,
+        // and restores output buffer length on error.
+        let mut scratch = GifLzwScratch::new();
+        let mut out = vec![0xAAu8];
+        let n = decode_gif_lzw_raw_into(&raw, &GifLzwConfig::new(2, 16), &mut scratch, &mut out)
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(out, vec![0xAA, 0, 1, 2]);
+        assert!(
+            decode_gif_lzw_raw_into(&raw, &GifLzwConfig::new(2, 2), &mut scratch, &mut out)
+                .is_err()
+        );
+        assert_eq!(out, vec![0xAA, 0, 1, 2]);
+
+        // Cross-check: encode a GIF frame and decode its raw LZW stream through both paths.
+        let palette = [[10, 20, 30], [40, 50, 60], [70, 80, 90], [100, 110, 120]];
+        let pixels = vec![0, 1, 2, 3, 0, 1, 2, 3, 3, 2, 1, 0, 1, 1, 2, 2];
+        let gif_bytes =
+            encode_gif(4, 4, &palette, &[GifEncodeFrame::new(4, 4, &pixels)], 4096).unwrap();
+        let decoded_img = decode_gif(&gif_bytes, 4096).unwrap();
+        assert_eq!(decoded_img.frames.len(), 1);
+        // Locate the image descriptor (0x2C) and extract min_code_size + sub-blocks.
+        let img_pos = gif_bytes.iter().position(|&b| b == 0x2C).unwrap();
+        let mut p = img_pos + 10; // skip 0x2C + 9-byte image descriptor
+        let min_cs = read_u8(&gif_bytes, &mut p).unwrap();
+        let sub = read_sub_blocks(&gif_bytes, &mut p).unwrap();
+        let mut raw_out = Vec::new();
+        decode_gif_lzw_raw_into(
+            &sub,
+            &GifLzwConfig::new(min_cs, pixels.len()),
+            &mut scratch,
+            &mut raw_out,
+        )
+        .unwrap();
+        assert_eq!(raw_out, pixels);
     }
 }

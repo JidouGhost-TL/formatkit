@@ -250,7 +250,27 @@ fn slice_slot<'a>(carrier: &'a [u8], spec: &SlotValiditySpec) -> Result<&'a [u8]
     Ok(&carrier[spec.range.start..spec.range.end])
 }
 
+/// Outcome of evaluating a single [`ChecksumSpec`] against a slot buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChecksumOutcome {
+    /// Condition (if any) was satisfied and the stored checksum matched.
+    Matched,
+    /// Condition (if any) was satisfied, but the stored checksum did not match
+    /// (or the computed value was rejected / span out of bounds).
+    Mismatched(String),
+    /// The checksum's optional [`ChecksumSpec::condition`] guard was not
+    /// satisfied, so verification is skipped.
+    Inactive,
+}
+
 /// Evaluate a single [`SlotValiditySpec`] against `carrier`.
+///
+/// Conditional checksums whose [`ChecksumSpec::condition`] guard is not
+/// satisfied evaluate to an inactive outcome:
+/// - Under [`SlotChecksumRule::AllOf`], inactive checksums are skipped (consistent
+///   with [`ChecksumSpec::condition`] in schema verification and re-signing).
+/// - Under [`SlotChecksumRule::AnyOf`], at least one active candidate checksum
+///   must match; if every candidate is inactive, the slot is reported invalid.
 pub fn evaluate_slot_validity(
     carrier: &[u8],
     spec: &SlotValiditySpec,
@@ -282,8 +302,9 @@ pub fn evaluate_slot_validity(
                     default_endian,
                     hooks,
                 )? {
-                    Ok(()) => matched.push(cs.name.clone()),
-                    Err(reason) => reasons.push(reason),
+                    ChecksumOutcome::Matched => matched.push(cs.name.clone()),
+                    ChecksumOutcome::Inactive => {}
+                    ChecksumOutcome::Mismatched(reason) => reasons.push(reason),
                 }
             }
         }
@@ -300,12 +321,18 @@ pub fn evaluate_slot_validity(
                         default_endian,
                         hooks,
                     )? {
-                        Ok(()) => matched.push(cs.name.clone()),
-                        Err(reason) => any_reasons.push(reason),
+                        ChecksumOutcome::Matched => matched.push(cs.name.clone()),
+                        ChecksumOutcome::Inactive => {}
+                        ChecksumOutcome::Mismatched(reason) => any_reasons.push(reason),
                     }
                 }
                 if matched.is_empty() {
-                    reasons.extend(any_reasons);
+                    if any_reasons.is_empty() {
+                        reasons
+                            .push("any_of checksum rule had no active candidate checksums".into());
+                    } else {
+                        reasons.extend(any_reasons);
+                    }
                 }
             }
         }
@@ -326,13 +353,10 @@ fn check_one_slot_checksum(
     reject_computed: &[Vec<u8>],
     default_endian: Endian,
     hooks: &dyn SchemaHooks,
-) -> Result<Result<(), String>, SchemaError> {
+) -> Result<ChecksumOutcome, SchemaError> {
     if let Some(cond) = &spec.condition {
         if check_guards(core::slice::from_ref(cond), slot, default_endian).is_err() {
-            return Ok(Err(format!(
-                "checksum `{}` condition not satisfied",
-                spec.name
-            )));
+            return Ok(ChecksumOutcome::Inactive);
         }
     }
     let stored_end = spec
@@ -342,7 +366,7 @@ fn check_one_slot_checksum(
             SchemaError::InvalidSchema(format!("checksum `{}` stored offset overflow", spec.name))
         })?;
     if stored_end > slot.len() {
-        return Ok(Err(format!(
+        return Ok(ChecksumOutcome::Mismatched(format!(
             "checksum `{}` stored span {}..{} exceeds slot len {}",
             spec.name,
             spec.stored_offset,
@@ -356,18 +380,18 @@ fn check_one_slot_checksum(
         .iter()
         .any(|bad| bad.as_slice() == computed.as_slice())
     {
-        return Ok(Err(format!(
+        return Ok(ChecksumOutcome::Mismatched(format!(
             "checksum `{}` computed value {:02x?} is explicitly rejected",
             spec.name, computed
         )));
     }
     if stored != computed.as_slice() {
-        return Ok(Err(format!(
+        return Ok(ChecksumOutcome::Mismatched(format!(
             "checksum `{}` mismatch: stored {:02x?}, computed {:02x?}",
             spec.name, stored, computed
         )));
     }
-    Ok(Ok(()))
+    Ok(ChecksumOutcome::Matched)
 }
 
 fn read_sequence(
@@ -724,5 +748,59 @@ mod tests {
             &NoopHooks,
         )
         .is_err());
+    }
+
+    #[test]
+    fn conditional_checksums_skip_inactive_in_all_of_and_require_active_in_any_of() {
+        // Slot layout: byte 0 = version (1 or 2), bytes 1..3 = payload, byte 3 = sum8(0..3).
+        let mut slot_v1 = [1u8, 10, 20, 0];
+        slot_v1[3] = slot_v1[0].wrapping_add(slot_v1[1]).wrapping_add(slot_v1[2]);
+
+        let primary = ChecksumSpec {
+            name: "primary".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 3)],
+            stored_offset: 3,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: None,
+        };
+        let v2_only = ChecksumSpec {
+            name: "v2_ext".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 3)],
+            stored_offset: 3,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: Some(0xAA), // would fail if active on slot_v1
+            xor_out: None,
+            condition: Some(GuardSpec::Magic {
+                offset: 0,
+                bytes: vec![2],
+            }),
+        };
+
+        // Under AllOf, an unsatisfied conditional checksum is Inactive (skipped), so slot_v1 is Valid.
+        let mut all_of_spec = SlotValiditySpec::new("slot", ByteRange::new(0, 4));
+        all_of_spec.checksum_rule = SlotChecksumRule::AllOf(vec![primary, v2_only.clone()]);
+        let state =
+            evaluate_slot_validity(&slot_v1, &all_of_spec, Endian::Little, &NoopHooks).unwrap();
+        assert_eq!(
+            state,
+            SlotState::Valid {
+                matched_checksums: vec!["primary".into()],
+            }
+        );
+
+        // Under AnyOf, if all candidates are Inactive, the slot is Invalid.
+        let mut any_of_inactive = SlotValiditySpec::new("slot", ByteRange::new(0, 4));
+        any_of_inactive.checksum_rule = SlotChecksumRule::AnyOf(vec![v2_only]);
+        let state_inactive =
+            evaluate_slot_validity(&slot_v1, &any_of_inactive, Endian::Little, &NoopHooks).unwrap();
+        assert!(matches!(state_inactive, SlotState::Invalid { .. }));
     }
 }

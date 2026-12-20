@@ -1255,9 +1255,9 @@
     {
       "crate": "formatkit-layout",
       "module": "tables::var_name_dir",
-      "path": "formatkit_layout::tables::var_name_dir::{VarNameEncoding, VarNameEntryOrder, VarNameDirSpec, VarNameDirEntry, VarNameDirIter, iter_var_name_dir, parse_var_name_dir}",
-      "summary": "Zero-allocation fallible iterator and parser for sequential variable-length filename directories pairing fixed-width offset/size fields with inline NUL-terminated or length-prefixed names.",
-      "domain_aliases": ["variable filename directory", "BIGF directory", "inline NUL name table", "sequential directory iterator"],
+      "path": "formatkit_layout::tables::{VarNameEncoding, VarNameEntryOrder, VarNameDirSpec, VarNameDirEntry, VarNameDirIter, iter_var_name_dir, parse_var_name_dir}",
+      "summary": "Zero-allocation fallible iterator (iter_var_name_dir) and allocating parser (parse_var_name_dir) for sequential variable-length filename directories pairing fixed-width offset/size fields with inline NUL-terminated or length-prefixed names.",
+      "domain_aliases": ["variable filename directory", "inline NUL name table", "sequential directory iterator"],
       "use_when": "Iterating or parsing sequential archive directories where each entry combines fixed numeric fields with an inline variable-length filename and optional entry alignment.",
       "avoid_when": "Directory entries have a fixed byte stride (use FixedRecordTableSpec).",
       "feature_gate": "none"

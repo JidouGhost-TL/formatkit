@@ -700,10 +700,12 @@ pub fn repair_checksums_ordered(
     validate_disjoint_stored_ranges(&active_specs)?;
     let dag_order = order_checksums_dag(&active_specs)?;
     let mut receipts = Vec::with_capacity(dag_order.len());
+    let mut skipped_active = false;
     for local_idx in dag_order {
         let orig_idx = active_indices[local_idx];
         let spec = &checksums[orig_idx];
         if !checksum_condition_holds(spec, bytes, default_endian)? {
+            skipped_active = true;
             continue;
         }
         let computed = compute_checksum(spec, bytes, default_endian, hooks)?;
@@ -723,11 +725,21 @@ pub fn repair_checksums_ordered(
         });
     }
 
-    let (post_active_indices, _) = collect_active_checksums(checksums, bytes, default_endian)?;
-    if post_active_indices != active_indices {
+    let (post_active_indices, post_active_specs) =
+        collect_active_checksums(checksums, bytes, default_endian)?;
+    if skipped_active || post_active_indices != active_indices {
         return Err(SchemaError::InvalidSchema(
-            "active checksum set changed during ordered repair".into(),
+            "conditional checksum activation changed during ordered repair; use repair_checksums_converge".into(),
         ));
+    }
+
+    for spec in &post_active_specs {
+        if !verify_checksum(spec, bytes, default_endian, hooks)?.ok {
+            return Err(SchemaError::InvalidSchema(format!(
+                "checksum `{}` failed post-repair verification; use repair_checksums_converge",
+                spec.name
+            )));
+        }
     }
 
     Ok(ChecksumRepairReport {
@@ -1348,6 +1360,86 @@ mod tests {
             err,
             SchemaError::InvalidSchema("overlapping active checksum destinations".into())
         );
+    }
+
+    #[test]
+    fn temporary_mid_pass_deactivation_and_reactivation_rejected_by_ordered_repair() {
+        // Layout (4 bytes): [1, 0, 0, 0]
+        //   A: Sum8 over 0..1 stored at offset 1 (writes 1)
+        //   B: Sum8 over 0..1 stored at offset 3, active when U16Le @ 1 in {0, 257}
+        //   C: Sum8 over 0..1 stored at offset 2 (writes 1)
+        // Initially all 3 are active (U16Le @ 1 == 0). During pass 1:
+        //   A writes 1 @ 1 -> U16Le @ 1 becomes 1 -> B is skipped!
+        //   C writes 1 @ 2 -> U16Le @ 1 becomes 257 (0x0101) -> B reactivates!
+        // Post-pass active set equals initial active set, so ordered repair must
+        // detect the mid-pass skip and reject it, while converge repairs all 3.
+        let a = ChecksumSpec {
+            name: "a".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 1)],
+            stored_offset: 1,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: None,
+        };
+        let b = ChecksumSpec {
+            name: "b".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 1)],
+            stored_offset: 3,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: Some(GuardSpec::Version {
+                offset: 1,
+                width: crate::ScalarWidth::U16,
+                endian: Some(Endian::Little),
+                allowed: vec![0, 257],
+            }),
+        };
+        let c = ChecksumSpec {
+            name: "c".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 1)],
+            stored_offset: 2,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: None,
+        };
+        let specs = [a.clone(), b.clone(), c.clone()];
+
+        let mut buf_ord = [1u8, 0, 0, 0];
+        let err =
+            repair_checksums_ordered(&specs, &mut buf_ord, Endian::Little, &NoopHooks).unwrap_err();
+        assert_eq!(
+            err,
+            SchemaError::InvalidSchema(
+                "conditional checksum activation changed during ordered repair; use repair_checksums_converge".into()
+            )
+        );
+
+        let mut buf_conv = [1u8, 0, 0, 0];
+        let report =
+            repair_checksums_converge(&specs, &mut buf_conv, Endian::Little, &NoopHooks, 4)
+                .unwrap();
+        assert!(report.converged);
+        assert_eq!(report.passes, 2);
+        assert_eq!(buf_conv, [1u8, 1, 1, 1]);
+        for spec in [&a, &b, &c] {
+            assert!(
+                verify_checksum(spec, &buf_conv, Endian::Little, &NoopHooks)
+                    .unwrap()
+                    .ok
+            );
+        }
     }
 
     #[cfg(feature = "json")]

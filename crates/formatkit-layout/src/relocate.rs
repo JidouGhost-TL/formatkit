@@ -719,17 +719,27 @@ pub fn plan_pointer_rewrites(
     }
 
     let mut target_ref_counts: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut group_canonical_target: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut group_target_counts: BTreeMap<u64, BTreeMap<u64, usize>> = BTreeMap::new();
     for u in &pointer_updates {
         *target_ref_counts.entry(u.new_target).or_insert(0) += 1;
-        if let Some(&base_target) = placed_targets.get(&u.old_target) {
-            group_canonical_target
-                .entry(u.old_target)
-                .or_insert(base_target);
-        } else {
-            group_canonical_target
-                .entry(u.old_target)
-                .or_insert(u.new_target);
+        *group_target_counts
+            .entry(u.old_target)
+            .or_default()
+            .entry(u.new_target)
+            .or_insert(0) += 1;
+    }
+    let mut group_canonical_target: BTreeMap<u64, u64> = BTreeMap::new();
+    for (&old_target, counts) in &group_target_counts {
+        if let Some(&base_target) = placed_targets.get(&old_target) {
+            group_canonical_target.insert(old_target, base_target);
+        } else if let Some((&canonical, _)) =
+            counts
+                .iter()
+                .max_by(|(&addr_a, &cnt_a), (&addr_b, &cnt_b)| {
+                    cnt_a.cmp(&cnt_b).then_with(|| addr_b.cmp(&addr_a))
+                })
+        {
+            group_canonical_target.insert(old_target, canonical);
         }
     }
     let shared_target_count = target_ref_counts.values().filter(|&&c| c >= 2).count();
@@ -1136,5 +1146,24 @@ mod tests {
         );
         assert_eq!(plan_three.shared_target_count, 1);
         assert_eq!(plan_three.split_alias_count, 1);
+
+        // Case 4: Fully overridden 3-slot alias group under deduplicate: true must be
+        // order-independent: [A, A, B] and [B, A, A] both report split_alias_count == 1.
+        let overrides_aab = [
+            SlotOverride::new(0, b"A"),
+            SlotOverride::new(1, b"A"),
+            SlotOverride::new(2, b"B"),
+        ];
+        let overrides_baa = [
+            SlotOverride::new(0, b"B"),
+            SlotOverride::new(1, b"A"),
+            SlotOverride::new(2, b"A"),
+        ];
+        let plan_aab =
+            plan_pointer_rewrites(&refs_three, &targets_three, &overrides_aab, &dedup_cfg).unwrap();
+        let plan_baa =
+            plan_pointer_rewrites(&refs_three, &targets_three, &overrides_baa, &dedup_cfg).unwrap();
+        assert_eq!(plan_aab.split_alias_count, 1);
+        assert_eq!(plan_baa.split_alias_count, 1);
     }
 }

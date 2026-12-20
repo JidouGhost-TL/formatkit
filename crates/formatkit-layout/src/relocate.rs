@@ -719,29 +719,27 @@ pub fn plan_pointer_rewrites(
     }
 
     let mut target_ref_counts: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut orig_group_bounds: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    let mut group_canonical_target: BTreeMap<u64, u64> = BTreeMap::new();
     for u in &pointer_updates {
         *target_ref_counts.entry(u.new_target).or_insert(0) += 1;
-        orig_group_bounds
-            .entry(u.old_target)
-            .and_modify(|(min_t, max_t)| {
-                if u.new_target < *min_t {
-                    *min_t = u.new_target;
-                }
-                if u.new_target > *max_t {
-                    *max_t = u.new_target;
-                }
-            })
-            .or_insert((u.new_target, u.new_target));
+        if let Some(&base_target) = placed_targets.get(&u.old_target) {
+            group_canonical_target
+                .entry(u.old_target)
+                .or_insert(base_target);
+        } else {
+            group_canonical_target
+                .entry(u.old_target)
+                .or_insert(u.new_target);
+        }
     }
     let shared_target_count = target_ref_counts.values().filter(|&&c| c >= 2).count();
     let split_alias_count = pointer_updates
         .iter()
         .filter(|u| {
             override_map.contains_key(&u.slot_index)
-                && orig_group_bounds
+                && group_canonical_target
                     .get(&u.old_target)
-                    .is_some_and(|&(min_t, max_t)| min_t != max_t)
+                    .is_some_and(|&canonical| u.new_target != canonical)
         })
         .count();
 
@@ -1115,5 +1113,28 @@ mod tests {
         );
         assert_eq!(plan_same.shared_target_count, 1);
         assert_eq!(plan_same.split_alias_count, 0);
+
+        // Case 3: 3-slot alias group [A (unoverridden), A (override identical), B (override different)]
+        // under deduplicate: true -> slot 1 coalesces with slot 0, so only slot 2 split away (1).
+        let refs_three = [
+            PointerRef::new(0, 0x00, 0x100),
+            PointerRef::new(1, 0x04, 0x100),
+            PointerRef::new(2, 0x08, 0x100),
+        ];
+        let targets_three = [PointerTarget::new(0x100, b"A")];
+        let overrides_three = [SlotOverride::new(1, b"A"), SlotOverride::new(2, b"B")];
+        let plan_three =
+            plan_pointer_rewrites(&refs_three, &targets_three, &overrides_three, &dedup_cfg)
+                .unwrap();
+        assert_eq!(
+            plan_three.pointer_updates[0].new_target,
+            plan_three.pointer_updates[1].new_target
+        );
+        assert_ne!(
+            plan_three.pointer_updates[0].new_target,
+            plan_three.pointer_updates[2].new_target
+        );
+        assert_eq!(plan_three.shared_target_count, 1);
+        assert_eq!(plan_three.split_alias_count, 1);
     }
 }

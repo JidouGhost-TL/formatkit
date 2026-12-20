@@ -89,16 +89,74 @@ fn spans_conflict(a_off: usize, a_bytes: &[u8], b_off: usize, b_bytes: &[u8]) ->
     a_bytes[ov_start - a_off..ov_end - a_off] != b_bytes[ov_start - b_off..ov_end - b_off]
 }
 
+/// Zero-allocation view of the full logical carrier image with an optional
+/// staged overlay slice (used when evaluating [`RawScalarPredicate`] during
+/// pointer-target patching before staged payload bytes are written back into `buf`).
+#[derive(Clone, Copy)]
+struct CarrierView<'a> {
+    base: &'a [u8],
+    overlay: Option<(usize, &'a [u8])>,
+}
+
+impl<'a> CarrierView<'a> {
+    const fn from_slice(base: &'a [u8]) -> Self {
+        Self {
+            base,
+            overlay: None,
+        }
+    }
+
+    const fn with_overlay(base: &'a [u8], overlay_start: usize, overlay: &'a [u8]) -> Self {
+        Self {
+            base,
+            overlay: Some((overlay_start, overlay)),
+        }
+    }
+
+    fn evaluate_raw_scalar(&self, pred: &RawScalarPredicate) -> bool {
+        let Some((ov_start, ov_bytes)) = self.overlay else {
+            return pred.evaluate(self.base);
+        };
+        let needed = pred.scalar.byte_len();
+        let Ok(off) = usize::try_from(pred.offset) else {
+            return false;
+        };
+        let Some(end) = off.checked_add(needed) else {
+            return false;
+        };
+        let Some(ov_end) = ov_start.checked_add(ov_bytes.len()) else {
+            return false;
+        };
+        if end <= ov_start || off >= ov_end {
+            return pred.evaluate(self.base);
+        }
+        let mut scratch = [0u8; 4];
+        for (i, slot) in scratch.iter_mut().take(needed).enumerate() {
+            let pos = off + i;
+            if pos >= ov_start && pos < ov_end {
+                *slot = ov_bytes[pos - ov_start];
+            } else if let Some(&b) = self.base.get(pos) {
+                *slot = b;
+            } else {
+                return false;
+            }
+        }
+        let mut shifted = *pred;
+        shifted.offset = 0;
+        shifted.evaluate(&scratch[..needed])
+    }
+}
+
 /// Evaluate a [`FieldCondition`] against live sibling bytes in `buf` at `base_offset`,
 /// evaluating [`FieldCondition::RawScalar`] against `full_carrier` (the full logical
-/// backing image, matching `decode.rs`).
+/// backing image with any staged pointer-target overlay applied, matching `decode.rs`).
 #[allow(clippy::too_many_arguments)]
 fn eval_live_condition(
     condition: Option<&FieldCondition>,
     fields: &[FieldSpec],
     extra_siblings: &[FieldSpec],
     buf: &[u8],
-    full_carrier: &[u8],
+    full_carrier: CarrierView<'_>,
     base_offset: usize,
     default_endian: Endian,
     hooks: &dyn SchemaHooks,
@@ -110,7 +168,7 @@ fn eval_live_condition(
     check_depth(depth)?;
     let sib_name = match cond {
         FieldCondition::Always => return Ok(true),
-        FieldCondition::RawScalar(pred) => return Ok(pred.evaluate(full_carrier)),
+        FieldCondition::RawScalar(pred) => return Ok(full_carrier.evaluate_raw_scalar(pred)),
         FieldCondition::All { conditions } => {
             for child in conditions {
                 if !eval_live_condition(
@@ -202,7 +260,7 @@ fn eval_live_condition(
     let live_val = decode_field_type(
         &sib_spec.field_type,
         region,
-        full_carrier,
+        full_carrier.base,
         base_offset,
         sib_spec.offset,
         sib_spec.endian.unwrap_or(default_endian),
@@ -253,7 +311,7 @@ fn validate_field_edit_value(
 fn encode_field_into(
     field_type: &FieldType,
     buf: &mut [u8],
-    full_carrier: Option<&[u8]>,
+    full_carrier: Option<(&[u8], usize)>,
     offset: usize,
     endian: Endian,
     value: &Value,
@@ -695,16 +753,22 @@ fn encode_field_into(
             for f in fields {
                 if let Some(sub_val) = map.get(&f.name) {
                     let sub_path = format!("{path}.{}", f.name);
+                    let carrier = match full_carrier {
+                        Some((base, overlay_start)) => {
+                            CarrierView::with_overlay(base, overlay_start, buf)
+                        }
+                        None => CarrierView::from_slice(buf),
+                    };
                     if !eval_live_condition(
                         f.condition.as_ref(),
                         fields,
                         &[],
                         buf,
-                        full_carrier.unwrap_or(buf),
+                        carrier,
                         offset,
                         endian,
                         hooks,
-                        depth + 1,
+                        0,
                     )? {
                         return Err(SchemaError::EditFailed {
                             path: sub_path,
@@ -743,7 +807,7 @@ fn apply_field_list_edit(
     fields: &[FieldSpec],
     extra_siblings: &[FieldSpec],
     buf: &mut [u8],
-    full_carrier: Option<&[u8]>,
+    full_carrier: Option<(&[u8], usize)>,
     base_offset: usize,
     endian: Endian,
     edit_path: &str,
@@ -774,16 +838,20 @@ fn apply_field_list_edit(
             detail: format!("unknown field `{field_name}`"),
         })?;
 
+    let carrier = match full_carrier {
+        Some((base, overlay_start)) => CarrierView::with_overlay(base, overlay_start, buf),
+        None => CarrierView::from_slice(buf),
+    };
     if !eval_live_condition(
         field.condition.as_ref(),
         fields,
         extra_siblings,
         buf,
-        full_carrier.unwrap_or(buf),
+        carrier,
         base_offset,
         endian,
         hooks,
-        depth + 1,
+        0,
     )? {
         return Err(SchemaError::EditFailed {
             path: full_path.into(),
@@ -1212,7 +1280,7 @@ fn patch_pointer_table(
                     fields,
                     &[],
                     &mut bytes_copy,
-                    Some(buf.as_slice()),
+                    Some((buf.as_slice(), orig_off)),
                     rec_base,
                     r_enc,
                     field_path,
@@ -1241,7 +1309,7 @@ fn patch_pointer_table(
                     fields,
                     &[],
                     &mut bytes_copy,
-                    Some(buf.as_slice()),
+                    Some((buf.as_slice(), orig_off)),
                     0,
                     enc,
                     sub,
@@ -2437,5 +2505,224 @@ mod tests {
         let doc = decode(&schema, &patched, &NoopHooks).unwrap();
         assert!(doc.checksum_results.iter().all(|c| c.ok));
         assert!(verify(&schema, &patched, &NoopHooks).ok);
+    }
+
+    #[test]
+    fn raw_scalar_multi_edit_fixed_struct_pointer_target() {
+        // Logical image layout (12 bytes):
+        //   0..4:  1-entry u32 pointer table pointing to offset 8
+        //   4..8:  padding
+        //   8..12: FixedStruct payload:
+        //            offset 0 (abs 8):  u8 `flag`
+        //            offset 2 (abs 10): u16 `val`, gated by RawScalar(U8, offset=8) == 1
+        let mut gated = FieldSpec::new("val", 2, FieldType::U16);
+        gated.condition = Some(FieldCondition::RawScalar(RawScalarPredicate::new(
+            8,
+            RawScalarType::U8,
+            ConditionOp::Eq,
+            1,
+        )));
+
+        let schema = SchemaDoc::new(
+            "test.raw_scalar.multi_edit.fixed_struct",
+            Endian::Little,
+            BodySpec::PointerTable {
+                index: PointerIndexSpec {
+                    table_offset: 0,
+                    entry_stride: 4,
+                    pointer_offset: 0,
+                    pointer_width: ScalarWidth::U32,
+                    endian: Some(Endian::Little),
+                    count: CountSpec::Fixed { count: 1 },
+                    encoding: PointerEncoding::FileRelative,
+                    null_value: None,
+                    alignment: 1,
+                },
+                target: TargetPayloadSpec::FixedStruct {
+                    size: 4,
+                    fields: vec![FieldSpec::new("flag", 0, FieldType::U8), gated],
+                },
+                write_policy: RelayoutPolicy::InPlace,
+            },
+        );
+
+        // Direction 1: flag starts as 1; edit 1 clears flag to 0 -> edit 2 to `val` must be rejected.
+        let mut buf_clear = [0u8; 12];
+        buf_clear[0..4].copy_from_slice(&8u32.to_le_bytes());
+        buf_clear[8] = 1;
+        buf_clear[10..12].copy_from_slice(&0x1122u16.to_le_bytes());
+        assert!(matches!(
+            patch(
+                &schema,
+                &buf_clear,
+                &[
+                    FieldEdit::new("entries[0].flag", Value::UInt(0)),
+                    FieldEdit::new("entries[0].val", Value::UInt(0x3344)),
+                ],
+                &NoopHooks,
+            ),
+            Err(SchemaError::EditFailed { .. })
+        ));
+
+        // Direction 2: flag starts as 0; edit 1 sets flag to 1 -> edit 2 to `val` must be accepted.
+        let mut buf_set = [0u8; 12];
+        buf_set[0..4].copy_from_slice(&8u32.to_le_bytes());
+        buf_set[8] = 0;
+        buf_set[10..12].copy_from_slice(&0x1122u16.to_le_bytes());
+        let patched = patch(
+            &schema,
+            &buf_set,
+            &[
+                FieldEdit::new("entries[0].flag", Value::UInt(1)),
+                FieldEdit::new("entries[0].val", Value::UInt(0x3344)),
+            ],
+            &NoopHooks,
+        )
+        .unwrap();
+        assert_eq!(patched[8], 1);
+        assert_eq!(&patched[10..12], &0x3344u16.to_le_bytes());
+        let doc = decode(&schema, &patched, &NoopHooks).unwrap();
+        let entry0 = doc.value.as_object().unwrap().get("entries").unwrap();
+        let entry0_obj = entry0.as_array().unwrap()[0].as_object().unwrap();
+        assert_eq!(entry0_obj.get("flag"), Some(&Value::UInt(1)));
+        assert_eq!(entry0_obj.get("val"), Some(&Value::UInt(0x3344)));
+    }
+
+    #[test]
+    fn raw_scalar_multi_edit_counted_records_pointer_target() {
+        // Logical image layout (16 bytes):
+        //   0..4:   1-entry u32 pointer table pointing to offset 8
+        //   4..8:   padding
+        //   8..14:  CountedRecords payload:
+        //             offset 8..10:  u16 count = 1
+        //             offset 10..14: record[0]:
+        //                              offset 0 (abs 10): u8 `flag`
+        //                              offset 2 (abs 12): u16 `val`, gated by RawScalar(U8, offset=10) == 1
+        let mut gated = FieldSpec::new("val", 2, FieldType::U16);
+        gated.condition = Some(FieldCondition::RawScalar(RawScalarPredicate::new(
+            10,
+            RawScalarType::U8,
+            ConditionOp::Eq,
+            1,
+        )));
+
+        let schema = SchemaDoc::new(
+            "test.raw_scalar.multi_edit.counted_records",
+            Endian::Little,
+            BodySpec::PointerTable {
+                index: PointerIndexSpec {
+                    table_offset: 0,
+                    entry_stride: 4,
+                    pointer_offset: 0,
+                    pointer_width: ScalarWidth::U32,
+                    endian: Some(Endian::Little),
+                    count: CountSpec::Fixed { count: 1 },
+                    encoding: PointerEncoding::FileRelative,
+                    null_value: None,
+                    alignment: 1,
+                },
+                target: TargetPayloadSpec::CountedRecords {
+                    count_width: ScalarWidth::U16,
+                    endian: Some(Endian::Little),
+                    record_stride: 4,
+                    fields: vec![FieldSpec::new("flag", 0, FieldType::U8), gated],
+                },
+                write_policy: RelayoutPolicy::InPlace,
+            },
+        );
+
+        // Direction 1: flag starts as 1; edit 1 clears flag to 0 -> edit 2 to `val` must be rejected.
+        let mut buf_clear = [0u8; 16];
+        buf_clear[0..4].copy_from_slice(&8u32.to_le_bytes());
+        buf_clear[8..10].copy_from_slice(&1u16.to_le_bytes());
+        buf_clear[10] = 1;
+        buf_clear[12..14].copy_from_slice(&0x1122u16.to_le_bytes());
+        assert!(matches!(
+            patch(
+                &schema,
+                &buf_clear,
+                &[
+                    FieldEdit::new("entries[0].records[0].flag", Value::UInt(0)),
+                    FieldEdit::new("entries[0].records[0].val", Value::UInt(0x5566)),
+                ],
+                &NoopHooks,
+            ),
+            Err(SchemaError::EditFailed { .. })
+        ));
+
+        // Direction 2: flag starts as 0; edit 1 sets flag to 1 -> edit 2 to `val` must be accepted.
+        let mut buf_set = [0u8; 16];
+        buf_set[0..4].copy_from_slice(&8u32.to_le_bytes());
+        buf_set[8..10].copy_from_slice(&1u16.to_le_bytes());
+        buf_set[10] = 0;
+        buf_set[12..14].copy_from_slice(&0x1122u16.to_le_bytes());
+        let patched = patch(
+            &schema,
+            &buf_set,
+            &[
+                FieldEdit::new("entries[0].records[0].flag", Value::UInt(1)),
+                FieldEdit::new("entries[0].records[0].val", Value::UInt(0x5566)),
+            ],
+            &NoopHooks,
+        )
+        .unwrap();
+        assert_eq!(patched[10], 1);
+        assert_eq!(&patched[12..14], &0x5566u16.to_le_bytes());
+        let doc = decode(&schema, &patched, &NoopHooks).unwrap();
+        let rec0 = doc
+            .value
+            .as_object()
+            .unwrap()
+            .get("entries")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get("records")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(rec0.get("flag"), Some(&Value::UInt(1)));
+        assert_eq!(rec0.get("val"), Some(&Value::UInt(0x5566)));
+    }
+
+    #[test]
+    fn condition_depth_parity_with_max_schema_depth_not_wrappers() {
+        // Build `MAX_SCHEMA_DEPTH` (32) nested `Not` wrappers around `Always`.
+        // Since 32 is even, the condition evaluates to `true` in both `decode` and `patch`.
+        let mut cond = FieldCondition::Always;
+        for _ in 0..MAX_SCHEMA_DEPTH {
+            cond = FieldCondition::not(cond);
+        }
+
+        let mut field = FieldSpec::new("val", 0, FieldType::U16);
+        field.condition = Some(cond);
+
+        let schema = SchemaDoc::new(
+            "test.condition_depth_parity",
+            Endian::Little,
+            BodySpec::SparseFields {
+                fields: vec![field],
+            },
+        );
+
+        let buf = [0x34u8, 0x12];
+        let doc = decode(&schema, &buf, &NoopHooks).unwrap();
+        assert_eq!(
+            doc.value.as_object().unwrap().get("val"),
+            Some(&Value::UInt(0x1234))
+        );
+
+        let patched = patch(
+            &schema,
+            &buf,
+            &[FieldEdit::new("val", Value::UInt(0xABCD))],
+            &NoopHooks,
+        )
+        .unwrap();
+        assert_eq!(patched, [0xCD, 0xAB]);
     }
 }

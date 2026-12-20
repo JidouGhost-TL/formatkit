@@ -589,8 +589,16 @@ pub fn plan_slot_repack(
 
     if config.preserve_slot_order {
         // Order-preserving mode: walk slots in exact original physical order.
+        // Match input validation order so zero-capacity slots at a shared offset
+        // are placed before any non-empty slot at that same offset.
         let mut order: Vec<usize> = (0..resolved.len()).collect();
-        order.sort_unstable_by_key(|&i| (resolved[i].slot.offset, resolved[i].slot.index));
+        order.sort_unstable_by_key(|&i| {
+            (
+                resolved[i].slot.offset,
+                resolved[i].slot.slot_capacity,
+                resolved[i].slot.index,
+            )
+        });
 
         let mut cursor = config.min_data_offset;
         let mut prev_index: Option<usize> = None;
@@ -1050,6 +1058,29 @@ mod tests {
         assert_eq!(plan_b.placements[1].new_offset, 0x100);
         assert_eq!(plan_b.placements[1].new_size, 0);
         assert_eq!(plan_b.total_size, 0x120);
+    }
+
+    #[test]
+    fn preserve_slot_order_allows_zero_size_pinned_slot_after_non_empty_pinned_slot_at_same_offset()
+    {
+        // Index 0 is pinned at 0x100 with size 32, index 1 is pinned at 0x100 with size 0.
+        // Under preserve_slot_order = true, zero-capacity slot 1 must be ordered before
+        // non-empty slot 0 so it does not spuriously fail with Overlap.
+        let slots = [
+            StoredSlot::new(0, 0x100, 32).with_pinned(true),
+            StoredSlot::new(1, 0x100, 0).with_pinned(true),
+        ];
+        let cfg = SlotRepackConfig::new(0x100).with_preserve_slot_order(true);
+        let plan = plan_slot_repack(&slots, &[], &cfg).unwrap();
+        plan.validate().unwrap();
+        assert_eq!(plan.relocated_count, 0);
+        assert_eq!(plan.placements[0].index, 0);
+        assert_eq!(plan.placements[0].new_offset, 0x100);
+        assert_eq!(plan.placements[0].new_size, 32);
+        assert_eq!(plan.placements[1].index, 1);
+        assert_eq!(plan.placements[1].new_offset, 0x100);
+        assert_eq!(plan.placements[1].new_size, 0);
+        assert_eq!(plan.total_size, 0x120);
     }
 
     #[test]

@@ -703,6 +703,9 @@ pub fn repair_checksums_ordered(
     for local_idx in dag_order {
         let orig_idx = active_indices[local_idx];
         let spec = &checksums[orig_idx];
+        if !checksum_condition_holds(spec, bytes, default_endian)? {
+            continue;
+        }
         let computed = compute_checksum(spec, bytes, default_endian, hooks)?;
         let stored_end = spec.stored_offset + spec.stored_width;
         let previous = bytes[spec.stored_offset..stored_end].to_vec();
@@ -775,9 +778,6 @@ pub fn repair_checksums_converge(
 
     for pass in 0..max_passes {
         passes = pass + 1;
-        if pass > 0 {
-            validate_disjoint_stored_ranges(&active_specs)?;
-        }
 
         let exec_order = match order_checksums_dag(&active_specs) {
             Ok(order) => order,
@@ -788,6 +788,9 @@ pub fn repair_checksums_converge(
         for &local_idx in &exec_order {
             let orig_idx = active_indices[local_idx];
             let spec = &checksums[orig_idx];
+            if !checksum_condition_holds(spec, bytes, default_endian)? {
+                continue;
+            }
             let computed = compute_checksum(spec, bytes, default_endian, hooks)?;
             let stored_end = spec.stored_offset + spec.stored_width;
             let current = &bytes[spec.stored_offset..stored_end];
@@ -832,6 +835,7 @@ pub fn repair_checksums_converge(
                 break;
             }
         } else {
+            validate_disjoint_stored_ranges(&next_active_specs)?;
             active_indices = next_active_indices;
             active_specs = next_active_specs;
             if active_specs.is_empty() {
@@ -1243,6 +1247,106 @@ mod tests {
             verify_checksum(&b, &buf_conv, Endian::Little, &NoopHooks)
                 .unwrap()
                 .ok
+        );
+    }
+
+    #[test]
+    fn conditional_checksum_deactivated_mid_pass_leaves_destination_untouched() {
+        // Layout (3 bytes): [1, 0, 0x7F]
+        //   A: Sum8 over 0..1 stored at offset 1 (writes 1 to offset 1)
+        //   B: Sum8 over 0..2 stored at offset 2, active only when byte 1 == 0
+        // When A writes 1 to offset 1, B's guard becomes false immediately, so
+        // offset 2 must remain 0x7F untouched.
+        let a = ChecksumSpec {
+            name: "a".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 1)],
+            stored_offset: 1,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: None,
+        };
+        let b = ChecksumSpec {
+            name: "b".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 2)],
+            stored_offset: 2,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: Some(GuardSpec::Magic {
+                offset: 1,
+                bytes: vec![0],
+            }),
+        };
+        let specs = [a.clone(), b];
+
+        // repair_checksums_converge must skip B immediately, preserve 0x7F, and converge.
+        let mut buf_conv = [1u8, 0, 0x7F];
+        let report =
+            repair_checksums_converge(&specs, &mut buf_conv, Endian::Little, &NoopHooks, 4)
+                .unwrap();
+        assert!(report.converged);
+        assert_eq!(buf_conv, [1u8, 1, 0x7F]);
+        assert_eq!(report.receipts.len(), 1);
+        assert_eq!(report.receipts[0].name, "a");
+        assert!(
+            verify_checksum(&a, &buf_conv, Endian::Little, &NoopHooks)
+                .unwrap()
+                .ok
+        );
+
+        // repair_checksums_ordered must also skip B (preserving 0x7F) and report the
+        // active set change cleanly.
+        let mut buf_ord = [1u8, 0, 0x7F];
+        assert!(matches!(
+            repair_checksums_ordered(&specs, &mut buf_ord, Endian::Little, &NoopHooks),
+            Err(SchemaError::InvalidSchema(_))
+        ));
+        assert_eq!(buf_ord, [1u8, 1, 0x7F]);
+    }
+
+    #[test]
+    fn newly_activated_overlapping_destinations_rejected_on_final_pass() {
+        // Layout (6 bytes):
+        //   0..2: payload [1, 2] -> Sum8 = 3
+        //   2..3: checksum A stored here (writes 3)
+        //   4..6: checksums B and C both stored at 4..6 (mutually overlapping),
+        //         activated only when byte 2 == 3.
+        let a = ChecksumSpec {
+            name: "a".into(),
+            algorithm: ChecksumAlgorithm::Sum8,
+            covered_ranges: vec![ByteRange::new(0, 2)],
+            stored_offset: 2,
+            stored_width: 1,
+            endian: None,
+            zero_stored_field: false,
+            seed: None,
+            xor_out: None,
+            condition: None,
+        };
+        let mut b = make_sum16("b", vec![ByteRange::new(0, 3)], 4);
+        b.condition = Some(GuardSpec::Magic {
+            offset: 2,
+            bytes: vec![3],
+        });
+        let mut c = make_sum16("c", vec![ByteRange::new(0, 4)], 4);
+        c.condition = Some(GuardSpec::Magic {
+            offset: 2,
+            bytes: vec![3],
+        });
+
+        let mut buf = [1u8, 2, 0, 0, 0, 0];
+        let err = repair_checksums_converge(&[a, b, c], &mut buf, Endian::Little, &NoopHooks, 1)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SchemaError::InvalidSchema("overlapping active checksum destinations".into())
         );
     }
 

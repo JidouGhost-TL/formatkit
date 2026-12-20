@@ -5,6 +5,10 @@
 //! five capability axes (`parse`, `decode`, `reproduce`, `edit`, `author`)
 //! using a uniform schema without coupling to any host serializer.
 
+use crate::catalog::{
+    Confidence, DecoderRequirement, FormatCapabilities, FormatCatalog, FormatDescriptor,
+};
+use crate::collections::HashSet;
 use crate::prelude::*;
 use core::fmt::{self, Write as _};
 
@@ -48,6 +52,42 @@ impl CapabilityTier {
             Self::Tier1 => "T1",
             Self::Tier2 => "T2",
             Self::Tier3 => "T3",
+        }
+    }
+
+    /// Deterministically derive a maturity tier from [`FormatCapabilities`].
+    ///
+    /// - [`Self::Tier1`]: `parse`, `decode`, `round_trip`, and `corpus` are all
+    ///   enabled and confidence is not [`Confidence::Ambiguous`].
+    /// - [`Self::Tier2`]: `parse` and `decode` are enabled alongside at least
+    ///   one mutation/verification axis (`edit`, `write`, `round_trip`,
+    ///   `corpus`) or strong recognition confidence (`ExactMagic` /
+    ///   `CorpusBacked`).
+    /// - [`Self::Tier3`]: all remaining read-only, parse-only, structural, or
+    ///   ambiguous descriptors.
+    #[must_use]
+    pub const fn from_format_capabilities(caps: FormatCapabilities) -> Self {
+        if caps.parse
+            && caps.decode
+            && caps.round_trip
+            && caps.corpus
+            && !matches!(caps.confidence, Confidence::Ambiguous)
+        {
+            Self::Tier1
+        } else if caps.parse
+            && caps.decode
+            && (caps.edit
+                || caps.write
+                || caps.round_trip
+                || caps.corpus
+                || matches!(
+                    caps.confidence,
+                    Confidence::ExactMagic | Confidence::CorpusBacked
+                ))
+        {
+            Self::Tier2
+        } else {
+            Self::Tier3
         }
     }
 }
@@ -142,6 +182,26 @@ impl CapabilityAxes {
             + (self.edit as usize)
             + (self.author as usize)
     }
+
+    /// Project a descriptor's [`FormatCapabilities`] onto the five manifest
+    /// capability axes (`round_trip` maps to `reproduce`, `write` maps to
+    /// `author`).
+    #[must_use]
+    pub const fn from_format_capabilities(caps: FormatCapabilities) -> Self {
+        Self {
+            parse: caps.parse,
+            decode: caps.decode,
+            reproduce: caps.round_trip,
+            edit: caps.edit,
+            author: caps.write,
+        }
+    }
+}
+
+impl From<FormatCapabilities> for CapabilityAxes {
+    fn from(caps: FormatCapabilities) -> Self {
+        Self::from_format_capabilities(caps)
+    }
 }
 
 /// One format capability record inside a [`CapabilitiesManifest`].
@@ -187,7 +247,109 @@ impl CapabilityEntry {
         self.notes = Some(notes.into());
         self
     }
+
+    /// Deterministically project a [`FormatDescriptor`] into a
+    /// [`CapabilityEntry`].
+    #[must_use]
+    pub fn from_descriptor(desc: &FormatDescriptor) -> Self {
+        let family = desc.category.label();
+        let tier = CapabilityTier::from_format_capabilities(desc.capabilities);
+        let axes = CapabilityAxes::from_format_capabilities(desc.capabilities);
+
+        let mut summary = format!("{family} ({})", desc.capabilities.confidence.label());
+        if let Some(decoder) = desc.decoder {
+            let _ = write!(summary, "; decoder: {decoder}");
+        }
+        let mut wrote_ext = false;
+        for ext in desc.extension_hints {
+            let trimmed = ext.trim_start_matches('.');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !wrote_ext {
+                summary.push_str("; extensions: .");
+                wrote_ext = true;
+            } else {
+                summary.push_str(", .");
+            }
+            summary.push_str(trimmed);
+        }
+
+        let mut notes = String::new();
+        if desc.requirement != DecoderRequirement::None {
+            let _ = write!(notes, "requirement: {}", desc.requirement.label());
+        }
+        if let Some(group) = desc.ambiguity_group {
+            if !notes.is_empty() {
+                notes.push_str("; ");
+            }
+            let _ = write!(notes, "ambiguity-group: {group}");
+        }
+
+        Self {
+            id: desc.id.as_str().to_owned(),
+            family: family.to_owned(),
+            tier,
+            axes,
+            summary,
+            notes: (!notes.is_empty()).then_some(notes),
+        }
+    }
 }
+
+impl From<&FormatDescriptor> for CapabilityEntry {
+    fn from(desc: &FormatDescriptor) -> Self {
+        Self::from_descriptor(desc)
+    }
+}
+
+/// Validation or projection error for [`CapabilitiesManifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityManifestError {
+    /// Manifest `schema` does not equal [`CAPABILITIES_SCHEMA`].
+    UnsupportedSchema(String),
+    /// Manifest `kit` name is empty or whitespace-only.
+    EmptyKit,
+    /// Manifest `version` string is empty or whitespace-only.
+    EmptyVersion,
+    /// An entry has an empty or lexically invalid format ID.
+    InvalidFormatId(String),
+    /// An entry has an empty or whitespace-only family label.
+    EmptyFamily(String),
+    /// An entry has an empty or whitespace-only summary.
+    EmptySummary(String),
+    /// Two or more entries share the same format ID.
+    DuplicateId(String),
+}
+
+impl fmt::Display for CapabilityManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedSchema(schema) => {
+                write!(
+                    f,
+                    "unsupported capability manifest schema {schema:?}; expected {CAPABILITIES_SCHEMA:?}"
+                )
+            }
+            Self::EmptyKit => f.write_str("capability manifest kit must not be empty"),
+            Self::EmptyVersion => f.write_str("capability manifest version must not be empty"),
+            Self::InvalidFormatId(id) => {
+                write!(f, "invalid capability manifest format id: {id:?}")
+            }
+            Self::EmptyFamily(id) => {
+                write!(f, "capability manifest entry {id:?} has an empty family")
+            }
+            Self::EmptySummary(id) => {
+                write!(f, "capability manifest entry {id:?} has an empty summary")
+            }
+            Self::DuplicateId(id) => {
+                write!(f, "duplicate capability manifest format id: {id:?}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for CapabilityManifestError {}
 
 /// Top-level capability manifest following [`CAPABILITIES_SCHEMA`].
 ///
@@ -247,6 +409,62 @@ impl CapabilitiesManifest {
     /// Append a [`CapabilityEntry`] in place.
     pub fn push(&mut self, entry: CapabilityEntry) {
         self.entries.push(entry);
+    }
+
+    /// Validate manifest invariants (schema, non-empty kit/version, valid
+    /// format IDs, non-empty family/summary, and unique entry IDs).
+    pub fn validate(&self) -> Result<(), CapabilityManifestError> {
+        if self.schema != CAPABILITIES_SCHEMA {
+            return Err(CapabilityManifestError::UnsupportedSchema(
+                self.schema.clone(),
+            ));
+        }
+        if self.kit.trim().is_empty() {
+            return Err(CapabilityManifestError::EmptyKit);
+        }
+        if self.version.trim().is_empty() {
+            return Err(CapabilityManifestError::EmptyVersion);
+        }
+        let mut seen = HashSet::new();
+        for entry in &self.entries {
+            if !is_valid_format_id_str(&entry.id) {
+                return Err(CapabilityManifestError::InvalidFormatId(entry.id.clone()));
+            }
+            if entry.family.trim().is_empty() {
+                return Err(CapabilityManifestError::EmptyFamily(entry.id.clone()));
+            }
+            if entry.summary.trim().is_empty() {
+                return Err(CapabilityManifestError::EmptySummary(entry.id.clone()));
+            }
+            if !seen.insert(entry.id.as_str()) {
+                return Err(CapabilityManifestError::DuplicateId(entry.id.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Project a slice of [`FormatDescriptor`] values into a deterministically
+    /// sorted, validated [`CapabilitiesManifest`].
+    ///
+    /// Returns [`CapabilityManifestError::DuplicateId`] if two descriptors
+    /// share the same format ID, or [`CapabilityManifestError::InvalidFormatId`]
+    /// if a descriptor carries an invalid ID.
+    pub fn from_descriptors(
+        kit: impl Into<String>,
+        version: impl Into<String>,
+        descriptors: &[FormatDescriptor],
+    ) -> Result<Self, CapabilityManifestError> {
+        project_descriptors_to_manifest(kit, version, descriptors)
+    }
+
+    /// Project all descriptors of a validated [`FormatCatalog`] into a
+    /// deterministically sorted, validated [`CapabilitiesManifest`].
+    pub fn from_catalog(
+        kit: impl Into<String>,
+        version: impl Into<String>,
+        catalog: &FormatCatalog,
+    ) -> Result<Self, CapabilityManifestError> {
+        project_catalog_to_manifest(kit, version, catalog)
     }
 
     /// Render this manifest as a deterministic GitHub-Flavored Markdown table.
@@ -324,6 +542,171 @@ impl CapabilitiesManifest {
         out.push_str("]}");
         out
     }
+}
+
+/// Deterministically project one [`FormatDescriptor`] into a
+/// [`CapabilityEntry`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_catalog::{
+///     project_descriptor_capability, CapabilityTier, Category, Confidence,
+///     DecoderRequirement, FormatCapabilities, FormatDescriptor, FormatId, Probe,
+/// };
+///
+/// const DESC: FormatDescriptor = FormatDescriptor {
+///     id: FormatId::new("demo.pack"),
+///     category: Category::Archive,
+///     decoder: Some("demo-pack"),
+///     precedence: 100,
+///     probes: &[Probe::Magic { offset: 0, bytes: b"DMPK" }],
+///     extension_hints: &["dpk"],
+///     requirement: DecoderRequirement::None,
+///     ambiguity_group: None,
+///     capabilities: FormatCapabilities {
+///         parse: true,
+///         decode: true,
+///         edit: true,
+///         write: true,
+///         round_trip: true,
+///         corpus: true,
+///         bindings: false,
+///         confidence: Confidence::ExactMagic,
+///     },
+/// };
+///
+/// let entry = project_descriptor_capability(&DESC);
+/// assert_eq!(entry.id, "demo.pack");
+/// assert_eq!(entry.family, "archive");
+/// assert_eq!(entry.tier, CapabilityTier::Tier1);
+/// assert!(entry.axes.reproduce && entry.axes.author);
+/// assert!(entry.summary.contains(".dpk"));
+/// ```
+#[must_use]
+pub fn project_descriptor_capability(desc: &FormatDescriptor) -> CapabilityEntry {
+    CapabilityEntry::from_descriptor(desc)
+}
+
+/// Deterministically project a slice of [`FormatDescriptor`] values into a
+/// validated [`CapabilitiesManifest`] sorted by format ID.
+///
+/// Rejects duplicate format IDs, lexically invalid format IDs, and empty
+/// `kit` or `version` strings. Any `Ok(manifest)` returned by this function
+/// is guaranteed to pass [`CapabilitiesManifest::validate`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_catalog::{
+///     project_descriptors_to_manifest, Category, Confidence, DecoderRequirement,
+///     FormatCapabilities, FormatDescriptor, FormatId, Probe,
+/// };
+///
+/// const SECOND: FormatDescriptor = FormatDescriptor {
+///     id: FormatId::new("demo.z-blob"),
+///     category: Category::Data,
+///     decoder: None,
+///     precedence: 50,
+///     probes: &[Probe::Magic { offset: 0, bytes: b"ZBLB" }],
+///     extension_hints: &["zbl"],
+///     requirement: DecoderRequirement::None,
+///     ambiguity_group: None,
+///     capabilities: FormatCapabilities {
+///         parse: true,
+///         decode: false,
+///         edit: false,
+///         write: false,
+///         round_trip: false,
+///         corpus: false,
+///         bindings: false,
+///         confidence: Confidence::Structural,
+///     },
+/// };
+///
+/// const FIRST: FormatDescriptor = FormatDescriptor {
+///     id: FormatId::new("demo.a-image"),
+///     category: Category::Image,
+///     decoder: Some("demo-img"),
+///     precedence: 80,
+///     probes: &[Probe::Magic { offset: 0, bytes: b"AIMG" }],
+///     extension_hints: &["aim"],
+///     requirement: DecoderRequirement::None,
+///     ambiguity_group: None,
+///     capabilities: FormatCapabilities {
+///         parse: true,
+///         decode: true,
+///         edit: false,
+///         write: false,
+///         round_trip: false,
+///         corpus: false,
+///         bindings: false,
+///         confidence: Confidence::ExactMagic,
+///     },
+/// };
+///
+/// let manifest = project_descriptors_to_manifest("demo-kit", "0.2.0", &[SECOND, FIRST])
+///     .expect("valid projection");
+/// assert!(manifest.validate().is_ok());
+/// assert_eq!(manifest.entries[0].id, "demo.a-image");
+/// assert_eq!(manifest.entries[1].id, "demo.z-blob");
+/// ```
+pub fn project_descriptors_to_manifest(
+    kit: impl Into<String>,
+    version: impl Into<String>,
+    descriptors: &[FormatDescriptor],
+) -> Result<CapabilitiesManifest, CapabilityManifestError> {
+    let mut entries = Vec::with_capacity(descriptors.len());
+    let mut seen = HashSet::new();
+    for desc in descriptors {
+        if !desc.id.is_valid() {
+            return Err(CapabilityManifestError::InvalidFormatId(
+                desc.id.as_str().to_owned(),
+            ));
+        }
+        if !seen.insert(desc.id.as_str()) {
+            return Err(CapabilityManifestError::DuplicateId(
+                desc.id.as_str().to_owned(),
+            ));
+        }
+        entries.push(project_descriptor_capability(desc));
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut manifest = CapabilitiesManifest::new(kit, version);
+    manifest.entries = entries;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+/// Deterministically project all descriptors of a [`FormatCatalog`] into a
+/// validated [`CapabilitiesManifest`] sorted by format ID.
+pub fn project_catalog_to_manifest(
+    kit: impl Into<String>,
+    version: impl Into<String>,
+    catalog: &FormatCatalog,
+) -> Result<CapabilitiesManifest, CapabilityManifestError> {
+    project_descriptors_to_manifest(kit, version, catalog.descriptors())
+}
+
+fn is_valid_format_id_str(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut previous_was_separator = true;
+    for &byte in bytes {
+        let separator = byte == b'-' || byte == b'.';
+        if separator {
+            if previous_was_separator {
+                return false;
+            }
+        } else if !(byte.is_ascii_lowercase() || byte.is_ascii_digit()) {
+            return false;
+        }
+        previous_was_separator = separator;
+    }
+    !previous_was_separator
 }
 
 #[inline]
@@ -419,5 +802,274 @@ mod tests {
         assert_eq!(parsed["entries"][1]["tier"], 3);
         assert_eq!(parsed["entries"][1]["axes"]["edit"], false);
         assert!(parsed["entries"][1].get("notes").is_none());
+        assert!(manifest.validate().is_ok());
+    }
+
+    const SYNTH_ARCHIVE_DESC: FormatDescriptor = FormatDescriptor {
+        id: crate::FormatId::new("synth.archive"),
+        category: crate::Category::Archive,
+        decoder: Some("synth-archive"),
+        precedence: 100,
+        probes: &[crate::Probe::Magic {
+            offset: 0,
+            bytes: b"SARC",
+        }],
+        extension_hints: &["sar", "pak"],
+        requirement: DecoderRequirement::None,
+        ambiguity_group: None,
+        capabilities: FormatCapabilities {
+            parse: true,
+            decode: true,
+            edit: true,
+            write: true,
+            round_trip: true,
+            corpus: true,
+            bindings: true,
+            confidence: Confidence::ExactMagic,
+        },
+    };
+
+    const SYNTH_INDEX_DESC: FormatDescriptor = FormatDescriptor {
+        id: crate::FormatId::new("synth.index"),
+        category: crate::Category::Data,
+        decoder: Some("synth-index"),
+        precedence: 80,
+        probes: &[crate::Probe::Magic {
+            offset: 0,
+            bytes: b"SIDX",
+        }],
+        extension_hints: &["idx"],
+        requirement: DecoderRequirement::PairedData,
+        ambiguity_group: Some("synth-shared"),
+        capabilities: FormatCapabilities {
+            parse: true,
+            decode: true,
+            edit: true,
+            write: false,
+            round_trip: false,
+            corpus: false,
+            bindings: false,
+            confidence: Confidence::Structural,
+        },
+    };
+
+    const SYNTH_AMBIG_DESC: FormatDescriptor = FormatDescriptor {
+        id: crate::FormatId::new("synth.alpha"),
+        category: crate::Category::Compression,
+        decoder: None,
+        precedence: 40,
+        probes: &[crate::Probe::Magic {
+            offset: 0,
+            bytes: b"SALP",
+        }],
+        extension_hints: &[],
+        requirement: DecoderRequirement::AuthenticatedCarrierMember,
+        ambiguity_group: Some("synth-shared"),
+        capabilities: FormatCapabilities {
+            parse: true,
+            decode: false,
+            edit: false,
+            write: false,
+            round_trip: false,
+            corpus: false,
+            bindings: false,
+            confidence: Confidence::Ambiguous,
+        },
+    };
+
+    #[test]
+    fn projects_single_descriptor_across_tiers_and_metadata() {
+        let tier1 = project_descriptor_capability(&SYNTH_ARCHIVE_DESC);
+        assert_eq!(tier1, CapabilityEntry::from(&SYNTH_ARCHIVE_DESC));
+        assert_eq!(tier1.id, "synth.archive");
+        assert_eq!(tier1.family, "archive");
+        assert_eq!(tier1.tier, CapabilityTier::Tier1);
+        assert_eq!(tier1.axes, CapabilityAxes::all());
+        assert_eq!(
+            tier1.summary,
+            "archive (exact-magic); decoder: synth-archive; extensions: .sar, .pak"
+        );
+        assert_eq!(tier1.notes, None);
+
+        let tier2 = project_descriptor_capability(&SYNTH_INDEX_DESC);
+        assert_eq!(tier2.id, "synth.index");
+        assert_eq!(tier2.family, "data");
+        assert_eq!(tier2.tier, CapabilityTier::Tier2);
+        assert_eq!(
+            tier2.axes,
+            CapabilityAxes::none()
+                .with_parse(true)
+                .with_decode(true)
+                .with_edit(true)
+        );
+        assert_eq!(
+            tier2.summary,
+            "data (structural); decoder: synth-index; extensions: .idx"
+        );
+        assert_eq!(
+            tier2.notes.as_deref(),
+            Some("requirement: paired-data; ambiguity-group: synth-shared")
+        );
+
+        let tier3 = project_descriptor_capability(&SYNTH_AMBIG_DESC);
+        assert_eq!(tier3.id, "synth.alpha");
+        assert_eq!(tier3.family, "compression");
+        assert_eq!(tier3.tier, CapabilityTier::Tier3);
+        assert_eq!(tier3.axes, CapabilityAxes::none().with_parse(true));
+        assert_eq!(tier3.summary, "compression (ambiguous)");
+        assert_eq!(
+            tier3.notes.as_deref(),
+            Some("requirement: authenticated-carrier-member; ambiguity-group: synth-shared")
+        );
+    }
+
+    #[test]
+    fn projects_multiple_descriptors_deterministically_and_validates() {
+        let forward = project_descriptors_to_manifest(
+            "synthetic-kit",
+            "0.2.5",
+            &[SYNTH_INDEX_DESC, SYNTH_ARCHIVE_DESC, SYNTH_AMBIG_DESC],
+        )
+        .expect("projection should succeed");
+        let reversed = CapabilitiesManifest::from_descriptors(
+            "synthetic-kit",
+            "0.2.5",
+            &[SYNTH_AMBIG_DESC, SYNTH_ARCHIVE_DESC, SYNTH_INDEX_DESC],
+        )
+        .expect("projection should succeed");
+
+        assert_eq!(forward, reversed);
+        assert!(forward.validate().is_ok());
+
+        let ids: Vec<&str> = forward.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["synth.alpha", "synth.archive", "synth.index"]);
+
+        let catalog = FormatCatalog::new([SYNTH_INDEX_DESC, SYNTH_ARCHIVE_DESC, SYNTH_AMBIG_DESC])
+            .expect("valid catalog");
+        let from_catalog =
+            project_catalog_to_manifest("synthetic-kit", "0.2.5", &catalog).expect("valid");
+        assert_eq!(from_catalog, forward);
+        assert_eq!(
+            CapabilitiesManifest::from_catalog("synthetic-kit", "0.2.5", &catalog).expect("valid"),
+            forward
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_and_invalid_descriptor_ids_and_manifest_invariants() {
+        let dup_err = project_descriptors_to_manifest(
+            "synthetic-kit",
+            "0.2.5",
+            &[SYNTH_ARCHIVE_DESC, SYNTH_ARCHIVE_DESC],
+        )
+        .unwrap_err();
+        assert_eq!(
+            dup_err,
+            CapabilityManifestError::DuplicateId("synth.archive".to_owned())
+        );
+
+        let mut bad_desc = SYNTH_ARCHIVE_DESC;
+        bad_desc.id = crate::FormatId::new("Bad..ID");
+        let invalid_err =
+            project_descriptors_to_manifest("synthetic-kit", "0.2.5", &[bad_desc]).unwrap_err();
+        assert_eq!(
+            invalid_err,
+            CapabilityManifestError::InvalidFormatId("Bad..ID".to_owned())
+        );
+
+        assert_eq!(
+            project_descriptors_to_manifest("   ", "0.2.5", &[SYNTH_ARCHIVE_DESC]).unwrap_err(),
+            CapabilityManifestError::EmptyKit
+        );
+        assert_eq!(
+            project_descriptors_to_manifest("synthetic-kit", "", &[SYNTH_ARCHIVE_DESC])
+                .unwrap_err(),
+            CapabilityManifestError::EmptyVersion
+        );
+
+        let mut bad_schema = CapabilitiesManifest::new("synthetic-kit", "0.2.5");
+        bad_schema.schema = "other.schema.v9".to_owned();
+        assert_eq!(
+            bad_schema.validate().unwrap_err(),
+            CapabilityManifestError::UnsupportedSchema("other.schema.v9".to_owned())
+        );
+
+        let manual_dup = CapabilitiesManifest::new("synthetic-kit", "0.2.5")
+            .with_entry(project_descriptor_capability(&SYNTH_ARCHIVE_DESC))
+            .with_entry(project_descriptor_capability(&SYNTH_ARCHIVE_DESC));
+        assert_eq!(
+            manual_dup.validate().unwrap_err(),
+            CapabilityManifestError::DuplicateId("synth.archive".to_owned())
+        );
+
+        let empty_family =
+            CapabilitiesManifest::new("synthetic-kit", "0.2.5").with_entry(CapabilityEntry::new(
+                "synth.ok",
+                " ",
+                CapabilityTier::Tier3,
+                CapabilityAxes::none(),
+                "ok",
+            ));
+        assert_eq!(
+            empty_family.validate().unwrap_err(),
+            CapabilityManifestError::EmptyFamily("synth.ok".to_owned())
+        );
+
+        let empty_summary =
+            CapabilitiesManifest::new("synthetic-kit", "0.2.5").with_entry(CapabilityEntry::new(
+                "synth.ok",
+                "data",
+                CapabilityTier::Tier3,
+                CapabilityAxes::none(),
+                "",
+            ));
+        assert_eq!(
+            empty_summary.validate().unwrap_err(),
+            CapabilityManifestError::EmptySummary("synth.ok".to_owned())
+        );
+    }
+
+    #[test]
+    fn projected_manifest_round_trips_through_json_and_renders_markdown() {
+        let manifest = project_descriptors_to_manifest(
+            "synthetic-kit",
+            "0.2.5",
+            &[SYNTH_INDEX_DESC, SYNTH_ARCHIVE_DESC, SYNTH_AMBIG_DESC],
+        )
+        .expect("projection should succeed");
+
+        let json_str = manifest.render_json();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("projected manifest must emit valid JSON");
+        assert_eq!(parsed["schema"], CAPABILITIES_SCHEMA);
+        assert_eq!(parsed["kit"], "synthetic-kit");
+        assert_eq!(parsed["version"], "0.2.5");
+
+        let entries = parsed["entries"].as_array().expect("entries array");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["id"], "synth.alpha");
+        assert_eq!(entries[0]["tier"], 3);
+        assert_eq!(entries[0]["axes"]["parse"], true);
+        assert_eq!(entries[0]["axes"]["decode"], false);
+        assert_eq!(
+            entries[0]["notes"],
+            "requirement: authenticated-carrier-member; ambiguity-group: synth-shared"
+        );
+
+        assert_eq!(entries[1]["id"], "synth.archive");
+        assert_eq!(entries[1]["tier"], 1);
+        assert_eq!(entries[1]["axes"]["reproduce"], true);
+        assert_eq!(entries[1]["axes"]["author"], true);
+        assert!(entries[1].get("notes").is_none());
+
+        assert_eq!(entries[2]["id"], "synth.index");
+        assert_eq!(entries[2]["tier"], 2);
+        assert_eq!(entries[2]["axes"]["edit"], true);
+        assert_eq!(entries[2]["axes"]["author"], false);
+
+        let md = manifest.render_markdown();
+        assert!(md.contains("| `synth.alpha` | compression | T3 |"));
+        assert!(md.contains("| `synth.archive` | archive | T1 |"));
+        assert!(md.contains("| `synth.index` | data | T2 |"));
     }
 }

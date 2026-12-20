@@ -85,7 +85,9 @@ pub mod catalog;
 pub use catalog::*;
 pub mod capabilities_manifest;
 pub use capabilities_manifest::{
-    CapabilitiesManifest, CapabilityAxes, CapabilityEntry, CapabilityTier, CAPABILITIES_SCHEMA,
+    project_catalog_to_manifest, project_descriptor_capability, project_descriptors_to_manifest,
+    CapabilitiesManifest, CapabilityAxes, CapabilityEntry, CapabilityManifestError, CapabilityTier,
+    CAPABILITIES_SCHEMA,
 };
 mod compatibility;
 #[allow(deprecated)]

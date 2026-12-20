@@ -1,7 +1,9 @@
-//! Platform-neutral audio containers and codecs: RIFF/WAVE, IMA ADPCM,
-//! Standard MIDI Files (SMF 1.0), and SoundFont 2.04 (`.sf2`).
+//! Platform-neutral audio containers, codecs, and channel-block interleaving:
+//! RIFF/WAVE, IMA ADPCM, Microsoft ADPCM, Standard MIDI Files (SMF 1.0), and
+//! SoundFont 2.04 (`.sf2`).
 //!
-//! Each audio domain is independently feature-gated:
+//! Channel-block deinterleaving and interleaving (`interleave`) is always
+//! available. Each container/codec domain is independently feature-gated:
 //! - `wav`: RIFF/WAVE headers, `smpl` loop chunks, and linear-PCM container parsing/encoding
 //! - `ima-adpcm`: IMA ADPCM 4-bit decode, nearest encode, and exact re-encode
 //! - `ms-adpcm`: Microsoft ADPCM mono/stereo 4-bit block decoder
@@ -24,6 +26,14 @@ mod prelude {
     pub(crate) use alloc::vec::Vec;
     pub(crate) use alloc::{format, vec};
 }
+
+/// Channel-block deinterleaving and symmetric interleaving for multi-channel
+/// byte streams.
+pub mod interleave;
+pub use interleave::{
+    deinterleave_channel_blocks, interleave_channel_blocks, iter_channel_blocks, ChannelBlockIter,
+    ChannelBlockLayout, TrailingBlockPolicy,
+};
 
 /// RIFF/WAVE container parsing, linear-PCM encoding, and `smpl` sampler loop chunks.
 #[cfg(feature = "wav")]

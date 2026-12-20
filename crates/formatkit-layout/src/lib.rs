@@ -119,16 +119,18 @@ pub use spec::{
     OffsetBase, PackPolicy,
 };
 pub use tables::{
-    pack_counted_offset_array, pack_fixed_record_table, pack_fixed_record_table_with_post_table,
-    AlignedSizeChain, AlignedSizeCursor, AlignedSizeExtent, CountedBoundaryTable,
-    CountedOffsetArraySpec, CountedSizeArraySpec, CountedU16BoundaryTable, DerivedAlignedSizes,
-    FirstWordOffsetTable, FixedRecordEntry, FixedRecordInput, FixedRecordTableIter,
-    FixedRecordTableResult, FixedRecordTableSpec, FixedRecordView, FixedStrideOffsetTable,
-    NameEncoding, NameFieldSpec, NamePoolFormat, NamePoolSpec, OffsetLengthRow, OffsetLengthRows,
-    OffsetOrderPolicy, OffsetSpan, PositiveSizeExtent, PositiveSizeList, RowFieldPredicate,
-    SizeAlignment, SizeMode, SoaTableSpec, TableParseOptions, TableSizeMode, TableTermination,
-    TerminalOffsetTable, ValidatedCountedBoundaries, ValidatedCountedU16Boundaries,
-    ValidatedPositiveSizes, ValidatedTerminalOffsets,
+    iter_var_name_dir, pack_counted_offset_array, pack_fixed_record_table,
+    pack_fixed_record_table_with_post_table, parse_var_name_dir, AlignedSizeChain,
+    AlignedSizeCursor, AlignedSizeExtent, CountedBoundaryTable, CountedOffsetArraySpec,
+    CountedSizeArraySpec, CountedU16BoundaryTable, DerivedAlignedSizes, FirstWordOffsetTable,
+    FixedRecordEntry, FixedRecordInput, FixedRecordTableIter, FixedRecordTableResult,
+    FixedRecordTableSpec, FixedRecordView, FixedStrideOffsetTable, NameEncoding, NameFieldSpec,
+    NamePoolFormat, NamePoolSpec, OffsetLengthRow, OffsetLengthRows, OffsetOrderPolicy, OffsetSpan,
+    PositiveSizeExtent, PositiveSizeList, RowFieldPredicate, SizeAlignment, SizeMode, SoaTableSpec,
+    TableParseOptions, TableSizeMode, TableTermination, TerminalOffsetTable,
+    ValidatedCountedBoundaries, ValidatedCountedU16Boundaries, ValidatedPositiveSizes,
+    ValidatedTerminalOffsets, VarNameDirEntry, VarNameDirIter, VarNameDirSpec, VarNameEncoding,
+    VarNameEntryOrder,
 };
 pub use text::string_bank;
 pub use text::wrap;

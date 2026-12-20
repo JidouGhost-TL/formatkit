@@ -120,6 +120,9 @@ pub fn pack_planar_tile_8x8_into(
     Ok(())
 }
 
+/// Default identity plane-to-bit-position mapping: stored plane `p` maps to bit `p`.
+const DEFAULT_PLANE_BITS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
 /// Layout descriptor for rectangular bitplane packing and unpacking via
 /// [`pack_planar_rows_into`] and [`unpack_planar_rows_into`].
 ///
@@ -127,6 +130,11 @@ pub fn pack_planar_tile_8x8_into(
 /// and 8-pixel byte column `byte_col` (`0..width / 8`) is:
 ///
 /// `plane * plane_stride + row * row_stride + byte_col`
+///
+/// Stored bitplane `plane` contributes bit `plane_bits[plane]` (`0..8`) of each
+/// unpacked palette index. By default `plane_bits` is `[0, 1, 2, 3, 4, 5, 6, 7]`
+/// (stored plane `p` maps to bit `p`); call [`Self::with_plane_bits`] to
+/// configure reversed, permuted, or sparse bit-position mappings.
 ///
 /// This covers both separate-plane surfaces (`row_stride = width / 8`,
 /// `plane_stride = (width / 8) * height`), interleaved-row surfaces
@@ -147,6 +155,10 @@ pub struct PlanarRowLayout {
     pub plane_stride: usize,
     /// Bit ordering within each 8-pixel planar byte.
     pub bit_order: BitOrder,
+    /// Output/input palette-index bit position (`0..8`) for each stored
+    /// bitplane `0..planes`. Defaults to `[0, 1, 2, 3, 4, 5, 6, 7]`. Entries
+    /// at indices `planes..8` are ignored.
+    pub plane_bits: [u8; 8],
 }
 
 impl PlanarRowLayout {
@@ -186,11 +198,87 @@ impl PlanarRowLayout {
             row_stride,
             plane_stride,
             bit_order,
+            plane_bits: DEFAULT_PLANE_BITS,
         };
         let _ = layout.min_planar_bytes()?;
         let _ = layout.pixel_count()?;
         layout.validate_non_overlapping()?;
         Ok(layout)
+    }
+
+    /// Set the palette-index bit position (`0..8`) for each stored bitplane
+    /// `0..self.planes`.
+    ///
+    /// `bits.len()` must equal `self.planes as usize`, every entry must be
+    /// `< 8`, and all entries must be distinct.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use formatkit_pixel::{
+    ///     BitOrder, IndexPolicy, PlanarRowLayout, pack_planar_rows_into, unpack_planar_rows_into,
+    /// };
+    ///
+    /// let layout = PlanarRowLayout::separate_planes(8, 1, 4, BitOrder::MsbFirst)
+    ///     .unwrap()
+    ///     .with_plane_bits(&[2, 0, 3, 1])
+    ///     .unwrap();
+    /// let pixels = [0, 1, 2, 4, 8, 5, 10, 15];
+    /// let mut packed = vec![0u8; layout.min_planar_bytes().unwrap()];
+    /// pack_planar_rows_into(&pixels, layout, IndexPolicy::Reject, &mut packed).unwrap();
+    /// // Stored plane 0 holds bit 2 (pixels with bit 2 set: indices 3, 5, 7 -> 0b0001_0101).
+    /// assert_eq!(packed[0], 0b0001_0101);
+    /// let mut unpacked = vec![0u8; pixels.len()];
+    /// unpack_planar_rows_into(&packed, layout, &mut unpacked).unwrap();
+    /// assert_eq!(unpacked, pixels);
+    /// ```
+    pub fn with_plane_bits(mut self, bits: &[u8]) -> Result<Self, PackError> {
+        if self.planes == 0 || self.planes > 8 {
+            return Err(PackError::InvalidLayout {
+                reason: "planar plane count must be in 1..=8",
+            });
+        }
+        if bits.len() != usize::from(self.planes) {
+            return Err(PackError::InvalidLayout {
+                reason: "planar plane_bits length must equal planes",
+            });
+        }
+        let mut next = DEFAULT_PLANE_BITS;
+        next[..bits.len()].copy_from_slice(bits);
+        self.plane_bits = next;
+        self.validate_plane_bits()?;
+        Ok(self)
+    }
+
+    /// Validate that `self.plane_bits[..self.planes]` contains distinct bit
+    /// positions in `0..8`.
+    pub fn validate_plane_bits(self) -> Result<(), PackError> {
+        let _ = self.validated_active_bit_mask()?;
+        Ok(())
+    }
+
+    fn validated_active_bit_mask(self) -> Result<u8, PackError> {
+        if self.planes == 0 || self.planes > 8 {
+            return Err(PackError::InvalidLayout {
+                reason: "planar plane count must be in 1..=8",
+            });
+        }
+        let mut seen = 0u8;
+        for &bit in &self.plane_bits[..usize::from(self.planes)] {
+            if bit >= 8 {
+                return Err(PackError::InvalidLayout {
+                    reason: "planar plane_bits entries must be in 0..8",
+                });
+            }
+            let mask_bit = 1u8 << bit;
+            if (seen & mask_bit) != 0 {
+                return Err(PackError::InvalidLayout {
+                    reason: "planar plane_bits entries must be distinct",
+                });
+            }
+            seen |= mask_bit;
+        }
+        Ok(seen)
     }
 
     /// Validate that all `(plane, row)` byte spans
@@ -326,21 +414,46 @@ impl PlanarRowLayout {
             })
     }
 
-    /// Maximum valid palette index for `self.planes` (`(1 << planes) - 1`).
+    /// Bitmask of palette-index bits covered by `self.plane_bits[..self.planes]`.
+    ///
+    /// For the default identity mapping `[0, 1, ..., planes - 1]` (or any
+    /// permutation of `0..planes`), this equals `(1 << planes) - 1`. For sparse
+    /// mappings such as `[1, 4]`, this returns `0b0001_0010` (`0x12`).
+    ///
+    /// Returns `0` if `self.planes` is outside `1..=8`.
+    #[must_use]
+    pub const fn active_bit_mask(self) -> u8 {
+        if self.planes == 0 || self.planes > 8 {
+            return 0;
+        }
+        let mut mask = 0u8;
+        let mut i = 0usize;
+        let n = self.planes as usize;
+        while i < n {
+            let bit = self.plane_bits[i];
+            if bit < 8 {
+                mask |= 1u8 << bit;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// Maximum valid palette index representable by `self.plane_bits[..self.planes]`.
+    ///
+    /// Equals `(1 << planes) - 1` for contiguous `0..planes` mappings and
+    /// [`Self::active_bit_mask`] in general.
     #[must_use]
     pub const fn max_index(self) -> u8 {
-        if self.planes == 0 || self.planes > 8 {
-            0
-        } else {
-            u8::MAX >> (8 - self.planes)
-        }
+        self.active_bit_mask()
     }
 }
 
 /// Unpack a rectangular bitplane buffer into row-major palette indices in `out`.
 ///
 /// `out.len()` must equal `layout.width * layout.height`, and `src.len()` must
-/// be at least `layout.min_planar_bytes()`.
+/// be at least `layout.min_planar_bytes()`. Stored bitplane `plane` contributes
+/// bit `layout.plane_bits[plane]` of each unpacked palette index.
 pub fn unpack_planar_rows_into(
     src: &[u8],
     layout: PlanarRowLayout,
@@ -349,6 +462,7 @@ pub fn unpack_planar_rows_into(
     let min_bytes = layout.min_planar_bytes()?;
     let pixel_count = layout.pixel_count()?;
     layout.validate_non_overlapping()?;
+    let _ = layout.validated_active_bit_mask()?;
     if out.len() != pixel_count {
         return Err(PackError::LengthMismatch {
             expected: pixel_count,
@@ -374,7 +488,7 @@ pub fn unpack_planar_rows_into(
         for plane in 0..planes {
             let base = plane * layout.plane_stride + row * layout.row_stride;
             let plane_row = &src[base..base + row_bytes];
-            let plane_bit = 1u8 << plane;
+            let plane_bit = 1u8 << layout.plane_bits[plane];
             for (byte_col, &byte) in plane_row.iter().enumerate() {
                 let px_base = byte_col * 8;
                 for bit in 0..8 {
@@ -396,9 +510,13 @@ pub fn unpack_planar_rows_into(
 /// Pack row-major palette `indices` into a rectangular bitplane buffer `out`.
 ///
 /// `indices.len()` must equal `layout.width * layout.height`, and `out.len()`
-/// must be at least `layout.min_planar_bytes()`. Stride padding bytes in `out`
-/// are left untouched. All layout, length, and `IndexPolicy::Reject` checks run
-/// before `out` is modified.
+/// must be at least `layout.min_planar_bytes()`. Stored bitplane `plane`
+/// receives bit `layout.plane_bits[plane]` of each input index. Under
+/// [`IndexPolicy::Reject`], any index with bits set outside
+/// [`PlanarRowLayout::active_bit_mask`] is rejected; under
+/// [`IndexPolicy::Mask`], unmapped bits are ignored. Stride padding bytes in
+/// `out` are left untouched. All layout, length, and `IndexPolicy::Reject`
+/// checks run before `out` is modified.
 pub fn pack_planar_rows_into(
     indices: &[u8],
     layout: PlanarRowLayout,
@@ -408,6 +526,7 @@ pub fn pack_planar_rows_into(
     let min_bytes = layout.min_planar_bytes()?;
     let pixel_count = layout.pixel_count()?;
     layout.validate_non_overlapping()?;
+    let active_mask = layout.validated_active_bit_mask()?;
     let row_bytes = layout.width / 8;
     if indices.len() != pixel_count {
         return Err(PackError::LengthMismatch {
@@ -422,10 +541,9 @@ pub fn pack_planar_rows_into(
         });
     }
 
-    let max_index = layout.max_index();
     if policy == IndexPolicy::Reject {
         for (i, &value) in indices.iter().enumerate() {
-            if value > max_index {
+            if (value & !active_mask) != 0 {
                 return Err(PackError::IndexOutOfRange { index: i, value });
             }
         }
@@ -436,6 +554,7 @@ pub fn pack_planar_rows_into(
 
     let planes = usize::from(layout.planes);
     for plane in 0..planes {
+        let bit_pos = layout.plane_bits[plane];
         for row in 0..layout.height {
             let base = plane * layout.plane_stride + row * layout.row_stride;
             let row_in = &indices[row * layout.width..(row + 1) * layout.width];
@@ -443,12 +562,12 @@ pub fn pack_planar_rows_into(
                 let px_base = byte_col * 8;
                 let mut byte = 0u8;
                 for bit in 0..8 {
-                    let value = row_in[px_base + bit] & max_index;
+                    let value = row_in[px_base + bit];
                     let shift = match layout.bit_order {
                         BitOrder::MsbFirst => 7 - bit,
                         BitOrder::LsbFirst => bit,
                     };
-                    byte |= ((value >> plane) & 1) << shift;
+                    byte |= ((value >> bit_pos) & 1) << shift;
                 }
                 out[base + byte_col] = byte;
             }
@@ -692,5 +811,206 @@ mod tests {
             Err(PackError::InvalidLayout { .. })
         ));
         assert_eq!(unpacked, [0x5Au8; 16]);
+    }
+
+    #[test]
+    fn planar_rows_default_plane_bits_matches_explicit_identity() {
+        let default_layout =
+            PlanarRowLayout::separate_planes(16, 2, 4, BitOrder::MsbFirst).unwrap();
+        let explicit_layout = default_layout.with_plane_bits(&[0, 1, 2, 3]).unwrap();
+        assert_eq!(default_layout, explicit_layout);
+        assert_eq!(default_layout.active_bit_mask(), 0x0F);
+        assert_eq!(default_layout.max_index(), 0x0F);
+
+        let pixels: Vec<u8> = (0u8..32).map(|i| (i * 5 + 1) & 0x0F).collect();
+        let mut packed_default = vec![0u8; default_layout.min_planar_bytes().unwrap()];
+        let mut packed_explicit = vec![0u8; explicit_layout.min_planar_bytes().unwrap()];
+        pack_planar_rows_into(
+            &pixels,
+            default_layout,
+            IndexPolicy::Reject,
+            &mut packed_default,
+        )
+        .unwrap();
+        pack_planar_rows_into(
+            &pixels,
+            explicit_layout,
+            IndexPolicy::Reject,
+            &mut packed_explicit,
+        )
+        .unwrap();
+        assert_eq!(packed_default, packed_explicit);
+
+        let mut unpacked = vec![0u8; pixels.len()];
+        unpack_planar_rows_into(&packed_explicit, explicit_layout, &mut unpacked).unwrap();
+        assert_eq!(unpacked, pixels);
+    }
+
+    #[test]
+    fn planar_rows_reversed_and_permuted_plane_bits() {
+        // 8 pixels with distinct 4-bit patterns:
+        // bit 0: [0,1,0,0,0,1,0,1] -> 0b0100_0101 (MSB first)
+        // bit 1: [0,0,1,0,0,0,1,1] -> 0b0010_0011
+        // bit 2: [0,0,0,1,0,1,0,1] -> 0b0001_0101
+        // bit 3: [0,0,0,0,1,0,1,1] -> 0b0000_1011
+        let pixels = [0u8, 1, 2, 4, 8, 5, 10, 15];
+        let expected_bit_planes = [0b0100_0101u8, 0b0010_0011, 0b0001_0101, 0b0000_1011];
+
+        for mapping in [[3u8, 2, 1, 0], [2, 0, 3, 1]] {
+            let sep = PlanarRowLayout::separate_planes(8, 1, 4, BitOrder::MsbFirst)
+                .unwrap()
+                .with_plane_bits(&mapping)
+                .unwrap();
+            assert_eq!(sep.active_bit_mask(), 0x0F);
+
+            let mut packed = [0u8; 4];
+            pack_planar_rows_into(&pixels, sep, IndexPolicy::Reject, &mut packed).unwrap();
+            for (stored_plane, &bit_pos) in mapping.iter().enumerate() {
+                assert_eq!(
+                    packed[stored_plane],
+                    expected_bit_planes[usize::from(bit_pos)]
+                );
+            }
+
+            let mut unpacked = [0u8; 8];
+            unpack_planar_rows_into(&packed, sep, &mut unpacked).unwrap();
+            assert_eq!(unpacked, pixels);
+
+            // Round-trip across both bit orders and both separate/interleaved layouts on multi-row data.
+            let multi_pixels: Vec<u8> = (0u8..48).map(|i| (i * 3 + 7) & 0x0F).collect();
+            for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
+                for base in [
+                    PlanarRowLayout::separate_planes(16, 3, 4, order).unwrap(),
+                    PlanarRowLayout::interleaved_rows(16, 3, 4, order).unwrap(),
+                ] {
+                    let layout = base.with_plane_bits(&mapping).unwrap();
+                    let mut buf = vec![0xEE; layout.min_planar_bytes().unwrap()];
+                    pack_planar_rows_into(&multi_pixels, layout, IndexPolicy::Reject, &mut buf)
+                        .unwrap();
+                    let mut out = vec![0xAA; multi_pixels.len()];
+                    unpack_planar_rows_into(&buf, layout, &mut out).unwrap();
+                    assert_eq!(out, multi_pixels);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planar_rows_sparse_plane_bits_and_index_policies() {
+        let layout = PlanarRowLayout::separate_planes(8, 2, 2, BitOrder::MsbFirst)
+            .unwrap()
+            .with_plane_bits(&[1, 4])
+            .unwrap();
+        assert_eq!(layout.active_bit_mask(), 0b0001_0010);
+        assert_eq!(layout.max_index(), 0b0001_0010);
+
+        // Valid sparse indices only use bits 1 and 4: 0x00, 0x02, 0x10, 0x12.
+        let valid_pixels = [
+            0x00, 0x02, 0x10, 0x12, 0x12, 0x10, 0x02, 0x00, 0x02, 0x02, 0x10, 0x10, 0x12, 0x00,
+            0x12, 0x00,
+        ];
+        let mut packed = [0u8; 4];
+        pack_planar_rows_into(&valid_pixels, layout, IndexPolicy::Reject, &mut packed).unwrap();
+        // Plane 0 (bit 1): row 0 = [0,1,0,1,1,0,1,0] = 0b0101_1010, row 1 = [1,1,0,0,1,0,1,0] = 0b1100_1010
+        // Plane 1 (bit 4): row 0 = [0,0,1,1,1,1,0,0] = 0b0011_1100, row 1 = [0,0,1,1,1,0,1,0] = 0b0011_1010
+        assert_eq!(packed, [0b0101_1010, 0b1100_1010, 0b0011_1100, 0b0011_1010]);
+
+        let mut unpacked = [0u8; 16];
+        unpack_planar_rows_into(&packed, layout, &mut unpacked).unwrap();
+        assert_eq!(unpacked, valid_pixels);
+
+        // IndexPolicy::Reject must reject unmapped bits (even values < 0x12 like 0x01 or 0x04)
+        // without touching the destination buffer.
+        for (bad_idx, bad_val) in [(0, 0x01u8), (3, 0x04), (7, 0x13), (15, 0xFF)] {
+            let mut bad = valid_pixels;
+            bad[bad_idx] = bad_val;
+            let mut untouched = [0xA5u8; 4];
+            assert_eq!(
+                pack_planar_rows_into(&bad, layout, IndexPolicy::Reject, &mut untouched),
+                Err(PackError::IndexOutOfRange {
+                    index: bad_idx,
+                    value: bad_val,
+                })
+            );
+            assert_eq!(untouched, [0xA5u8; 4]);
+        }
+
+        // IndexPolicy::Mask ignores unmapped bits and preserves only active_bit_mask().
+        let noisy_pixels: [u8; 16] = [
+            0x01, 0x03, 0x11, 0x17, 0xFF, 0xF0, 0x0E, 0xEC, 0x02, 0x10, 0x12, 0x00, 0x55, 0xAA,
+            0x33, 0xCC,
+        ];
+        let mut masked_packed = [0u8; 4];
+        pack_planar_rows_into(&noisy_pixels, layout, IndexPolicy::Mask, &mut masked_packed)
+            .unwrap();
+        let mut masked_unpacked = [0u8; 16];
+        unpack_planar_rows_into(&masked_packed, layout, &mut masked_unpacked).unwrap();
+        let expected_masked: Vec<u8> = noisy_pixels
+            .iter()
+            .map(|&v| v & layout.active_bit_mask())
+            .collect();
+        assert_eq!(masked_unpacked, expected_masked.as_slice());
+    }
+
+    #[test]
+    fn planar_rows_rejects_invalid_plane_bits_and_mutated_layouts() {
+        let base = PlanarRowLayout::separate_planes(8, 2, 4, BitOrder::MsbFirst).unwrap();
+
+        // Wrong length (empty, too short, too long).
+        assert!(matches!(
+            base.with_plane_bits(&[]),
+            Err(PackError::InvalidLayout { .. })
+        ));
+        assert!(matches!(
+            base.with_plane_bits(&[0, 1, 2]),
+            Err(PackError::InvalidLayout { .. })
+        ));
+        assert!(matches!(
+            base.with_plane_bits(&[0, 1, 2, 3, 4]),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Duplicate bit position.
+        assert!(matches!(
+            base.with_plane_bits(&[0, 1, 1, 2]),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Out-of-range bit position (>= 8).
+        assert!(matches!(
+            base.with_plane_bits(&[0, 1, 2, 8]),
+            Err(PackError::InvalidLayout { .. })
+        ));
+        assert!(matches!(
+            base.with_plane_bits(&[255, 0, 1, 2]),
+            Err(PackError::InvalidLayout { .. })
+        ));
+
+        // Mutating plane_bits after construction must still be rejected by pack and unpack
+        // without touching the destination buffer.
+        for bad_bits in [[0, 0, 2, 3, 4, 5, 6, 7], [0, 1, 2, 8, 4, 5, 6, 7]] {
+            let mut mutated = base;
+            mutated.plane_bits = bad_bits;
+            assert!(matches!(
+                mutated.validate_plane_bits(),
+                Err(PackError::InvalidLayout { .. })
+            ));
+
+            let pixels = [0u8; 16];
+            let mut dst = [0x5Au8; 8];
+            assert!(matches!(
+                pack_planar_rows_into(&pixels, mutated, IndexPolicy::Reject, &mut dst),
+                Err(PackError::InvalidLayout { .. })
+            ));
+            assert_eq!(dst, [0x5Au8; 8]);
+
+            let src = [0xFFu8; 8];
+            let mut unpacked = [0xA5u8; 16];
+            assert!(matches!(
+                unpack_planar_rows_into(&src, mutated, &mut unpacked),
+                Err(PackError::InvalidLayout { .. })
+            ));
+            assert_eq!(unpacked, [0xA5u8; 16]);
+        }
     }
 }

@@ -496,7 +496,7 @@
       "crate": "formatkit-pixel",
       "module": "planar",
       "path": "formatkit_pixel::planar::{unpack_planar_tile_8x8_into, pack_planar_tile_8x8_into, PlanarRowLayout, unpack_planar_rows_into, pack_planar_rows_into}",
-      "summary": "Interleaved-row planar 8x8 tile packing/unpacking (1, 2, or 4 bitplanes) and general rectangular 1..=8-plane bitplane row packing/unpacking with validated non-overlapping row/plane strides.",
+      "summary": "Interleaved-row planar 8x8 tile packing/unpacking (1, 2, or 4 bitplanes) and general rectangular 1..=8-plane bitplane row packing/unpacking with validated non-overlapping row/plane strides and optional plane-to-bit permutation (PlanarRowLayout::with_plane_bits).",
       "domain_aliases": ["bitplane", "planar tile", "planar rows", "8x8 tile", "CHR tile", "2bpp planar", "4bpp planar", "separate planes"],
       "use_when": "Decoding or encoding 8x8 bitplane tiles or rectangular 1..=8-plane separate-plane, interleaved-row, or padded-stride planar surfaces.",
       "avoid_when": "Pixels are chunky/packed or widths are not multiples of 8.",
@@ -585,8 +585,8 @@
     {
       "crate": "formatkit-codec",
       "module": "refpack",
-      "path": "formatkit_codec::refpack::{decode_refpack, decode_refpack_with_budget, encode_refpack, encode_refpack_into, RefpackConfig, RefpackDecoded, RefpackEncoderScratch}",
-      "summary": "Bounded standard raw RefPack (QFS) command-stream decoder and encoder with strict invalid-history rejection, exact consumed byte extent, and WorkBudget/cancellation integration.",
+      "path": "formatkit_codec::refpack::{decode_refpack, decode_refpack_with_budget, scan_refpack, scan_refpack_with_budget, encode_refpack, encode_refpack_into, RefpackConfig, RefpackDecoded, RefpackExtent, RefpackEncoderScratch}",
+      "summary": "Bounded standard raw RefPack (QFS) command-stream decoder, allocation-free extent scanner, and encoder with strict invalid-history rejection, exact consumed byte extent, and WorkBudget/cancellation integration.",
       "domain_aliases": ["RefPack", "QFS", "LZ77", "command stream"],
       "use_when": "Decoding or encoding standard raw RefPack command streams where envelope headers and framing stay with the caller.",
       "avoid_when": "Stream uses a nonstandard split-field RefPack dialect or requires container header detection.",
@@ -1025,8 +1025,8 @@
     {
       "crate": "formatkit-catalog",
       "module": "capabilities_manifest",
-      "path": "formatkit_catalog::capabilities_manifest::{CapabilitiesManifest, CapabilityEntry, CapabilityAxes, CapabilityTier, CAPABILITIES_SCHEMA}",
-      "summary": "Versioned formatkit.capabilities.v1 manifest schema with deterministic JSON and Markdown renderers for documenting format read/write/export/round-trip capabilities.",
+      "path": "formatkit_catalog::capabilities_manifest::{CapabilitiesManifest, CapabilityEntry, CapabilityAxes, CapabilityTier, CAPABILITIES_SCHEMA, project_descriptor_capability, project_descriptors_to_manifest, project_catalog_to_manifest}",
+      "summary": "Versioned formatkit.capabilities.v1 manifest schema with validator, deterministic FormatDescriptor/FormatCatalog projection, and JSON/Markdown renderers for documenting format read/write/export/round-trip capabilities.",
       "domain_aliases": ["capabilities manifest", "formatkit.capabilities.v1", "capability matrix", "read/write support table"],
       "use_when": "Generating or validating machine-readable and Markdown format capability matrices for a kit.",
       "avoid_when": "Wiring runtime execution providers (use formatkit_runtime::ModuleCatalog).",
@@ -1251,6 +1251,26 @@
       "use_when": "Rebuilding relocated string pools or message/data pools referenced by pointer tables where shared (aliased) targets must remain shared unless explicitly split.",
       "avoid_when": "Simply compacting an unreferenced list of NUL strings without pointer remapping (use formatkit_layout::text::StringPool).",
       "feature_gate": "none"
+    },
+    {
+      "crate": "formatkit-layout",
+      "module": "tables::var_name_dir",
+      "path": "formatkit_layout::tables::var_name_dir::{VarNameEncoding, VarNameEntryOrder, VarNameDirSpec, VarNameDirEntry, VarNameDirIter, iter_var_name_dir, parse_var_name_dir}",
+      "summary": "Zero-allocation fallible iterator and parser for sequential variable-length filename directories pairing fixed-width offset/size fields with inline NUL-terminated or length-prefixed names.",
+      "domain_aliases": ["variable filename directory", "BIGF directory", "inline NUL name table", "sequential directory iterator"],
+      "use_when": "Iterating or parsing sequential archive directories where each entry combines fixed numeric fields with an inline variable-length filename and optional entry alignment.",
+      "avoid_when": "Directory entries have a fixed byte stride (use FixedRecordTableSpec).",
+      "feature_gate": "none"
+    },
+    {
+      "crate": "formatkit-audio",
+      "module": "interleave",
+      "path": "formatkit_audio::interleave::{TrailingBlockPolicy, ChannelBlockLayout, ChannelBlockIter, iter_channel_blocks, deinterleave_channel_blocks, interleave_channel_blocks}",
+      "summary": "Codec-agnostic multi-channel fixed-size audio block deinterleaver (zero-alloc iterator + allocating helper with explicit trailing-block policy) and symmetric interleaver.",
+      "domain_aliases": ["audio deinterleave", "channel block interleave", "stereo block split", "ADPCM block interleave"],
+      "use_when": "Splitting or re-interleaving multi-channel audio streams organized into fixed-size per-channel byte blocks (including evenly-split final blocks).",
+      "avoid_when": "Interleaving individual PCM samples one sample at a time.",
+      "feature_gate": "formatkit/audio"
     }
   ]
 }

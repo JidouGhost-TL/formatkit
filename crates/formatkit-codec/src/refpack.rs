@@ -28,7 +28,8 @@ const CANCEL_CHECK_INTERVAL: usize = 256;
 /// Default maximum decoded output size in bytes for [`RefpackConfig`] (64 MiB).
 pub const DEFAULT_MAX_OUTPUT: usize = 64 * 1024 * 1024;
 
-/// Configuration for [`decode_refpack`] and [`decode_refpack_with_budget`].
+/// Configuration for [`decode_refpack`], [`decode_refpack_with_budget`],
+/// [`scan_refpack`], and [`scan_refpack_with_budget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RefpackConfig {
@@ -68,6 +69,24 @@ pub struct RefpackDecoded {
     pub consumed: usize,
 }
 
+/// Consumed source byte count and decoded output byte count returned by
+/// [`scan_refpack`] and [`scan_refpack_with_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefpackExtent {
+    /// Exact number of source bytes consumed from `input` up through the stop
+    /// command and its trailing literals.
+    pub consumed: usize,
+    /// Exact number of decoded output bytes that the command stream produces.
+    pub output_len: usize,
+}
+
+struct RefpackCommand {
+    lit_len: usize,
+    copy_len: usize,
+    distance: usize,
+    stop: bool,
+}
+
 #[inline]
 fn read_byte(input: &[u8], pos: &mut usize, budget: Option<&mut WorkBudget>) -> Result<u8> {
     let b = *input.get(*pos).ok_or(Error::Truncated {
@@ -80,6 +99,90 @@ fn read_byte(input: &[u8], pos: &mut usize, budget: Option<&mut WorkBudget>) -> 
     }
     *pos += 1;
     Ok(b)
+}
+
+#[inline]
+fn decode_command(
+    input: &[u8],
+    pos: &mut usize,
+    mut budget: Option<&mut WorkBudget>,
+) -> Result<RefpackCommand> {
+    let b0 = read_byte(input, pos, budget.as_deref_mut())?;
+
+    let (lit_len, copy_len, distance, stop) = if b0 < 0x80 {
+        let b1 = read_byte(input, pos, budget)?;
+        let lit_len = usize::from(b0 & 0x03);
+        let copy_len = usize::from((b0 >> 2) & 0x07) + 3;
+        let distance = ((usize::from(b0 & 0x60) << 3) | usize::from(b1)) + 1;
+        (lit_len, copy_len, distance, false)
+    } else if b0 < 0xC0 {
+        let b1 = read_byte(input, pos, budget.as_deref_mut())?;
+        let b2 = read_byte(input, pos, budget)?;
+        let lit_len = usize::from((b1 >> 6) & 0x03);
+        let copy_len = usize::from(b0 & 0x3F) + 4;
+        let distance = ((usize::from(b1 & 0x3F) << 8) | usize::from(b2)) + 1;
+        (lit_len, copy_len, distance, false)
+    } else if b0 < 0xE0 {
+        let b1 = read_byte(input, pos, budget.as_deref_mut())?;
+        let b2 = read_byte(input, pos, budget.as_deref_mut())?;
+        let b3 = read_byte(input, pos, budget)?;
+        let lit_len = usize::from(b0 & 0x03);
+        let copy_len = ((usize::from((b0 >> 2) & 0x03) << 8) | usize::from(b3)) + 5;
+        let distance =
+            ((usize::from(b0 & 0x10) << 12) | (usize::from(b1) << 8) | usize::from(b2)) + 1;
+        (lit_len, copy_len, distance, false)
+    } else if b0 < 0xFC {
+        let lit_len = (usize::from(b0 & 0x1F) * 4) + 4;
+        (lit_len, 0, 0, false)
+    } else {
+        let lit_len = usize::from(b0 & 0x03);
+        (lit_len, 0, 0, true)
+    };
+
+    Ok(RefpackCommand {
+        lit_len,
+        copy_len,
+        distance,
+        stop,
+    })
+}
+
+#[inline]
+fn skip_literals(
+    input: &[u8],
+    pos: &mut usize,
+    lit_len: usize,
+    max_output: usize,
+    output_len: &mut usize,
+    budget: Option<&mut WorkBudget>,
+) -> Result<()> {
+    if lit_len == 0 {
+        return Ok(());
+    }
+    let available = input.len().saturating_sub(*pos);
+    if available < lit_len {
+        return Err(Error::Truncated {
+            offset: *pos,
+            needed: lit_len,
+            available,
+        });
+    }
+    if let Some(budget) = budget {
+        budget.charge(WorkResource::LogicalReadBytes, lit_len as u64)?;
+    }
+    let new_len = output_len
+        .checked_add(lit_len)
+        .ok_or_else(|| Error::Malformed("RefPack literal run overflows output length".into()))?;
+    if new_len > max_output {
+        return Err(Error::ResourceLimit {
+            resource: "RefPack output bytes",
+            requested: new_len as u64,
+            limit: max_output as u64,
+        });
+    }
+    *output_len = new_len;
+    *pos += lit_len;
+    Ok(())
 }
 
 #[inline]
@@ -214,62 +317,33 @@ fn decode_refpack_impl(
         }
         commands += 1;
 
-        let b0 = read_byte(input, &mut pos, budget.as_deref_mut())?;
-
-        let (lit_len, copy_len, distance, stop) = if b0 < 0x80 {
-            let b1 = read_byte(input, &mut pos, budget.as_deref_mut())?;
-            let lit_len = usize::from(b0 & 0x03);
-            let copy_len = usize::from((b0 >> 2) & 0x07) + 3;
-            let distance = ((usize::from(b0 & 0x60) << 3) | usize::from(b1)) + 1;
-            (lit_len, copy_len, distance, false)
-        } else if b0 < 0xC0 {
-            let b1 = read_byte(input, &mut pos, budget.as_deref_mut())?;
-            let b2 = read_byte(input, &mut pos, budget.as_deref_mut())?;
-            let lit_len = usize::from((b1 >> 6) & 0x03);
-            let copy_len = usize::from(b0 & 0x3F) + 4;
-            let distance = ((usize::from(b1 & 0x3F) << 8) | usize::from(b2)) + 1;
-            (lit_len, copy_len, distance, false)
-        } else if b0 < 0xE0 {
-            let b1 = read_byte(input, &mut pos, budget.as_deref_mut())?;
-            let b2 = read_byte(input, &mut pos, budget.as_deref_mut())?;
-            let b3 = read_byte(input, &mut pos, budget.as_deref_mut())?;
-            let lit_len = usize::from(b0 & 0x03);
-            let copy_len = ((usize::from((b0 >> 2) & 0x03) << 8) | usize::from(b3)) + 5;
-            let distance =
-                ((usize::from(b0 & 0x10) << 12) | (usize::from(b1) << 8) | usize::from(b2)) + 1;
-            (lit_len, copy_len, distance, false)
-        } else if b0 < 0xFC {
-            let lit_len = (usize::from(b0 & 0x1F) * 4) + 4;
-            (lit_len, 0, 0, false)
-        } else {
-            let lit_len = usize::from(b0 & 0x03);
-            (lit_len, 0, 0, true)
-        };
+        let cmd = decode_command(input, &mut pos, budget.as_deref_mut())?;
 
         copy_literals(
             input,
             &mut pos,
-            lit_len,
+            cmd.lit_len,
             expected_len,
             &mut out,
             budget.as_deref_mut(),
         )?;
 
-        if copy_len > 0 {
-            sliding_window::append_match(&mut out, &[], distance, copy_len, expected_len).map_err(
-                |err| match err {
-                    MatchError::Distance => Error::Malformed(format!(
-                        "RefPack match distance {distance} exceeds available output {}",
-                        out.len()
-                    )),
-                    MatchError::OutputLimit => Error::Malformed(format!(
-                        "RefPack match length {copy_len} exceeds expected output length {expected_len}"
-                    )),
-                },
-            )?;
+        if cmd.copy_len > 0 {
+            sliding_window::append_match(&mut out, &[], cmd.distance, cmd.copy_len, expected_len)
+                .map_err(|err| match err {
+                MatchError::Distance => Error::Malformed(format!(
+                    "RefPack match distance {} exceeds available output {}",
+                    cmd.distance,
+                    out.len()
+                )),
+                MatchError::OutputLimit => Error::Malformed(format!(
+                    "RefPack match length {} exceeds expected output length {expected_len}",
+                    cmd.copy_len
+                )),
+            })?;
         }
 
-        if stop {
+        if cmd.stop {
             break;
         }
     }
@@ -284,6 +358,118 @@ fn decode_refpack_impl(
     Ok(RefpackDecoded {
         bytes: out,
         consumed: pos,
+    })
+}
+
+/// Validate a bounded standard raw RefPack command stream and return its exact
+/// consumed source extent and decoded output length without allocating or
+/// writing an output buffer.
+///
+/// Executes the same command-stream state machine and back-reference history
+/// checks as [`decode_refpack`], failing with [`Error::ResourceLimit`] if the
+/// stream would exceed `config.max_output`, [`Error::Malformed`] if a
+/// back-reference reaches before offset `0`, or [`Error::Truncated`] if the
+/// input ends before the stop command and its trailing literals. Trailing
+/// bytes after the stop command are not consumed.
+///
+/// For aggregate [`WorkBudget`] accounting and periodic cancellation checks,
+/// use [`scan_refpack_with_budget`].
+///
+/// # Examples
+///
+/// ```
+/// use formatkit_codec::{RefpackConfig, RefpackExtent, scan_refpack};
+///
+/// // Short back-reference: 2 literals ("AB"), then copy 4 bytes at distance 2 ("ABAB"),
+/// // followed by stop command with 0 trailing literals (0xFC) and 2 trailing bytes.
+/// let stream = [0x06, 0x01, b'A', b'B', 0xFC, 0xDE, 0xAD];
+/// let extent = scan_refpack(&stream, &RefpackConfig::default()).unwrap();
+/// assert_eq!(
+///     extent,
+///     RefpackExtent {
+///         consumed: 5,
+///         output_len: 6,
+///     }
+/// );
+/// ```
+pub fn scan_refpack(input: &[u8], config: &RefpackConfig) -> Result<RefpackExtent> {
+    scan_refpack_impl(input, config, None)
+}
+
+/// Validate a bounded standard raw RefPack command stream under an aggregate
+/// [`WorkBudget`] without allocating or writing an output buffer.
+///
+/// Checks [`WorkBudget::check_cancelled`] periodically and charges
+/// [`WorkResource::LogicalReadBytes`] for the consumed source extent. Because
+/// no output buffer is allocated or retained, [`WorkResource::MaterializedBytes`]
+/// and resident-byte permits are not charged.
+pub fn scan_refpack_with_budget(
+    input: &[u8],
+    config: &RefpackConfig,
+    budget: &mut WorkBudget,
+) -> Result<RefpackExtent> {
+    scan_refpack_impl(input, config, Some(budget))
+}
+
+fn scan_refpack_impl(
+    input: &[u8],
+    config: &RefpackConfig,
+    mut budget: Option<&mut WorkBudget>,
+) -> Result<RefpackExtent> {
+    if let Some(b) = budget.as_deref_mut() {
+        b.check_cancelled()?;
+    }
+
+    let mut pos = 0usize;
+    let mut output_len = 0usize;
+    let mut commands = 0usize;
+
+    loop {
+        if commands.is_multiple_of(CANCEL_CHECK_INTERVAL) {
+            if let Some(b) = budget.as_deref_mut() {
+                b.check_cancelled()?;
+            }
+        }
+        commands += 1;
+
+        let cmd = decode_command(input, &mut pos, budget.as_deref_mut())?;
+        skip_literals(
+            input,
+            &mut pos,
+            cmd.lit_len,
+            config.max_output,
+            &mut output_len,
+            budget.as_deref_mut(),
+        )?;
+
+        if cmd.copy_len > 0 {
+            let new_len = output_len
+                .checked_add(cmd.copy_len)
+                .ok_or_else(|| Error::Malformed("RefPack match overflows output length".into()))?;
+            if new_len > config.max_output {
+                return Err(Error::ResourceLimit {
+                    resource: "RefPack output bytes",
+                    requested: new_len as u64,
+                    limit: config.max_output as u64,
+                });
+            }
+            if cmd.distance == 0 || cmd.distance > output_len {
+                return Err(Error::Malformed(format!(
+                    "RefPack match distance {} exceeds available output {output_len}",
+                    cmd.distance
+                )));
+            }
+            output_len = new_len;
+        }
+
+        if cmd.stop {
+            break;
+        }
+    }
+
+    Ok(RefpackExtent {
+        consumed: pos,
+        output_len,
     })
 }
 
@@ -646,5 +832,221 @@ mod tests {
         buf.clear();
         encode_refpack_into(&literals, &mut scratch, &mut buf).unwrap();
         assert_eq!(buf, enc_lit);
+    }
+
+    #[test]
+    fn scan_refpack_matches_decode_across_all_command_classes() {
+        // 1. All five command classes + trailing garbage bytes.
+        let mut stream = vec![
+            0xE0, b'A', b'B', b'C', b'D', // literal run (4)
+            0x05, 0x04, b'E', // short back-ref
+            0x81, 0x80, 0x05, b'F', b'G', // medium back-ref
+            0xC1, 0x00, 0x0B, 0x01, b'H', // long back-ref
+            0xFE, b'!', b'!', // stop + 2 trailing literals
+        ];
+        let exact_consumed = stream.len();
+        stream.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+
+        let cfg = RefpackConfig::new(64);
+        let decoded = decode_refpack(&stream, 25, &cfg).unwrap();
+        let scanned = scan_refpack(&stream, &cfg).unwrap();
+        assert_eq!(
+            scanned,
+            RefpackExtent {
+                consumed: exact_consumed,
+                output_len: decoded.bytes.len(),
+            }
+        );
+        assert_eq!(scanned.consumed, decoded.consumed);
+
+        // 2. Overlapping RLE-style match.
+        let rle_stream = [0x1D, 0x00, b'Z', 0xFC];
+        let dec_rle = decode_refpack(&rle_stream, 11, &cfg).unwrap();
+        let scan_rle = scan_refpack(&rle_stream, &cfg).unwrap();
+        assert_eq!(
+            scan_rle,
+            RefpackExtent {
+                consumed: dec_rle.consumed,
+                output_len: dec_rle.bytes.len(),
+            }
+        );
+
+        // 3. Empty stream (bare stop command 0xFC with max_output = 0).
+        let empty = scan_refpack(&[0xFC, 0x99], &RefpackConfig::new(0)).unwrap();
+        assert_eq!(
+            empty,
+            RefpackExtent {
+                consumed: 1,
+                output_len: 0,
+            }
+        );
+
+        // 4. Encoded mixed payload exercising short, medium (>1024), and long (>16384) distances.
+        let mut mixed = Vec::new();
+        let pattern = b"SYNTHETIC_PATTERN_0123456789ABCDEF";
+        mixed.extend_from_slice(pattern);
+        mixed.extend_from_slice(&pattern[..8]);
+        for i in 0u16..1100 {
+            mixed.extend_from_slice(&i.to_le_bytes());
+        }
+        mixed.extend_from_slice(pattern);
+        for i in 1100u16..9800 {
+            mixed.extend_from_slice(&i.to_le_bytes());
+        }
+        mixed.extend_from_slice(pattern);
+        mixed.extend_from_slice(b"!!");
+
+        let mut enc_mixed = encode_refpack(&mixed).unwrap();
+        let enc_len = enc_mixed.len();
+        enc_mixed.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+        let dec_mixed =
+            decode_refpack(&enc_mixed, mixed.len(), &RefpackConfig::new(65536)).unwrap();
+        let scan_mixed = scan_refpack(&enc_mixed, &RefpackConfig::new(65536)).unwrap();
+        assert_eq!(
+            scan_mixed,
+            RefpackExtent {
+                consumed: enc_len,
+                output_len: mixed.len(),
+            }
+        );
+        assert_eq!(scan_mixed.consumed, dec_mixed.consumed);
+        assert_eq!(scan_mixed.output_len, dec_mixed.bytes.len());
+    }
+
+    #[test]
+    fn scan_refpack_rejects_invalid_history_truncation_and_max_output() {
+        let cfg = RefpackConfig::new(64);
+
+        // Invalid back-reference at offset 0 (short, medium, long).
+        for bad in [
+            &[0x00, 0x00, 0xFC][..],             // short: lit=0, copy=3, dist=1
+            &[0x80, 0x00, 0x00, 0xFC][..],       // medium: lit=0, copy=4, dist=1
+            &[0xC0, 0x00, 0x00, 0x00, 0xFC][..], // long: lit=0, copy=5, dist=1
+            &[0x01, 0x01, b'A', 0xFC][..],       // short: lit=1, copy=3, dist=2 (> output_len 1)
+        ] {
+            assert!(matches!(
+                decode_refpack(bad, 8, &cfg),
+                Err(Error::Malformed(_))
+            ));
+            assert!(matches!(scan_refpack(bad, &cfg), Err(Error::Malformed(_))));
+        }
+
+        // Truncated input: empty, mid-header, mid-literals, missing stop.
+        for trunc in [
+            &[][..],
+            &[0x00][..],                         // truncated short header
+            &[0x80, 0x00][..],                   // truncated medium header
+            &[0xC0, 0x00, 0x00][..],             // truncated long header
+            &[0xE0, b'A', b'B'][..],             // truncated literal run
+            &[0xFE, b'!'][..],                   // truncated stop trailing literals
+            &[0xE0, b'A', b'B', b'C', b'D'][..], // missing stop command
+        ] {
+            assert!(matches!(
+                decode_refpack(trunc, 4, &cfg),
+                Err(Error::Truncated { .. })
+            ));
+            assert!(matches!(
+                scan_refpack(trunc, &cfg),
+                Err(Error::Truncated { .. })
+            ));
+        }
+
+        // max_output exceeded by literal run.
+        assert!(matches!(
+            scan_refpack(
+                &[0xE0, b'A', b'B', b'C', b'D', 0xFC],
+                &RefpackConfig::new(3)
+            ),
+            Err(Error::ResourceLimit {
+                resource: "RefPack output bytes",
+                requested: 4,
+                limit: 3,
+            })
+        ));
+
+        // max_output exceeded by stop trailing literals.
+        assert!(matches!(
+            scan_refpack(&[0xFE, b'A', b'B'], &RefpackConfig::new(1)),
+            Err(Error::ResourceLimit {
+                resource: "RefPack output bytes",
+                requested: 2,
+                limit: 1,
+            })
+        ));
+
+        // max_output exceeded by match copy.
+        assert!(matches!(
+            scan_refpack(&[0x06, 0x01, b'A', b'B', 0xFC], &RefpackConfig::new(5)),
+            Err(Error::ResourceLimit {
+                resource: "RefPack output bytes",
+                requested: 6,
+                limit: 5,
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_refpack_with_budget_charges_reads_only_and_respects_cancellation() {
+        let stream = [0x06, 0x01, b'A', b'B', 0xFC];
+
+        // Charges LogicalReadBytes identically to decode_refpack_with_budget,
+        // with zero MaterializedBytes and zero resident bytes.
+        let mut budget = WorkBudget::new(WorkLimits::unlimited());
+        let extent =
+            scan_refpack_with_budget(&stream, &RefpackConfig::new(64), &mut budget).unwrap();
+        assert_eq!(
+            extent,
+            RefpackExtent {
+                consumed: 5,
+                output_len: 6,
+            }
+        );
+        assert_eq!(budget.spent(WorkResource::MaterializedBytes), 0);
+        assert_eq!(budget.spent(WorkResource::LogicalReadBytes), 5);
+        assert_eq!(budget.usage().resident_bytes(), 0);
+
+        // Even with MaterializedBytes limit = 0, scan_refpack_with_budget succeeds.
+        let mut zero_mat =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::MaterializedBytes, 0));
+        assert_eq!(
+            scan_refpack_with_budget(&stream, &RefpackConfig::new(64), &mut zero_mat).unwrap(),
+            extent
+        );
+
+        // Cancellation token stops immediately.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut cancelled = WorkBudget::new(WorkLimits::unlimited()).with_cancellation(cancel);
+        assert!(matches!(
+            scan_refpack_with_budget(&stream, &RefpackConfig::new(64), &mut cancelled),
+            Err(Error::Cancelled)
+        ));
+
+        // Zero LogicalReadBytes rejects on the first byte.
+        let mut zero_read =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::LogicalReadBytes, 0));
+        assert!(matches!(
+            scan_refpack_with_budget(&stream, &RefpackConfig::new(64), &mut zero_read),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(zero_read.spent(WorkResource::LogicalReadBytes), 0);
+
+        // Tiny LogicalReadBytes rejects mid-stream and retains admitted charges.
+        let mut tiny_read =
+            WorkBudget::new(WorkLimits::unlimited().with(WorkResource::LogicalReadBytes, 2));
+        assert!(matches!(
+            scan_refpack_with_budget(&stream, &RefpackConfig::new(64), &mut tiny_read),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(tiny_read.spent(WorkResource::LogicalReadBytes), 2);
+
+        // Truncated stream retains bytes admitted before EOF.
+        let mut trunc_budget = WorkBudget::new(WorkLimits::unlimited());
+        assert!(matches!(
+            scan_refpack_with_budget(&stream[..2], &RefpackConfig::new(64), &mut trunc_budget),
+            Err(Error::Truncated { .. })
+        ));
+        assert_eq!(trunc_budget.spent(WorkResource::LogicalReadBytes), 2);
     }
 }

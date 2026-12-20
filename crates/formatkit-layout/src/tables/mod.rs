@@ -18,6 +18,7 @@ mod offset_length;
 mod positive_sizes;
 mod soa_table;
 mod terminal_offsets;
+mod var_name_dir;
 
 pub use aligned_sizes::{
     AlignedSizeChain, AlignedSizeCursor, AlignedSizeExtent, DerivedAlignedSizes,
@@ -42,3 +43,7 @@ pub use positive_sizes::{
 };
 pub use soa_table::SoaTableSpec;
 pub use terminal_offsets::{TerminalOffsetTable, ValidatedTerminalOffsets};
+pub use var_name_dir::{
+    iter_var_name_dir, parse_var_name_dir, VarNameDirEntry, VarNameDirIter, VarNameDirSpec,
+    VarNameEncoding, VarNameEntryOrder,
+};

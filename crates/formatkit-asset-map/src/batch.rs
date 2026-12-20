@@ -17,11 +17,15 @@
 //!     source_path: Some("overrides/table.bin".into()),
 //!     offset: Some(0x1000),
 //!     max_len: Some(0x200),
-//!     placement: PlacementPolicy::InPlaceOnly,
+//!     placement: None,
 //!     expected_sha256: None,
 //! }]);
 //!
 //! assert_eq!(batch.schema, REPLACE_BATCH_SCHEMA_V1);
+//! assert_eq!(
+//!     batch.effective_placement(&batch.entries[0]),
+//!     PlacementPolicy::InPlaceOnly
+//! );
 //! batch.validate().unwrap();
 //! ```
 
@@ -149,9 +153,14 @@ pub struct ReplaceBatchEntry {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub max_len: Option<u64>,
-    /// Placement strategy for this replacement entry.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub placement: PlacementPolicy,
+    /// Optional per-entry placement override; when `None`, inherits
+    /// [`BatchReplacePolicy::default_placement`] via
+    /// [`ReplaceBatchV1::effective_placement`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub placement: Option<PlacementPolicy>,
     /// Optional 64-hex-digit SHA-256 digest expected for the original target bytes.
     #[cfg_attr(
         feature = "serde",
@@ -330,6 +339,13 @@ impl ReplaceBatchV1 {
         }
     }
 
+    /// Resolve the effective [`PlacementPolicy`] for `entry`, falling back to
+    /// [`BatchReplacePolicy::default_placement`] when `entry.placement` is `None`.
+    #[must_use]
+    pub fn effective_placement(&self, entry: &ReplaceBatchEntry) -> PlacementPolicy {
+        entry.placement.unwrap_or(self.policy.default_placement)
+    }
+
     /// Validate structural invariants of this replacement batch specification.
     pub fn validate(&self) -> core::result::Result<(), BatchValidationError> {
         if self.schema != REPLACE_BATCH_SCHEMA_V1 {
@@ -495,7 +511,7 @@ mod tests {
                     source_path: Some("in/alpha.bin".into()),
                     offset: Some(0x100),
                     max_len: Some(0x80),
-                    placement: PlacementPolicy::InPlaceOnly,
+                    placement: Some(PlacementPolicy::InPlaceOnly),
                     expected_sha256: Some("a".repeat(64)),
                 },
                 ReplaceBatchEntry {
@@ -504,7 +520,7 @@ mod tests {
                     source_path: Some("in/beta.bin".into()),
                     offset: Some(0x200),
                     max_len: Some(0x100),
-                    placement: PlacementPolicy::RelocateIfLarger,
+                    placement: Some(PlacementPolicy::RelocateIfLarger),
                     expected_sha256: None,
                 },
             ],
@@ -665,14 +681,110 @@ mod tests {
         assert!(text.contains("\"schema\": \"formatkit.replace_batch.v1\""));
         assert!(text.contains("\"relocate-if-larger\""));
 
-        // Minimal JSON applies default policy and placement.
+        // Minimal JSON applies default policy and preserves omitted placement.
         let minimal = br#"{"schema":"formatkit.replace_batch.v1","entries":[{"id":"a"}]}"#;
         let parsed = ReplaceBatchV1::from_json(minimal).expect("minimal batch");
         assert_eq!(parsed.policy, BatchReplacePolicy::default());
-        assert_eq!(parsed.entries[0].placement, PlacementPolicy::InPlaceOnly);
+        assert_eq!(parsed.entries[0].placement, None);
+        assert_eq!(
+            parsed.effective_placement(&parsed.entries[0]),
+            PlacementPolicy::InPlaceOnly
+        );
 
         // Unknown fields are rejected.
         let unknown = br#"{"schema":"formatkit.replace_batch.v1","entries":[],"extra":1}"#;
         assert!(ReplaceBatchV1::from_json(unknown).is_err());
+    }
+
+    #[test]
+    fn effective_placement_inherits_default_and_honors_explicit_override() {
+        let mut batch = ReplaceBatchV1::new(vec![
+            ReplaceBatchEntry {
+                id: "inherited".into(),
+                kind: None,
+                source_path: None,
+                offset: None,
+                max_len: None,
+                placement: None,
+                expected_sha256: None,
+            },
+            ReplaceBatchEntry {
+                id: "override.in_place".into(),
+                kind: None,
+                source_path: None,
+                offset: None,
+                max_len: None,
+                placement: Some(PlacementPolicy::InPlaceOnly),
+                expected_sha256: None,
+            },
+        ]);
+
+        // Default policy resolves omission to InPlaceOnly.
+        assert_eq!(
+            batch.effective_placement(&batch.entries[0]),
+            PlacementPolicy::InPlaceOnly
+        );
+        assert_eq!(
+            batch.effective_placement(&batch.entries[1]),
+            PlacementPolicy::InPlaceOnly
+        );
+
+        // With RelocateAlways default, omitted placement inherits RelocateAlways
+        // while explicit Some(InPlaceOnly) overrides it.
+        batch.policy.default_placement = PlacementPolicy::RelocateAlways;
+        assert_eq!(
+            batch.effective_placement(&batch.entries[0]),
+            PlacementPolicy::RelocateAlways
+        );
+        assert_eq!(
+            batch.effective_placement(&batch.entries[1]),
+            PlacementPolicy::InPlaceOnly
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_round_trip_distinguishes_omitted_vs_explicit_in_place_only() {
+        let input = br#"{
+            "schema": "formatkit.replace_batch.v1",
+            "policy": { "default_placement": "relocate-always" },
+            "entries": [
+                { "id": "omitted" },
+                { "id": "explicit", "placement": "in-place-only" }
+            ]
+        }"#;
+
+        let parsed = ReplaceBatchV1::from_json(input).expect("parse batch");
+        assert_eq!(
+            parsed.policy.default_placement,
+            PlacementPolicy::RelocateAlways
+        );
+        assert_eq!(parsed.entries[0].placement, None);
+        assert_eq!(
+            parsed.entries[1].placement,
+            Some(PlacementPolicy::InPlaceOnly)
+        );
+        assert_eq!(
+            parsed.effective_placement(&parsed.entries[0]),
+            PlacementPolicy::RelocateAlways
+        );
+        assert_eq!(
+            parsed.effective_placement(&parsed.entries[1]),
+            PlacementPolicy::InPlaceOnly
+        );
+
+        // Round-trip preserves None (key omitted) vs Some(InPlaceOnly) (key present).
+        let encoded = parsed.to_json().expect("serialize batch");
+        let reparsed = ReplaceBatchV1::from_json(&encoded).expect("reparse batch");
+        assert_eq!(reparsed, parsed);
+        assert_eq!(reparsed.entries[0].placement, None);
+        assert_eq!(
+            reparsed.entries[1].placement,
+            Some(PlacementPolicy::InPlaceOnly)
+        );
+
+        let value: serde_json::Value = serde_json::from_slice(&encoded).expect("parse json value");
+        assert!(value["entries"][0].get("placement").is_none());
+        assert_eq!(value["entries"][1]["placement"], "in-place-only");
     }
 }

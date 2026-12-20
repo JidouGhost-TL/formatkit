@@ -1216,7 +1216,7 @@
       "crate": "formatkit-asset-map",
       "module": "collision",
       "path": "formatkit_asset_map::collision::{analyze_write_plan, check_write_collisions, plan_non_overlapping_writes, WriteRegion, WriteKind, OverlapPolicy, WriteCollision, CollisionPlan, CollisionError}",
-      "summary": "O(n log n) sweep-line byte-range write collision analyzer and planner for combining code mods, asset replacements, table patches, and header patches against an optional image length.",
+      "summary": "O(n log n + k log k) sweep-line byte-range write collision analyzer and planner for combining code mods, asset replacements, table patches, and header patches against an optional image length.",
       "domain_aliases": ["write collision", "code mod conflict", "patch overlap", "byte range planner"],
       "use_when": "Validating that multiple independent byte-range writes (code mods, asset replacements, table patches) do not conflict before applying them to an image.",
       "avoid_when": "Relocating or packing variable-size slots (use formatkit_layout::slot_repack).",

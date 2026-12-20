@@ -1292,14 +1292,14 @@ pub fn evaluate_field_condition(
     siblings: &BTreeMap<String, Value>,
     raw_bytes: Option<&[u8]>,
 ) -> bool {
-    eval_condition_depth(Some(condition), siblings, raw_bytes, 0)
+    eval_condition_depth(Some(condition), siblings, raw_bytes, 0).unwrap_or(false)
 }
 
 pub(crate) fn eval_condition(
     condition: Option<&FieldCondition>,
     siblings: &BTreeMap<String, Value>,
 ) -> bool {
-    eval_condition_depth(condition, siblings, None, 0)
+    eval_condition_depth(condition, siblings, None, 0).unwrap_or(false)
 }
 
 pub(crate) fn eval_condition_with_bytes(
@@ -1307,7 +1307,7 @@ pub(crate) fn eval_condition_with_bytes(
     siblings: &BTreeMap<String, Value>,
     raw_bytes: &[u8],
 ) -> bool {
-    eval_condition_depth(condition, siblings, Some(raw_bytes), 0)
+    eval_condition_depth(condition, siblings, Some(raw_bytes), 0).unwrap_or(false)
 }
 
 fn eval_condition_depth(
@@ -1315,53 +1315,80 @@ fn eval_condition_depth(
     siblings: &BTreeMap<String, Value>,
     raw_bytes: Option<&[u8]>,
     depth: usize,
-) -> bool {
+) -> Option<bool> {
     let Some(cond) = condition else {
-        return true;
+        return Some(true);
     };
     if depth > MAX_SCHEMA_DEPTH {
-        return false;
+        return None;
     }
     match cond {
-        FieldCondition::Always => true,
-        FieldCondition::Equals { field, value } => siblings
-            .get(field)
-            .and_then(Value::as_i64)
-            .is_some_and(|v| v == *value),
-        FieldCondition::NotEquals { field, value } => siblings
-            .get(field)
-            .and_then(Value::as_i64)
-            .is_some_and(|v| v != *value),
-        FieldCondition::BitSet { field, mask } => siblings
-            .get(field)
-            .and_then(Value::as_u64)
-            .is_some_and(|v| (v & *mask) != 0),
-        FieldCondition::BitClear { field, mask } => siblings
-            .get(field)
-            .and_then(Value::as_u64)
-            .is_some_and(|v| (v & *mask) == 0),
-        FieldCondition::LessThan { field, value } => siblings
-            .get(field)
-            .and_then(Value::as_i64)
-            .is_some_and(|v| v < *value),
-        FieldCondition::GreaterThan { field, value } => siblings
-            .get(field)
-            .and_then(Value::as_i64)
-            .is_some_and(|v| v > *value),
-        FieldCondition::MaskedEquals { field, mask, value } => siblings
-            .get(field)
-            .and_then(Value::as_u64)
-            .is_some_and(|v| (v & *mask) == *value),
-        FieldCondition::RawScalar(pred) => raw_bytes.is_some_and(|b| pred.evaluate(b)),
-        FieldCondition::All { conditions } => conditions
-            .iter()
-            .all(|c| eval_condition_depth(Some(c), siblings, raw_bytes, depth + 1)),
-        FieldCondition::Any { conditions } => conditions
-            .iter()
-            .any(|c| eval_condition_depth(Some(c), siblings, raw_bytes, depth + 1)),
-        FieldCondition::Not { condition } => {
-            !eval_condition_depth(Some(condition), siblings, raw_bytes, depth + 1)
+        FieldCondition::Always => Some(true),
+        FieldCondition::Equals { field, value } => Some(
+            siblings
+                .get(field)
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v == *value),
+        ),
+        FieldCondition::NotEquals { field, value } => Some(
+            siblings
+                .get(field)
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v != *value),
+        ),
+        FieldCondition::BitSet { field, mask } => Some(
+            siblings
+                .get(field)
+                .and_then(Value::as_u64)
+                .is_some_and(|v| (v & *mask) != 0),
+        ),
+        FieldCondition::BitClear { field, mask } => Some(
+            siblings
+                .get(field)
+                .and_then(Value::as_u64)
+                .is_some_and(|v| (v & *mask) == 0),
+        ),
+        FieldCondition::LessThan { field, value } => Some(
+            siblings
+                .get(field)
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v < *value),
+        ),
+        FieldCondition::GreaterThan { field, value } => Some(
+            siblings
+                .get(field)
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v > *value),
+        ),
+        FieldCondition::MaskedEquals { field, mask, value } => Some(
+            siblings
+                .get(field)
+                .and_then(Value::as_u64)
+                .is_some_and(|v| (v & *mask) == *value),
+        ),
+        FieldCondition::RawScalar(pred) => Some(raw_bytes.is_some_and(|b| pred.evaluate(b))),
+        FieldCondition::All { conditions } => {
+            for c in conditions {
+                if !eval_condition_depth(Some(c), siblings, raw_bytes, depth + 1)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
         }
+        FieldCondition::Any { conditions } => {
+            for c in conditions {
+                if eval_condition_depth(Some(c), siblings, raw_bytes, depth + 1)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        FieldCondition::Not { condition } => Some(!eval_condition_depth(
+            Some(condition),
+            siblings,
+            raw_bytes,
+            depth + 1,
+        )?),
     }
 }
 
@@ -3117,4 +3144,44 @@ pub fn decode(
     hooks: &dyn SchemaHooks,
 ) -> Result<DecodedDoc, SchemaError> {
     decode_with_depth(schema, bytes, hooks, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_condition_at_max_schema_depth_does_not_invert_to_true() {
+        let siblings = BTreeMap::new();
+
+        // Build `Not(Not(...(Always)...))` with `MAX_SCHEMA_DEPTH + 1` nested `Not` wrappers
+        // so the innermost `Always` sits at `depth = MAX_SCHEMA_DEPTH + 1 > MAX_SCHEMA_DEPTH`.
+        // Previously, the `Not` at `depth == MAX_SCHEMA_DEPTH` inverted the depth-limit `false`
+        // into `true`!
+        let mut cond = FieldCondition::Always;
+        for _ in 0..=MAX_SCHEMA_DEPTH {
+            cond = FieldCondition::Not {
+                condition: Box::new(cond),
+            };
+        }
+        assert!(!evaluate_field_condition(&cond, &siblings, None));
+
+        // Also test one deeper (`MAX_SCHEMA_DEPTH + 2` wrappers, even parity).
+        let cond_deeper = FieldCondition::Not {
+            condition: Box::new(cond),
+        };
+        assert!(!evaluate_field_condition(&cond_deeper, &siblings, None));
+
+        // Also test `All` wrapping a `Not` whose child exceeds `MAX_SCHEMA_DEPTH`.
+        let mut inner = FieldCondition::Always;
+        inner = FieldCondition::Not {
+            condition: Box::new(inner),
+        };
+        for _ in 0..MAX_SCHEMA_DEPTH {
+            inner = FieldCondition::All {
+                conditions: vec![inner],
+            };
+        }
+        assert!(!evaluate_field_condition(&inner, &siblings, None));
+    }
 }

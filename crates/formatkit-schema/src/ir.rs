@@ -2061,13 +2061,17 @@ mod raw_predicate_tests {
         ];
 
         // U8 / I8
-        assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Eq, 0xFE).evaluate(&buf));
+        assert!(
+            RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Eq, 0xFE).evaluate(&buf)
+        );
         assert!(RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Eq, -2).evaluate(&buf));
         assert!(RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Lt, 0).evaluate(&buf));
         assert!(RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Lte, -2).evaluate(&buf));
         assert!(!RawScalarPredicate::new(0, RawScalarType::I8, ConditionOp::Lt, -2).evaluate(&buf));
         assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Gt, 200).evaluate(&buf));
-        assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Gte, 254).evaluate(&buf));
+        assert!(
+            RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Gte, 254).evaluate(&buf)
+        );
         assert!(RawScalarPredicate::new(0, RawScalarType::U8, ConditionOp::Ne, 0).evaluate(&buf));
 
         // U16Le / I16Le / U16Be / I16Be
@@ -2225,7 +2229,9 @@ mod raw_predicate_tests {
 
         // Case 2: bit 0x80 set -> Not(...) fails -> `bonus` inactive on decode & rejected on patch.
         let mut img_blocked = [2u8, 0, 0x84, 1, 77, 0];
-        img_blocked[5] = img_blocked[0..5].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        img_blocked[5] = img_blocked[0..5]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b));
         let doc2 = decode(&schema, &img_blocked, &NoopHooks).unwrap();
         assert!(!doc2.value.as_object().unwrap().contains_key("bonus"));
         assert!(patch(
@@ -2254,9 +2260,14 @@ mod raw_predicate_tests {
 
         // SlotValiditySpec guard using GuardSpec::RawScalar.
         let mut slot_spec = SlotValiditySpec::new("slot0", ByteRange::new(0, 6));
-        slot_spec.guards.push(GuardSpec::raw_scalar(
-            RawScalarPredicate::new(0, RawScalarType::U16Le, ConditionOp::Eq, 2),
-        ));
+        slot_spec
+            .guards
+            .push(GuardSpec::raw_scalar(RawScalarPredicate::new(
+                0,
+                RawScalarType::U16Le,
+                ConditionOp::Eq,
+                2,
+            )));
         slot_spec.checksum_rule = SlotChecksumRule::AllOf(Vec::new());
         assert!(matches!(
             evaluate_slot_validity(&img, &slot_spec, Endian::Little, &NoopHooks).unwrap(),

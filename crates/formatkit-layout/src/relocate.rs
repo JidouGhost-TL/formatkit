@@ -115,6 +115,14 @@ pub struct RelocatedPool {
 }
 
 /// Configurable builder/planner for deterministic string-pool relocation.
+///
+/// # Empty payloads
+/// With the default NUL terminator (`terminator = Some(0)`), an empty entry encodes as a
+/// single terminator byte (`new_len == 1`) and advances the pool cursor so subsequent
+/// entries receive distinct offsets. When `terminator = None`, an empty entry encodes as
+/// 0 bytes (`new_len == 0`) without advancing the pool cursor, so the next entry starts at
+/// the same offset (suitable for length-prefixed pools where zero-length entries carry
+/// explicit lengths).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StringPoolRelocator {
@@ -190,6 +198,9 @@ impl StringPoolRelocator {
     }
 
     /// Deterministically rebuild the byte pool for `entries` with `updates` applied.
+    ///
+    /// Empty payloads encode as 1 byte when [`Self::terminator`] is `Some(_)`, or 0 bytes
+    /// (without advancing the pool cursor) when [`Self::terminator`] is `None`.
     pub fn relocate(
         &self,
         entries: &[StringPoolEntry<'_>],
@@ -327,6 +338,9 @@ impl Default for StringPoolRelocator {
 }
 
 /// Convenience wrapper around [`StringPoolRelocator::relocate`].
+///
+/// See [`StringPoolRelocator`] for empty-payload behavior under `Some(_)` vs `None`
+/// terminators.
 pub fn plan_string_pool_relocation(
     entries: &[StringPoolEntry<'_>],
     updates: &[StringPoolUpdate<'_>],
@@ -383,6 +397,11 @@ fn append_aligned_payload(
         .checked_add(rel_offset)
         .ok_or(LayoutError::Overflow {
             what: "relocated_offset",
+        })?;
+    let _abs_end = abs_offset
+        .checked_add(encoded_len)
+        .ok_or(LayoutError::Overflow {
+            what: "relocated_end_offset",
         })?;
 
     if let Some(max) = max_pool_size {
@@ -589,6 +608,10 @@ pub struct PointerRewritePlan {
 ///   target address when untouched or jointly updated in `targets`.
 /// - A slot named in `overrides` receives its own payload placement without affecting any
 ///   sibling slots that originally aliased the same `target_offset`.
+/// - Duplicate physical [`PointerRef::pointer_offset`] values are rejected so two logical
+///   slots cannot emit conflicting writes to the same pointer field.
+/// - Empty payloads require `config.terminator.is_some()`; zero-length encoded targets are
+///   rejected because they would collide with the following target's address.
 pub fn plan_pointer_rewrites(
     refs: &[PointerRef],
     targets: &[PointerTarget<'_>],
@@ -603,7 +626,7 @@ pub fn plan_pointer_rewrites(
     }
 
     let mut seen_slots = BTreeMap::new();
-    let mut orig_group_counts: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut seen_pointer_offsets = BTreeMap::new();
     for r in refs {
         if seen_slots.insert(r.slot_index, ()).is_some() {
             return Err(LayoutError::InvalidInput {
@@ -611,7 +634,12 @@ pub fn plan_pointer_rewrites(
                 reason: "duplicate pointer slot_index",
             });
         }
-        *orig_group_counts.entry(r.target_offset).or_insert(0) += 1;
+        if seen_pointer_offsets.insert(r.pointer_offset, ()).is_some() {
+            return Err(LayoutError::InvalidSpec {
+                field: "pointer_offset",
+                reason: "duplicate pointer_offset",
+            });
+        }
     }
 
     let mut target_map = BTreeMap::new();
@@ -654,18 +682,9 @@ pub fn plan_pointer_rewrites(
     let mut pointer_updates = Vec::new();
     let mut placed_targets: BTreeMap<u64, u64> = BTreeMap::new();
     let mut intern_map: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
-    let mut split_alias_count = 0usize;
 
     for r in refs {
         let new_target = if let Some(&override_bytes) = override_map.get(&r.slot_index) {
-            if orig_group_counts
-                .get(&r.target_offset)
-                .copied()
-                .unwrap_or(0)
-                > 1
-            {
-                split_alias_count += 1;
-            }
             place_target_payload(
                 &mut pool_bytes,
                 &mut intern_map,
@@ -700,10 +719,31 @@ pub fn plan_pointer_rewrites(
     }
 
     let mut target_ref_counts: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut orig_group_bounds: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     for u in &pointer_updates {
         *target_ref_counts.entry(u.new_target).or_insert(0) += 1;
+        orig_group_bounds
+            .entry(u.old_target)
+            .and_modify(|(min_t, max_t)| {
+                if u.new_target < *min_t {
+                    *min_t = u.new_target;
+                }
+                if u.new_target > *max_t {
+                    *max_t = u.new_target;
+                }
+            })
+            .or_insert((u.new_target, u.new_target));
     }
     let shared_target_count = target_ref_counts.values().filter(|&&c| c >= 2).count();
+    let split_alias_count = pointer_updates
+        .iter()
+        .filter(|u| {
+            override_map.contains_key(&u.slot_index)
+                && orig_group_bounds
+                    .get(&u.old_target)
+                    .is_some_and(|&(min_t, max_t)| min_t != max_t)
+        })
+        .count();
 
     Ok(PointerRewritePlan {
         pool_bytes,
@@ -720,6 +760,12 @@ fn place_target_payload(
     config: &PointerRewriteConfig,
     slot_index: usize,
 ) -> Result<u64, LayoutError> {
+    if payload.is_empty() && config.terminator.is_none() {
+        return Err(LayoutError::InvalidSpec {
+            field: "terminator",
+            reason: "empty pointer target requires a terminator to preserve distinct addresses",
+        });
+    }
     if config.deduplicate {
         let key = encode_with_terminator(payload, config.terminator)?;
         if let Some(&existing) = intern_map.get(&key) {
@@ -935,5 +981,139 @@ mod tests {
         assert_eq!(plan.shared_target_count, 1);
         assert_eq!(plan.pointer_updates[0].new_target, 0);
         assert_eq!(plan.pointer_updates[1].new_target, 0);
+    }
+
+    #[test]
+    fn pointer_rewrites_reject_duplicate_physical_pointer_offset() {
+        let refs = [
+            PointerRef::new(0, 0x10, 0x100),
+            PointerRef::new(1, 0x10, 0x200),
+        ];
+        let targets = [
+            PointerTarget::new(0x100, b"ALPHA"),
+            PointerTarget::new(0x200, b"BETA"),
+        ];
+        let cfg = PointerRewriteConfig::new(0x400).with_terminator(Some(0));
+        let err = plan_pointer_rewrites(&refs, &targets, &[], &cfg).unwrap_err();
+        assert!(matches!(
+            err,
+            LayoutError::InvalidSpec {
+                field: "pointer_offset",
+                reason: "duplicate pointer_offset",
+            }
+        ));
+    }
+
+    #[test]
+    fn pointer_rewrites_reject_empty_payloads_without_terminator_and_accept_with_terminator() {
+        let refs = [
+            PointerRef::new(0, 0x00, 0x100),
+            PointerRef::new(1, 0x04, 0x200),
+        ];
+        let empty_target = [
+            PointerTarget::new(0x100, b""),
+            PointerTarget::new(0x200, b"NEXT"),
+        ];
+
+        // Empty target payload without terminator -> rejected.
+        let no_term = PointerRewriteConfig::new(0x400);
+        assert!(matches!(
+            plan_pointer_rewrites(&refs, &empty_target, &[], &no_term),
+            Err(LayoutError::InvalidSpec {
+                field: "terminator",
+                ..
+            })
+        ));
+
+        // Empty per-slot override without terminator -> rejected.
+        let non_empty_targets = [
+            PointerTarget::new(0x100, b"ORIG"),
+            PointerTarget::new(0x200, b"NEXT"),
+        ];
+        let empty_override = [SlotOverride::new(0, b"")];
+        assert!(matches!(
+            plan_pointer_rewrites(&refs, &non_empty_targets, &empty_override, &no_term),
+            Err(LayoutError::InvalidSpec {
+                field: "terminator",
+                ..
+            })
+        ));
+
+        // Both empty target and empty override succeed cleanly with terminator: Some(0)
+        // and keep distinct addresses from subsequent targets.
+        let with_term = PointerRewriteConfig::new(0x400).with_terminator(Some(0));
+        let plan_target = plan_pointer_rewrites(&refs, &empty_target, &[], &with_term).unwrap();
+        assert_eq!(plan_target.pointer_updates[0].new_target, 0x400);
+        assert_eq!(plan_target.pointer_updates[1].new_target, 0x401);
+        assert_eq!(plan_target.pool_bytes, b"\0NEXT\0");
+
+        let plan_override =
+            plan_pointer_rewrites(&refs, &non_empty_targets, &empty_override, &with_term).unwrap();
+        assert_eq!(plan_override.pointer_updates[0].new_target, 0x400);
+        assert_eq!(plan_override.pointer_updates[1].new_target, 0x401);
+        assert_eq!(plan_override.pool_bytes, b"\0NEXT\0");
+    }
+
+    #[test]
+    fn append_aligned_payload_rejects_end_offset_overflow() {
+        // abs_offset itself fits in u64, but abs_offset + encoded_len overflows u64::MAX.
+        let entries = [StringPoolEntry::new(0, 0, b"ABCD")];
+        let relocator = StringPoolRelocator::new()
+            .with_base_offset(u64::MAX - 2)
+            .with_terminator(None);
+        assert!(matches!(
+            relocator.relocate(&entries, &[]),
+            Err(LayoutError::Overflow {
+                what: "relocated_end_offset"
+            })
+        ));
+
+        let refs = [PointerRef::new(0, 0x00, 0x100)];
+        let targets = [PointerTarget::new(0x100, b"ABCD")];
+        let cfg = PointerRewriteConfig::new(u64::MAX - 4).with_terminator(Some(0));
+        assert!(matches!(
+            plan_pointer_rewrites(&refs, &targets, &[], &cfg),
+            Err(LayoutError::Overflow {
+                what: "relocated_end_offset"
+            })
+        ));
+    }
+
+    #[test]
+    fn pointer_rewrites_split_alias_count_reflects_final_addresses_after_deduplication() {
+        // Case 1: Two aliased slots both receive identical overrides under deduplicate: true.
+        // They still share the same final relocated address, so split_alias_count == 0.
+        let refs = [
+            PointerRef::new(0, 0x00, 0x100),
+            PointerRef::new(1, 0x04, 0x100),
+        ];
+        let targets = [PointerTarget::new(0x100, b"ORIG")];
+        let identical_overrides = [
+            SlotOverride::new(0, b"SAME_NEW"),
+            SlotOverride::new(1, b"SAME_NEW"),
+        ];
+        let dedup_cfg = PointerRewriteConfig::new(0x800)
+            .with_terminator(Some(0))
+            .with_deduplicate(true);
+
+        let plan =
+            plan_pointer_rewrites(&refs, &targets, &identical_overrides, &dedup_cfg).unwrap();
+        assert_eq!(
+            plan.pointer_updates[0].new_target,
+            plan.pointer_updates[1].new_target
+        );
+        assert_eq!(plan.shared_target_count, 1);
+        assert_eq!(plan.split_alias_count, 0);
+
+        // Case 2: Single slot overridden with bytes identical to its unoverridden sibling under
+        // deduplicate: true -> both coalesce to the same address, so split_alias_count == 0.
+        let same_as_orig = [SlotOverride::new(1, b"ORIG")];
+        let plan_same = plan_pointer_rewrites(&refs, &targets, &same_as_orig, &dedup_cfg).unwrap();
+        assert_eq!(
+            plan_same.pointer_updates[0].new_target,
+            plan_same.pointer_updates[1].new_target
+        );
+        assert_eq!(plan_same.shared_target_count, 1);
+        assert_eq!(plan_same.split_alias_count, 0);
     }
 }

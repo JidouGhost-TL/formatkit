@@ -1,6 +1,6 @@
 //! Deterministic byte-range collision planning for binary image writes.
 //!
-//! Provides an `O(n log n + k)` sweep-line planner that validates write bounds,
+//! Provides an `O(n log n + k log k)` sweep-line planner that validates write bounds,
 //! detects overlapping byte ranges with exact overlap extents, and produces a
 //! deterministic write schedule. All arithmetic is checked for `u64` overflow
 //! and zero-length writes are handled cleanly.
@@ -204,7 +204,7 @@ impl fmt::Display for WriteCollision {
     serde(deny_unknown_fields)
 )]
 pub struct CollisionPlan {
-    /// Input regions sorted deterministically by `(offset, len, id, kind)`.
+    /// Input regions sorted deterministically by `(offset, len, id, kind, overlap)`.
     pub ordered_writes: Vec<WriteRegion>,
     /// All detected disallowed collisions, sorted deterministically.
     pub collisions: Vec<WriteCollision>,
@@ -293,7 +293,7 @@ impl From<CollisionError> for Error {
     }
 }
 
-/// Analyze `regions` against an optional `image_len` using an `O(n log n + k)`
+/// Analyze `regions` against an optional `image_len` using an `O(n log n + k log k)`
 /// sweep-line pass, returning deterministically ordered writes and all
 /// disallowed pairwise collisions.
 ///
@@ -336,6 +336,7 @@ pub fn analyze_write_plan(
             .then_with(|| a.len.cmp(&b.len))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.overlap.cmp(&b.overlap))
     });
 
     // Active set of non-empty `OverlapPolicy::Forbid` intervals ordered by `(end, index)`.
@@ -534,6 +535,21 @@ mod tests {
         let plan = analyze_write_plan(&regions, Some(0x200)).unwrap();
         assert!(plan.is_conflict_free());
         assert_eq!(plan.ordered_writes.len(), 2);
+    }
+
+    #[test]
+    fn ordered_writes_is_input_order_independent_across_overlap_policies() {
+        let forbid = WriteRegion::new("same", WriteKind::CodeMod, 0x100, 0x20)
+            .with_overlap(OverlapPolicy::Forbid);
+        let allow = WriteRegion::new("same", WriteKind::CodeMod, 0x100, 0x20)
+            .with_overlap(OverlapPolicy::Allow);
+
+        let plan_a = analyze_write_plan(&[forbid.clone(), allow.clone()], Some(0x200)).unwrap();
+        let plan_b = analyze_write_plan(&[allow, forbid], Some(0x200)).unwrap();
+
+        assert_eq!(plan_a.ordered_writes, plan_b.ordered_writes);
+        assert_eq!(plan_a.ordered_writes[0].overlap, OverlapPolicy::Forbid);
+        assert_eq!(plan_a.ordered_writes[1].overlap, OverlapPolicy::Allow);
     }
 
     #[test]

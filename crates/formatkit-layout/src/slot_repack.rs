@@ -144,7 +144,9 @@ pub struct SlotRepackConfig {
     pub default_alignment: u64,
     /// When `true`, output placements preserve the original physical order of slots.
     pub preserve_slot_order: bool,
-    /// When `true`, untouched and in-place-fitting slots retain their original offsets and slack.
+    /// When `true`, untouched slots default to in-place placement and in-place slots
+    /// retain their trailing slack up to `slot_capacity`; when `false`, untouched slots
+    /// compact and trailing slack on in-place slots is reclaimed for relocated entries.
     pub preserve_slack: bool,
     /// Optional maximum total archive output size in bytes.
     pub max_output_size: Option<u64>,
@@ -365,7 +367,6 @@ struct ResolvedSlot {
     slot: StoredSlot,
     new_size: u64,
     policy: SlotPlacementPolicy,
-    reloc_alignment: u64,
 }
 
 /// Insert a non-overlapping reserved interval `[start, end)` into a sorted list of intervals.
@@ -375,7 +376,7 @@ fn insert_reserved(
     end: u64,
     index: usize,
 ) -> Result<(), LayoutError> {
-    let pos = reserved.partition_point(|&(s, _, _)| s < start);
+    let pos = reserved.partition_point(|&(s, e, _)| (s, e) < (start, end));
     if pos > 0 {
         let (_, prev_end, prev_idx) = reserved[pos - 1];
         if start < prev_end {
@@ -567,12 +568,6 @@ pub fn plan_slot_repack(
             });
         }
 
-        let reloc_alignment = checked_lcm_u64(slot.alignment, config.default_alignment).ok_or(
-            LayoutError::Overflow {
-                what: "effective_alignment",
-            },
-        )?;
-
         try_push(
             &mut resolved,
             ResolvedSlot {
@@ -580,7 +575,6 @@ pub fn plan_slot_repack(
                 slot,
                 new_size,
                 policy,
-                reloc_alignment,
             },
         )?;
     }
@@ -605,8 +599,7 @@ pub fn plan_slot_repack(
             let r = resolved[r_idx];
             let stay_in_place = r.slot.pinned
                 || r.policy == SlotPlacementPolicy::InPlaceOnly
-                || (config.preserve_slack
-                    && r.policy == SlotPlacementPolicy::InPlaceOrRelocate
+                || (r.policy == SlotPlacementPolicy::InPlaceOrRelocate
                     && r.new_size <= r.slot.slot_capacity
                     && r.slot.offset >= cursor);
 
@@ -645,7 +638,11 @@ pub fn plan_slot_repack(
                 cursor = reserved_end;
                 prev_index = Some(r.slot.index);
             } else {
-                let new_offset = checked_align_up_multiple_u64(cursor, r.reloc_alignment).ok_or(
+                let reloc_alignment = checked_lcm_u64(r.slot.alignment, config.default_alignment)
+                    .ok_or(LayoutError::Overflow {
+                    what: "effective_alignment",
+                })?;
+                let new_offset = checked_align_up_multiple_u64(cursor, reloc_alignment).ok_or(
                     LayoutError::Overflow {
                         what: "slot_alignment",
                     },
@@ -661,7 +658,7 @@ pub fn plan_slot_repack(
                     new_size: r.new_size,
                     relocated: new_offset != r.slot.offset,
                     slack_bytes: 0,
-                    alignment: r.reloc_alignment,
+                    alignment: reloc_alignment,
                 });
                 cursor = end;
                 prev_index = Some(r.slot.index);
@@ -676,8 +673,7 @@ pub fn plan_slot_repack(
         for (r_idx, r) in resolved.iter().enumerate() {
             let keep_in_place = r.slot.pinned
                 || r.policy == SlotPlacementPolicy::InPlaceOnly
-                || (config.preserve_slack
-                    && r.policy == SlotPlacementPolicy::InPlaceOrRelocate
+                || (r.policy == SlotPlacementPolicy::InPlaceOrRelocate
                     && r.new_size <= r.slot.slot_capacity);
 
             if keep_in_place {
@@ -715,11 +711,15 @@ pub fn plan_slot_repack(
 
         for r_idx in to_place {
             let r = resolved[r_idx];
+            let reloc_alignment = checked_lcm_u64(r.slot.alignment, config.default_alignment)
+                .ok_or(LayoutError::Overflow {
+                    what: "effective_alignment",
+                })?;
             let new_offset = find_first_fit(
                 &reserved,
                 config.min_data_offset,
                 r.new_size,
-                r.reloc_alignment,
+                reloc_alignment,
             )?;
             let end = new_offset
                 .checked_add(r.new_size)
@@ -733,7 +733,7 @@ pub fn plan_slot_repack(
                 new_size: r.new_size,
                 relocated: new_offset != r.slot.offset,
                 slack_bytes: 0,
-                alignment: r.reloc_alignment,
+                alignment: reloc_alignment,
             });
         }
     }
@@ -1023,5 +1023,135 @@ mod tests {
                 alignment: 4
             })
         ));
+    }
+
+    #[test]
+    fn zero_size_slot_at_same_start_as_non_empty_slot_in_both_orders() {
+        let cfg = SlotRepackConfig::new(0x100);
+
+        // Order A: zero-size slot first, non-empty slot second.
+        let slots_a = [StoredSlot::new(0, 0x100, 0), StoredSlot::new(1, 0x100, 32)];
+        let plan_a = plan_slot_repack(&slots_a, &[], &cfg).unwrap();
+        plan_a.validate().unwrap();
+        assert_eq!(plan_a.relocated_count, 0);
+        assert_eq!(plan_a.placements[0].new_offset, 0x100);
+        assert_eq!(plan_a.placements[0].new_size, 0);
+        assert_eq!(plan_a.placements[1].new_offset, 0x100);
+        assert_eq!(plan_a.placements[1].new_size, 32);
+        assert_eq!(plan_a.total_size, 0x120);
+
+        // Order B: non-empty slot first, zero-size slot second.
+        let slots_b = [StoredSlot::new(1, 0x100, 32), StoredSlot::new(0, 0x100, 0)];
+        let plan_b = plan_slot_repack(&slots_b, &[], &cfg).unwrap();
+        plan_b.validate().unwrap();
+        assert_eq!(plan_b.relocated_count, 0);
+        assert_eq!(plan_b.placements[0].new_offset, 0x100);
+        assert_eq!(plan_b.placements[0].new_size, 32);
+        assert_eq!(plan_b.placements[1].new_offset, 0x100);
+        assert_eq!(plan_b.placements[1].new_size, 0);
+        assert_eq!(plan_b.total_size, 0x120);
+    }
+
+    #[test]
+    fn grown_slot_relocates_past_pinned_zero_size_slot() {
+        // Slot 0 (0x100..0x120) grows to 64 bytes -> cannot fit before pinned zero-size slot 1 at 0x120,
+        // so it relocates to 0x120..0x160 right at/past the zero-size boundary without spurious Overlap.
+        let slots = [
+            StoredSlot::new(0, 0x100, 32).with_capacity(32),
+            StoredSlot::new(1, 0x120, 0).with_pinned(true),
+        ];
+        let updates = [SlotUpdate::new(
+            0,
+            64,
+            SlotPlacementPolicy::InPlaceOrRelocate,
+        )];
+        let cfg = SlotRepackConfig::new(0x100).with_default_alignment(16);
+
+        let plan = plan_slot_repack(&slots, &updates, &cfg).unwrap();
+        plan.validate().unwrap();
+        assert_eq!(plan.relocated_count, 1);
+        assert_eq!(plan.placements[1].new_offset, 0x120);
+        assert!(!plan.placements[1].relocated);
+        assert_eq!(plan.placements[0].new_offset, 0x120);
+        assert!(plan.placements[0].relocated);
+        assert_eq!(plan.total_size, 0x160);
+    }
+
+    #[test]
+    fn pinned_slot_large_alignment_does_not_overflow_in_place_plan() {
+        // lcm((1 << 62) + 1, 16) overflows u64, but slot 0 is pinned (and never relocates),
+        // so relocation LCM alignment must not be computed for it.
+        let huge_odd_align = (1u64 << 62) + 1;
+        let slots = [
+            StoredSlot::new(0, 0, 32)
+                .with_capacity(32)
+                .with_alignment(huge_odd_align)
+                .with_pinned(true),
+            StoredSlot::new(1, 0x20, 16).with_capacity(16),
+        ];
+        let updates = [SlotUpdate::new(
+            1,
+            48,
+            SlotPlacementPolicy::InPlaceOrRelocate,
+        )];
+        let cfg = SlotRepackConfig::new(0).with_default_alignment(16);
+
+        let plan = plan_slot_repack(&slots, &updates, &cfg).unwrap();
+        plan.validate().unwrap();
+        assert_eq!(plan.placements[0].new_offset, 0);
+        assert!(!plan.placements[0].relocated);
+        assert_eq!(plan.placements[0].alignment, huge_odd_align);
+        assert_eq!(plan.placements[1].new_offset, 0x20);
+        assert_eq!(plan.placements[1].new_size, 48);
+    }
+
+    #[test]
+    fn fitting_in_place_or_relocate_retains_offset_regardless_of_preserve_slack_and_order() {
+        // Slot 0 at 0x100 (cap 64) shrinks to 16 under InPlaceOrRelocate.
+        // Slot 1 at 0x140 (cap 32) grows to 40 under InPlaceOrRelocate.
+        // Under preserve_slack: false, slot 0 MUST still retain offset 0x100,
+        // and its 48 bytes of trailing slack [0x110..0x140) become available for slot 1!
+        let slots = [
+            StoredSlot::new(0, 0x100, 32).with_capacity(64),
+            StoredSlot::new(1, 0x140, 32).with_capacity(32),
+        ];
+        let updates = [
+            SlotUpdate::new(0, 16, SlotPlacementPolicy::InPlaceOrRelocate),
+            SlotUpdate::new(1, 40, SlotPlacementPolicy::InPlaceOrRelocate),
+        ];
+
+        for preserve_slot_order in [false, true] {
+            // min_data_offset = 0xE0 leaves a 32-byte gap before slot 0: if slot 0 (16 bytes)
+            // were mistakenly compacted under preserve_slack: false, it would move to 0xE0;
+            // meanwhile slot 1 (40 bytes) does not fit in [0xE0, 0x100) and can only move to
+            // 0x110 when slot 0's trailing slack is reclaimed.
+            let cfg_keep_slack = SlotRepackConfig::new(0xE0)
+                .with_default_alignment(16)
+                .with_preserve_slack(true)
+                .with_preserve_slot_order(preserve_slot_order);
+            let plan_keep = plan_slot_repack(&slots, &updates, &cfg_keep_slack).unwrap();
+            plan_keep.validate().unwrap();
+            assert_eq!(plan_keep.placements[0].new_offset, 0x100);
+            assert!(!plan_keep.placements[0].relocated);
+            assert_eq!(plan_keep.placements[0].slack_bytes, 48);
+            assert_eq!(plan_keep.placements[1].new_offset, 0x140);
+            assert!(!plan_keep.placements[1].relocated);
+            assert_eq!(plan_keep.total_size, 0x140 + 40);
+
+            // preserve_slack: false -> slot 0 STILL keeps offset 0x100, with 0 slack,
+            // so slot 1 reclaims the freed slack at 0x110!
+            let cfg_reclaim_slack = SlotRepackConfig::new(0xE0)
+                .with_default_alignment(16)
+                .with_preserve_slack(false)
+                .with_preserve_slot_order(preserve_slot_order);
+            let plan_reclaim = plan_slot_repack(&slots, &updates, &cfg_reclaim_slack).unwrap();
+            plan_reclaim.validate().unwrap();
+            assert_eq!(plan_reclaim.placements[0].new_offset, 0x100);
+            assert!(!plan_reclaim.placements[0].relocated);
+            assert_eq!(plan_reclaim.placements[0].slack_bytes, 0);
+            assert_eq!(plan_reclaim.placements[1].new_offset, 0x110);
+            assert!(plan_reclaim.placements[1].relocated);
+            assert_eq!(plan_reclaim.total_size, 0x110 + 40);
+        }
     }
 }
